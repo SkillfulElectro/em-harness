@@ -1,0 +1,34 @@
+"""Provider factory resolving vaulted secrets in memory only."""
+
+from __future__ import annotations
+
+from em_harness.config import ProviderSettings
+from em_harness.llm.anthropic_compat import AnthropicCompatibleProvider
+from em_harness.llm.base import LLMProvider
+from em_harness.llm.gemini_compat import GeminiCompatibleProvider
+from em_harness.llm.openai_compat import OpenAICompatibleProvider
+from em_harness.security.secrets import SecretVault
+
+
+def create_provider(settings: ProviderSettings, vault: SecretVault) -> LLMProvider:
+    """Instantiate an OpenAI, Anthropic, or Gemini compatible provider.
+
+    Resolves ${secret:KEY_NAME} strictly in memory at construction time;
+    raw keys are never persisted to config or exposed to LLM prompt context.
+    """
+    api_key = vault.resolve_text(settings.api_key_ref) if settings.api_key_ref else ""
+
+    common_kwargs = {
+        "base_url": settings.base_url,
+        "model": settings.model,
+        "api_key": api_key,
+        "timeout_seconds": settings.timeout_seconds,
+        "max_tokens": settings.max_tokens,
+    }
+    if settings.provider == "openai":
+        return OpenAICompatibleProvider(**common_kwargs)
+    if settings.provider == "anthropic":
+        return AnthropicCompatibleProvider(**common_kwargs)
+    if settings.provider == "gemini":
+        return GeminiCompatibleProvider(**common_kwargs)
+    raise ValueError(f"Unsupported provider protocol: {settings.provider!r}")
