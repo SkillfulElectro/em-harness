@@ -359,7 +359,7 @@ index 60e13f1..2dc329e 100644
                              ),
                              "risk": safety_info.risk,
 diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
-index 7f43b52..dc3d1a1 100644
+index 7f43b52..f3a012b 100644
 --- a/src/em_harness/tui/app.py
 +++ b/src/em_harness/tui/app.py
 @@ -19,7 +19,10 @@ from em_harness.history.store import ChatHistoryStore
@@ -463,7 +463,7 @@ index 7f43b52..dc3d1a1 100644
          )
          self._append_chat_widget(box, force_scroll=False)
          return box
-@@ -301,7 +327,35 @@ class EMHarnessApp(App[None]):
+@@ -301,7 +327,37 @@ class EMHarnessApp(App[None]):
          approval_btn.variant = self._approval_button_variant()  # type: ignore[assignment]
  
          stop_btn = self.query_one("#btn-stop", Button)
@@ -478,7 +478,9 @@ index 7f43b52..dc3d1a1 100644
 +            stop_btn.label = "Stop"
 +            stop_btn.variant = "error"
 +            stop_btn.disabled = False
-+            stop_btn.remove_class("send-inactive", "send-active")
++            # Clear Textual's 200ms `-active` press-effect class from the preceding
++            # "Send" click so an immediate "Stop" click is never swallowed.
++            stop_btn.remove_class("send-inactive", "send-active", "-active")
 +        else:
 +            stop_btn.label = "Send"
 +            if has_input:
@@ -500,7 +502,7 @@ index 7f43b52..dc3d1a1 100644
  
      def _current_context_window(self) -> int | None:
          return resolve_context_window(
-@@ -375,6 +429,7 @@ class EMHarnessApp(App[None]):
+@@ -375,6 +431,7 @@ class EMHarnessApp(App[None]):
              self._load_chat_session(self.active_session_id)
          if self._current_context_window() is None:
              self._prompt_unknown_context_window()
@@ -508,7 +510,7 @@ index 7f43b52..dc3d1a1 100644
          self.query_one("#prompt-input", Input).focus()
  
      async def on_unmount(self) -> None:
-@@ -485,7 +540,11 @@ class EMHarnessApp(App[None]):
+@@ -485,7 +542,11 @@ class EMHarnessApp(App[None]):
          except NoMatches:
              pass
  
@@ -521,7 +523,7 @@ index 7f43b52..dc3d1a1 100644
          bid = event.button.id
          if bid == "btn-settings":
              self.action_open_settings()
-@@ -502,7 +561,12 @@ class EMHarnessApp(App[None]):
+@@ -502,7 +563,12 @@ class EMHarnessApp(App[None]):
          elif bid == "btn-approval":
              self.action_open_approval_policy()
          elif bid == "btn-stop":
@@ -535,7 +537,7 @@ index 7f43b52..dc3d1a1 100644
          elif bid == "btn-thinking":
              self.action_toggle_thinking()
          elif bid == "btn-git":
-@@ -524,6 +588,31 @@ class EMHarnessApp(App[None]):
+@@ -524,6 +590,31 @@ class EMHarnessApp(App[None]):
              self._pending_approval_future.set_result(False)
          self._active_turn_task.cancel()
  
@@ -567,7 +569,7 @@ index 7f43b52..dc3d1a1 100644
      def _set_approval_policy(self, policy: ApprovalPolicy) -> None:
          self.settings.approval_policy = policy
          save_settings(self.settings, harness_home=self.harness_home)
-@@ -533,6 +622,28 @@ class EMHarnessApp(App[None]):
+@@ -533,6 +624,28 @@ class EMHarnessApp(App[None]):
              level="warning" if policy == "auto_approve" else "success",
          )
          self._refresh_status_bar()
@@ -596,7 +598,7 @@ index 7f43b52..dc3d1a1 100644
  
      def action_open_approval_policy(self) -> None:
          from em_harness.tui.modals import ApprovalPolicyModal
-@@ -587,6 +698,7 @@ class EMHarnessApp(App[None]):
+@@ -587,6 +700,7 @@ class EMHarnessApp(App[None]):
              )
              self._sync_thinking_box_visibility()
              self._refresh_status_bar()
@@ -604,7 +606,7 @@ index 7f43b52..dc3d1a1 100644
              if self._current_context_window() is None:
                  self._prompt_unknown_context_window()
  
-@@ -632,14 +744,31 @@ class EMHarnessApp(App[None]):
+@@ -632,14 +746,31 @@ class EMHarnessApp(App[None]):
              f"[history] Loaded chat session '{session_id}' ({len(msgs)} message(s)).",
              level="info",
          )
@@ -639,7 +641,7 @@ index 7f43b52..dc3d1a1 100644
          self._refresh_status_bar()
  
      def action_open_chats(self) -> None:
-@@ -752,27 +881,29 @@ class EMHarnessApp(App[None]):
+@@ -752,27 +883,29 @@ class EMHarnessApp(App[None]):
  
          loop = asyncio.get_running_loop()
          fut: asyncio.Future[bool] = loop.create_future()
@@ -678,7 +680,7 @@ index 7f43b52..dc3d1a1 100644
  
      async def _run_compaction(self, *, auto: bool) -> None:
          provider = None
-@@ -815,9 +946,24 @@ class EMHarnessApp(App[None]):
+@@ -815,9 +948,24 @@ class EMHarnessApp(App[None]):
      def _create_llm_provider(self) -> Any:
          return create_provider(self.settings.llm, self.vault)
  
@@ -689,8 +691,8 @@ index 7f43b52..dc3d1a1 100644
 +            return
 +        raw_value = inp.value
 +        inp.value = ""
-+        self._sync_action_buttons()
 +        await self._submit_prompt_text(raw_value)
++        self._sync_action_buttons()
 +
      async def on_input_submitted(self, event: Input.Submitted) -> None:
 -        text = event.value.strip()
@@ -704,7 +706,7 @@ index 7f43b52..dc3d1a1 100644
          if not text:
              return
  
-@@ -841,10 +987,20 @@ class EMHarnessApp(App[None]):
+@@ -841,10 +989,20 @@ class EMHarnessApp(App[None]):
              return
  
          safe_user_text = sanitize_terminal_text(text)
@@ -727,7 +729,7 @@ index 7f43b52..dc3d1a1 100644
          self._persist_message_if_allowed(user_msg)
  
          # Spawn generation in a non-blocking asyncio Task so scrolling, Stop button,
-@@ -870,6 +1026,11 @@ class EMHarnessApp(App[None]):
+@@ -870,6 +1028,11 @@ class EMHarnessApp(App[None]):
          round_response_box: AssistantResponseBox | None = None
          round_tool_box: ToolActivityBox | None = None
          round_started_at = time.monotonic()
@@ -739,7 +741,7 @@ index 7f43b52..dc3d1a1 100644
  
          try:
              if self.compactor.needs_compaction(
-@@ -881,18 +1042,48 @@ class EMHarnessApp(App[None]):
+@@ -881,18 +1044,48 @@ class EMHarnessApp(App[None]):
  
              provider = self._create_llm_provider()
  
@@ -788,7 +790,7 @@ index 7f43b52..dc3d1a1 100644
                      if round_thinking_box is None:
                          round_thinking_box = self._append_thinking_box(
                              "",
-@@ -900,11 +1091,16 @@ class EMHarnessApp(App[None]):
+@@ -900,11 +1093,16 @@ class EMHarnessApp(App[None]):
                              subtitle=" reasoning · live ",
                          )
                      round_thinking_box.append_chunk(chunk.text)
@@ -806,7 +808,7 @@ index 7f43b52..dc3d1a1 100644
                      if round_response_box is None:
                          round_response_box = self._append_assistant_box(
                              "",
-@@ -912,15 +1108,18 @@ class EMHarnessApp(App[None]):
+@@ -912,15 +1110,18 @@ class EMHarnessApp(App[None]):
                              subtitle=f" {self.settings.llm.model} · stream ",
                          )
                      round_response_box.append_chunk(chunk.text)
@@ -826,7 +828,7 @@ index 7f43b52..dc3d1a1 100644
                          )
                      if round_tool_box is None:
                          round_tool_box = ToolActivityBox(
-@@ -933,6 +1132,36 @@ class EMHarnessApp(App[None]):
+@@ -933,6 +1134,36 @@ class EMHarnessApp(App[None]):
                      self._set_banner_phase(f"Generating tool call: {active_names}")
                      chat.schedule_follow_scroll()
  
@@ -863,7 +865,7 @@ index 7f43b52..dc3d1a1 100644
              def _on_round_complete(
                  _round_idx: int,
                  clean_thinking: str,
-@@ -942,20 +1171,26 @@ class EMHarnessApp(App[None]):
+@@ -942,20 +1173,26 @@ class EMHarnessApp(App[None]):
                  elapsed = time.monotonic() - round_started_at
                  if round_tool_box is not None:
                      round_tool_box.mark_complete()
@@ -891,7 +893,7 @@ index 7f43b52..dc3d1a1 100644
  
                  if clean_content:
                      mode_tag = "stream" if stream_mode else "batch"
-@@ -965,14 +1200,19 @@ class EMHarnessApp(App[None]):
+@@ -965,14 +1202,19 @@ class EMHarnessApp(App[None]):
                              clean_content,
                              streaming=False,
                              subtitle=subtitle,
@@ -912,7 +914,7 @@ index 7f43b52..dc3d1a1 100644
  
                  self._chat_scroll().schedule_follow_scroll()
  
-@@ -1032,11 +1272,12 @@ class EMHarnessApp(App[None]):
+@@ -1032,11 +1274,12 @@ class EMHarnessApp(App[None]):
                  tool_max_memory_mb=self.settings.tool_max_memory_mb,
                  shell_timeout_seconds=self.settings.shell_timeout_seconds,
                  stream=stream_mode,
@@ -926,7 +928,7 @@ index 7f43b52..dc3d1a1 100644
                  on_tool_start=_on_tool_start,
                  on_tool_event=_on_tool_event,
                  on_message_appended=self._persist_message_if_allowed,
-@@ -1044,12 +1285,31 @@ class EMHarnessApp(App[None]):
+@@ -1044,12 +1287,31 @@ class EMHarnessApp(App[None]):
          except asyncio.CancelledError:
              partial_thinking = ""
              partial_content = ""
@@ -960,7 +962,7 @@ index 7f43b52..dc3d1a1 100644
              if round_tool_box is not None and round_tool_box.phase != "done":
                  round_tool_box.mark_complete("✗ Tool call preparation stopped by user.")
              self._clear_active_tool_exec_box()
-@@ -1058,6 +1318,7 @@ class EMHarnessApp(App[None]):
+@@ -1058,6 +1320,7 @@ class EMHarnessApp(App[None]):
                      role="assistant",
                      content=partial_content,
                      thinking=partial_thinking,
