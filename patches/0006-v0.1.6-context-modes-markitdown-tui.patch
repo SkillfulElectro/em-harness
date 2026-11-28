@@ -1963,7 +1963,7 @@ index 25b02ec..b51890f 100644
          lines.append(f"### {_format_human_label(tool_name)}")
          lines.append(f"- **Path**: {_inline_code(_clean(args.get('path', ''), vault))}")
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index 5989c48..472b0bd 100644
+index 5989c48..4f7cb60 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
 @@ -4,14 +4,16 @@ from __future__ import annotations
@@ -1993,7 +1993,7 @@ index 5989c48..472b0bd 100644
  from em_harness.security.approval import (
      APPROVAL_POLICY_DESCRIPTIONS,
      APPROVAL_POLICY_LABELS,
-@@ -887,60 +889,703 @@ class SecretsModal(ModalScreen[bool]):
+@@ -887,60 +889,722 @@ class SecretsModal(ModalScreen[bool]):
              status.update(f"Deleted '{key}'." if removed else f"Key '{key}' not found.")
  
  
@@ -2051,7 +2051,7 @@ index 5989c48..472b0bd 100644
      }
      .mode-row {
          height: auto;
-         margin-bottom: 1;
++        margin-bottom: 0;
 +        align-vertical: middle;
 +    }
 +    .mode-del-btn {
@@ -2085,13 +2085,13 @@ index 5989c48..472b0bd 100644
 +        margin-bottom: 1;
 +    }
 +    #mode-prompt-input, #create-mode-prompt {
-+        height: 8;
-+        min-height: 6;
++        height: 6;
++        min-height: 5;
 +        border: round #334155;
 +        background: #0f172a;
 +        color: #f8fafc;
-+        margin-bottom: 1;
-+    }
+         margin-bottom: 1;
+     }
 +    .toggle-row {
 +        height: auto;
 +        align-vertical: middle;
@@ -2141,7 +2141,7 @@ index 5989c48..472b0bd 100644
 +    }
 +    .editor-header-row Button {
 +        margin-left: 1;
-     }
++    }
      """
  
 -    def __init__(self, modes: list[ModeMetadata], active_name: str) -> None:
@@ -2263,11 +2263,6 @@ index 5989c48..472b0bd 100644
 +                Switch(value=False, id="create-tool-filesystem"),
 +                Static("filesystem  (built-in workspace read/write/search tools)", classes="toggle-label"),
 +                classes="toggle-row",
-+            ),
-+            Horizontal(
-+                Button("Create Mode", id="btn-confirm-create", variant="success"),
-+                Button("Cancel", id="btn-cancel-create", variant="default"),
-+                classes="inline-add-row",
 +            ),
 +        ]
 +
@@ -2431,12 +2426,29 @@ index 5989c48..472b0bd 100644
 +                yield VerticalScroll(*detail_children, id="mode-detail-scroll")
 +            with Horizontal(id="modes-footer"):
 +                yield Static("", id="modes-status", markup=False)
-+                yield Button(
++                confirm_btn = Button(
++                    "Create Mode",
++                    id="btn-confirm-create",
++                    variant="success",
++                    disabled=self._mode_manager is None,
++                )
++                confirm_btn.display = self._creating
++                yield confirm_btn
++                cancel_create_btn = Button(
++                    "Cancel",
++                    id="btn-cancel-create",
++                    variant="default",
++                )
++                cancel_create_btn.display = self._creating
++                yield cancel_create_btn
++                save_btn = Button(
 +                    "Save Mode Changes",
 +                    id="btn-save-mode",
 +                    variant="primary",
-+                    disabled=self._mode_manager is None,
++                    disabled=self._creating or self._mode_manager is None,
 +                )
++                save_btn.display = not self._creating
++                yield save_btn
 +                yield Button("Close", id="close", variant="default")
  
 -    def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -2463,9 +2475,16 @@ index 5989c48..472b0bd 100644
 +        await detail_scroll.remove_children()
 +        children = self._build_create_widgets() if self._creating else self._build_editor_widgets()
 +        await detail_scroll.mount(*children)
++        detail_scroll.scroll_home(animate=False)
 +
 +        try:
++            confirm_btn = self.query_one("#btn-confirm-create", Button)
++            confirm_btn.display = self._creating
++            confirm_btn.disabled = self._mode_manager is None
++            cancel_create_btn = self.query_one("#btn-cancel-create", Button)
++            cancel_create_btn.display = self._creating
 +            save_btn = self.query_one("#btn-save-mode", Button)
++            save_btn.display = not self._creating
 +            save_btn.disabled = self._creating or self._mode_manager is None
 +        except NoMatches:
 +            pass
