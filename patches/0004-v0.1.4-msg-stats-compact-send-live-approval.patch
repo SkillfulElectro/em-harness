@@ -971,7 +971,7 @@ index 7f43b52..f3a012b 100644
                  self.mode_manager.conversation.append(partial_msg)
                  self._persist_message_if_allowed(partial_msg)
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index a2c0fbd..fb0c7c3 100644
+index a2c0fbd..382e817 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
 @@ -8,6 +8,7 @@ from typing import Any
@@ -1015,6 +1015,13 @@ index a2c0fbd..fb0c7c3 100644
          if bid == "toggle-raw-json":
              self._showing_raw_json = not self._showing_raw_json
              body = self.query_one("#tool-approval-body", Static)
+@@ -1195,5 +1209,6 @@ class ToolApprovalModal(ModalScreen[bool]):
+             else:
+                 body.update(build_markdown_renderable(self._human_markdown))
+                 toggle_btn.label = "Show Raw JSON"
++            toggle_btn.remove_class("-active")
+             return
+         self.dismiss(bid == "approve")
 diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
 index 21c0ca2..475d239 100644
 --- a/src/em_harness/tui/widgets.py
@@ -1222,7 +1229,7 @@ index 034b42f..f8908e3 100644
      # CLI approval subcommand round-trip
      harness_home = tmp_path / ".em-harness"
 diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
-index e71e9c2..c2058c9 100644
+index e71e9c2..09b49db 100644
 --- a/tests/test_v013_ux_and_providers.py
 +++ b/tests/test_v013_ux_and_providers.py
 @@ -43,12 +43,12 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
@@ -1241,12 +1248,28 @@ index e71e9c2..c2058c9 100644
  
  
  def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+@@ -457,7 +457,14 @@ async def test_tui_shows_tool_animation_and_human_readable_approval_modal(tmp_pa
+ 
+         # Release stream -> ToolApprovalModal opens with human-readable Markdown by default
+         provider.release_tool_stream.set()
+-        await _wait_until(lambda: isinstance(app.screen, ToolApprovalModal), pilot, timeout=5.0)
++        await _wait_until(
++            lambda: isinstance(app.screen, ToolApprovalModal)
++            and bool(list(app.screen.query("#toggle-raw-json")))
++            and app.screen.query_one("#toggle-raw-json", Button).region.width > 0,
++            pilot,
++            timeout=5.0,
++        )
++        await pilot.pause()
+ 
+         modal = app.screen
+         assert isinstance(modal, ToolApprovalModal)
 diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
 new file mode 100644
-index 0000000..f0e6003
+index 0000000..92310dd
 --- /dev/null
 +++ b/tests/test_v014_stats_compact_send_approval.py
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,479 @@
 +"""Comprehensive tests for EM Harness v0.1.4: per-message stats, Compact button, dynamic Send/Stop, and live mid-session Approval switching."""
 +
 +from __future__ import annotations
@@ -1697,13 +1720,25 @@ index 0000000..f0e6003
 +        inp.value = "Write two files"
 +        await pilot.press("enter")
 +
-+        # Wait for ToolApprovalModal on first write_file
-+        await _wait_until(lambda: isinstance(app.screen, ToolApprovalModal), pilot, timeout=5.0)
++        # Wait for ToolApprovalModal layout to complete on first write_file
++        await _wait_until(
++            lambda: isinstance(app.screen, ToolApprovalModal)
++            and bool(list(app.screen.query("#change-policy")))
++            and app.screen.query_one("#change-policy", Button).region.width > 0,
++            pilot,
++            timeout=5.0,
++        )
 +        await pilot.pause()
 +
 +        # Change approval policy mid-session via Policy (F8) button directly from the approval modal!
 +        await pilot.click("#change-policy")
-+        await _wait_until(lambda: isinstance(app.screen, ApprovalPolicyModal), pilot, timeout=5.0)
++        await _wait_until(
++            lambda: isinstance(app.screen, ApprovalPolicyModal)
++            and bool(list(app.screen.query("#policy-auto_approve")))
++            and app.screen.query_one("#policy-auto_approve", Button).region.width > 0,
++            pilot,
++            timeout=5.0,
++        )
 +        await pilot.pause()
 +        await pilot.click("#policy-auto_approve")
 +
