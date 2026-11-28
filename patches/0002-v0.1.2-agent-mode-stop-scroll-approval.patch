@@ -3258,10 +3258,10 @@ index 8cff7a4..d5d98c6 100644
          await pilot.press("f7")
 diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
 new file mode 100644
-index 0000000..7a7abe1
+index 0000000..94e64fe
 --- /dev/null
 +++ b/tests/test_v012_agent_and_tui.py
-@@ -0,0 +1,601 @@
+@@ -0,0 +1,638 @@
 +"""Comprehensive tests for EM Harness v0.1.2: agent mode, built-in tools, approval policy, Stop button, and scrolling."""
 +
 +from __future__ import annotations
@@ -3583,15 +3583,36 @@ index 0000000..7a7abe1
 +    assert requires_user_approval("auto_safe", "shell", {"command": "rm foo.txt"})[0] is True
 +
 +
-+class _SlowStreamingProvider(LLMProvider):
-+    """Streams chunks incrementally so tests can verify Stop cancellation and live scrolling."""
++async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
++    """Poll a TUI condition deterministically without relying on fixed sleeps."""
++    deadline = asyncio.get_running_loop().time() + timeout
++    while not predicate():
++        if asyncio.get_running_loop().time() >= deadline:
++            raise TimeoutError("Timed out waiting for TUI condition")
++        await pilot.pause(0.02)
 +
-+    def __init__(self, *, chunks: int = 40, delay: float = 0.04) -> None:
++
++class _SlowStreamingProvider(LLMProvider):
++    """Event-gated streaming provider for deterministic Stop and live-scroll tests."""
++
++    def __init__(
++        self,
++        *,
++        initial_chunks: int = 5,
++        after_gate_chunks: int = 12,
++        delay: float = 0.01,
++        hold_until_cancelled: bool = True,
++    ) -> None:
 +        super().__init__(base_url="http://local", model="gpt-4o", api_key="")
-+        self.chunks = chunks
++        self.initial_chunks = initial_chunks
++        self.after_gate_chunks = after_gate_chunks
 +        self.delay = delay
++        self.hold_until_cancelled = hold_until_cancelled
 +        self.cancelled = False
 +        self.chunks_emitted = 0
++        self.initial_emitted = asyncio.Event()
++        self.release_gate = asyncio.Event()
++        self.more_emitted = asyncio.Event()
 +
 +    def build_request(
 +        self,
@@ -3624,13 +3645,29 @@ index 0000000..7a7abe1
 +    ) -> LLMResponse:
 +        parts: list[str] = []
 +        try:
-+            for idx in range(self.chunks):
++            for idx in range(self.initial_chunks):
 +                piece = f"Line {idx + 1}: streaming output token block for testing.\n\n"
 +                parts.append(piece)
 +                self.chunks_emitted += 1
 +                if on_chunk:
 +                    on_chunk(StreamChunk(kind="content", text=piece))
 +                await asyncio.sleep(self.delay)
++            self.initial_emitted.set()
++
++            await self.release_gate.wait()
++
++            for offset in range(self.after_gate_chunks):
++                idx = self.initial_chunks + offset
++                piece = f"Line {idx + 1}: streaming output token block for testing.\n\n"
++                parts.append(piece)
++                self.chunks_emitted += 1
++                if on_chunk:
++                    on_chunk(StreamChunk(kind="content", text=piece))
++                await asyncio.sleep(self.delay)
++            self.more_emitted.set()
++
++            if self.hold_until_cancelled:
++                await asyncio.Event().wait()
 +        except asyncio.CancelledError:
 +            self.cancelled = True
 +            raise
@@ -3732,7 +3769,7 @@ index 0000000..7a7abe1
 +    workspace = tmp_path / "ws"
 +    workspace.mkdir()
 +
-+    provider = _SlowStreamingProvider(chunks=80, delay=0.05)
++    provider = _SlowStreamingProvider(initial_chunks=4, after_gate_chunks=10, delay=0.01)
 +    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
 +    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
 +
@@ -3744,16 +3781,16 @@ index 0000000..7a7abe1
 +        inp = app.query_one("#prompt-input", Input)
 +        inp.value = "Generate a long response"
 +        await pilot.press("enter")
-+        await asyncio.sleep(0.18)
++        await asyncio.wait_for(provider.initial_emitted.wait(), timeout=5.0)
 +        await pilot.pause()
 +
 +        assert app._busy is True
 +        assert stop_btn.disabled is False
 +        assert provider.chunks_emitted >= 2
 +
-+        # Click Stop button while streaming
++        # Click Stop button while streaming is deterministically in flight
 +        await pilot.click("#btn-stop")
-+        await asyncio.sleep(0.1)
++        await _wait_until(lambda: not app._busy, pilot, timeout=5.0)
 +        await pilot.pause()
 +
 +        assert provider.cancelled is True
@@ -3772,7 +3809,7 @@ index 0000000..7a7abe1
 +    workspace = tmp_path / "ws"
 +    workspace.mkdir()
 +
-+    provider = _SlowStreamingProvider(chunks=45, delay=0.04)
++    provider = _SlowStreamingProvider(initial_chunks=5, after_gate_chunks=12, delay=0.01)
 +    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
 +    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
 +
@@ -3788,30 +3825,32 @@ index 0000000..7a7abe1
 +        inp = app.query_one("#prompt-input", Input)
 +        inp.value = "Stream lots of lines"
 +        await pilot.press("enter")
-+        await asyncio.sleep(0.25)
++        await asyncio.wait_for(provider.initial_emitted.wait(), timeout=5.0)
 +        await pilot.pause()
 +
 +        assert app._busy is True
 +        assert chat.max_scroll_y > 10.0
 +
-+        # User scrolls UP while the model is still actively streaming chunks
++        # User scrolls UP while the model is deterministically paused mid-stream
 +        await pilot.press("pageup")
 +        await pilot.pause()
 +        scrolled_y = chat.scroll_y
 +        assert chat.auto_follow is False
 +        assert scrolled_y < chat.max_scroll_y - 2.0
 +
-+        # Wait for several more streamed chunks to arrive while user is reading above
++        # Release the gate so 12 more streamed chunks arrive while user is reading above
 +        emitted_before = provider.chunks_emitted
-+        await asyncio.sleep(0.28)
++        provider.release_gate.set()
++        await asyncio.wait_for(provider.more_emitted.wait(), timeout=5.0)
 +        await pilot.pause()
++
 +        assert provider.chunks_emitted > emitted_before
 +        assert chat.auto_follow is False
 +        assert chat.scroll_y == pytest.approx(scrolled_y, abs=1.0)
 +
 +        # Cleanly stop the stream
 +        await pilot.click("#btn-stop")
-+        await asyncio.sleep(0.1)
++        await _wait_until(lambda: not app._busy, pilot, timeout=5.0)
 +        await pilot.pause()
 +        assert app._busy is False
 +
@@ -3834,12 +3873,11 @@ index 0000000..7a7abe1
 +        inp = app.query_one("#prompt-input", Input)
 +        inp.value = "Create a file"
 +        await pilot.press("enter")
-+        await asyncio.sleep(0.12)
-+        await pilot.pause()
++        await _wait_until(lambda: isinstance(app.screen, ToolApprovalModal), pilot, timeout=5.0)
 +
 +        assert isinstance(app.screen, ToolApprovalModal)
 +        await pilot.click("#approve")
-+        await asyncio.sleep(0.15)
++        await _wait_until(lambda: not app._busy, pilot, timeout=5.0)
 +        await pilot.pause()
 +
 +        assert (workspace / "created_by_agent.txt").read_text(encoding="utf-8") == "hello agent"
@@ -3852,12 +3890,11 @@ index 0000000..7a7abe1
 +
 +        inp.value = "Create the file again"
 +        await pilot.press("enter")
-+        await asyncio.sleep(0.12)
-+        await pilot.pause()
++        await _wait_until(lambda: isinstance(app.screen, ToolApprovalModal), pilot, timeout=5.0)
 +
 +        assert isinstance(app.screen, ToolApprovalModal)
 +        await pilot.click("#deny")
-+        await asyncio.sleep(0.15)
++        await _wait_until(lambda: not app._busy, pilot, timeout=5.0)
 +        await pilot.pause()
 +
 +        assert not (workspace / "created_by_agent.txt").exists()
