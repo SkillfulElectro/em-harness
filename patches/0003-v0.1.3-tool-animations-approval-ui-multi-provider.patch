@@ -1894,10 +1894,18 @@ index 0000000..25b02ec
 +        lines.extend(_format_generic_value(str(k), v, vault))
 +    return "\n".join(lines)
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index dd68e99..c9ef5fb 100644
+index dd68e99..a2c0fbd 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
-@@ -14,10 +14,21 @@ from textual.widgets import Button, Input, Label, Select, Static, Switch
+@@ -6,6 +6,7 @@ import json
+ from pathlib import Path
+ from typing import Any
+ 
++from rich.text import Text
+ from textual.app import ComposeResult
+ from textual.containers import Horizontal, Vertical, VerticalScroll
+ from textual.screen import ModalScreen
+@@ -14,10 +15,21 @@ from textual.widgets import Button, Input, Label, Select, Static, Switch
  from em_harness.config import (
      DEFAULT_ENDPOINTS,
      DEFAULT_MODELS,
@@ -1920,7 +1928,7 @@ index dd68e99..c9ef5fb 100644
  from em_harness.history.store import ChatHistoryStore
  from em_harness.modes.models import ModeMetadata
  from em_harness.security.approval import (
-@@ -207,7 +218,7 @@ class ContextWindowModal(ModalScreen[int | None]):
+@@ -207,7 +219,7 @@ class ContextWindowModal(ModalScreen[int | None]):
  
  
  class SettingsModal(ModalScreen[dict[str, Any] | None]):
@@ -1929,7 +1937,7 @@ index dd68e99..c9ef5fb 100644
  
      DEFAULT_CSS = """
      SettingsModal {
-@@ -215,8 +226,8 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -215,8 +227,8 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
          background: rgba(10, 15, 28, 0.88);
      }
      #settings-box {
@@ -1940,7 +1948,7 @@ index dd68e99..c9ef5fb 100644
          background: #0f172a;
          border: heavy #38bdf8;
          padding: 1 2;
-@@ -226,10 +237,32 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -226,10 +238,32 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
          margin: 1 0;
          padding-right: 1;
      }
@@ -1973,7 +1981,7 @@ index dd68e99..c9ef5fb 100644
      .switch-row {
          height: auto;
          margin-top: 1;
-@@ -243,61 +276,148 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -243,61 +277,148 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
          height: auto;
          align-horizontal: right;
      }
@@ -2044,7 +2052,9 @@ index dd68e99..c9ef5fb 100644
 -                yield Static("Provider Protocol", classes="field-label")
 +                yield Static("1. AI Provider Profiles (Multiple Allowed per Server Type)", classes="section-heading")
 +                yield Static("Active Provider Profile", classes="field-label")
-+                yield Select(
+                 yield Select(
+-                    [("OpenAI-compatible", "openai"), ("Anthropic-compatible", "anthropic"), ("Gemini-compatible", "gemini")],
+-                    value=llm.provider,
 +                    self._profile_options(),
 +                    value=prof.id,
 +                    allow_blank=False,
@@ -2058,9 +2068,7 @@ index dd68e99..c9ef5fb 100644
 +                yield Static("Provider Profile Name", classes="field-label")
 +                yield Input(value=prof.name, placeholder="e.g. OpenAI Cloud, Local Ollama, OpenRouter", id="set-provider-name")
 +                yield Static("Server Type / Protocol", classes="field-label")
-                 yield Select(
--                    [("OpenAI-compatible", "openai"), ("Anthropic-compatible", "anthropic"), ("Gemini-compatible", "gemini")],
--                    value=llm.provider,
++                yield Select(
 +                    [
 +                        ("OpenAI-compatible", "openai"),
 +                        ("Anthropic-compatible", "anthropic"),
@@ -2143,7 +2151,7 @@ index dd68e99..c9ef5fb 100644
                  yield Static("Tool Approval Policy", classes="field-label")
                  yield Select(
                      [
-@@ -306,6 +426,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -306,6 +427,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                          ("Auto Approval", "auto_approve"),
                      ],
                      value=self._settings.approval_policy,
@@ -2151,7 +2159,7 @@ index dd68e99..c9ef5fb 100644
                      id="set-approval-policy",
                  )
                  yield Static("Shell Command Timeout (seconds)", classes="field-label")
-@@ -320,44 +441,273 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -320,44 +442,278 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                  yield Static("Max TUI Scrollback Lines (lower = less RAM)", classes="field-label")
                  yield Input(value=str(self._settings.max_scrollback_lines), id="set-scrollback")
  
@@ -2245,13 +2253,15 @@ index dd68e99..c9ef5fb 100644
 +
 +    def _refresh_profile_selector(self) -> None:
 +        sel = self.query_one("#set-profile-select", Select)
-+        sel.set_options(self._profile_options())
-+        sel.value = self._selected_profile_id
++        with sel.prevent(Select.Changed):
++            sel.set_options(self._profile_options())
++            sel.value = self._selected_profile_id
 +
 +    def _refresh_model_selector(self, prof: ProviderProfile) -> None:
 +        msel = self.query_one("#set-model-select", Select)
-+        msel.set_options(self._model_options(prof))
-+        msel.value = prof.active_model
++        with msel.prevent(Select.Changed):
++            msel.set_options(self._model_options(prof))
++            msel.value = prof.active_model
 +        self.query_one("#set-models-summary", Static).update(self._format_models_summary(prof))
 +
 +    def _load_profile_into_inputs(self, prof: ProviderProfile) -> None:
@@ -2260,7 +2270,9 @@ index dd68e99..c9ef5fb 100644
 +            self._selected_profile_id = prof.id
 +            self._refresh_profile_selector()
 +            self.query_one("#set-provider-name", Input).value = prof.name
-+            self.query_one("#set-provider", Select).value = prof.provider
++            proto_sel = self.query_one("#set-provider", Select)
++            with proto_sel.prevent(Select.Changed):
++                proto_sel.value = prof.provider
 +            self.query_one("#set-base-url", Input).value = prof.base_url
 +            self.query_one("#set-secret-ref", Input).value = prof.api_key_ref
 +            self._refresh_model_selector(prof)
@@ -2277,7 +2289,9 @@ index dd68e99..c9ef5fb 100644
 +            self.query_one("#set-thinking-enabled", Switch).value = prof.thinking_enabled
 +            self.query_one("#set-show-thinking", Switch).value = prof.show_thinking
 +            self.query_one("#set-stream-enabled", Switch).value = prof.stream_enabled
-+            self.query_one("#set-reasoning-effort", Select).value = prof.reasoning_effort
++            effort_sel = self.query_one("#set-reasoning-effort", Select)
++            with effort_sel.prevent(Select.Changed):
++                effort_sel.value = prof.reasoning_effort
 +            self.query_one("#set-thinking-budget", Input).value = str(prof.thinking_budget_tokens)
 +        finally:
 +            self._syncing_fields = False
@@ -2295,6 +2309,8 @@ index dd68e99..c9ef5fb 100644
 +    def on_select_changed(self, event: Select.Changed) -> None:
 +        if self._syncing_fields or event.value is Select.BLANK:
 +            return
++        if event.select.value != event.value:
++            return
 +        err = self.query_one("#settings-error", Static)
 +        sid = event.select.id
 +        if sid == "set-profile-select":
@@ -2306,11 +2322,8 @@ index dd68e99..c9ef5fb 100644
 +                err.update("")
 +            except Exception as exc:
 +                err.update(f"Fix current provider before switching: {sanitize_terminal_text(str(exc))}")
-+                self._syncing_fields = True
-+                try:
++                with event.select.prevent(Select.Changed):
 +                    event.select.value = self._selected_profile_id
-+                finally:
-+                    self._syncing_fields = False
 +                return
 +            for prof in self._profiles:
 +                if prof.id == target_id:
@@ -2448,7 +2461,7 @@ index dd68e99..c9ef5fb 100644
              approval_policy = str(self.query_one("#set-approval-policy", Select).value)
              shell_timeout = float(self.query_one("#set-shell-timeout", Input).value.strip())
              workspace_raw = self.query_one("#set-workspace", Input).value.strip()
-@@ -366,24 +716,16 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -366,24 +722,16 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
              tool_mem = int(self.query_one("#set-tool-mem", Input).value.strip())
              scrollback = int(self.query_one("#set-scrollback", Input).value.strip())
  
@@ -2482,7 +2495,7 @@ index dd68e99..c9ef5fb 100644
                  default_mode=self._settings.default_mode,
                  approval_policy=approval_policy,  # type: ignore[arg-type]
                  shell_timeout_seconds=shell_timeout,
-@@ -392,15 +734,12 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -392,15 +740,12 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                  max_scrollback_lines=scrollback,
                  max_in_memory_thinking_turns=self._settings.max_in_memory_thinking_turns,
              )
@@ -2498,7 +2511,7 @@ index dd68e99..c9ef5fb 100644
  class SecretsModal(ModalScreen[bool]):
      """Zero-secret TUI vault manager (add/update/delete secret keys; never displays values)."""
  
-@@ -739,7 +1078,7 @@ class ApprovalPolicyModal(ModalScreen[ApprovalPolicy | None]):
+@@ -739,7 +1084,7 @@ class ApprovalPolicyModal(ModalScreen[ApprovalPolicy | None]):
  
  
  class ToolApprovalModal(ModalScreen[bool]):
@@ -2507,7 +2520,7 @@ index dd68e99..c9ef5fb 100644
  
      DEFAULT_CSS = """
      ToolApprovalModal {
-@@ -747,29 +1086,41 @@ class ToolApprovalModal(ModalScreen[bool]):
+@@ -747,29 +1092,41 @@ class ToolApprovalModal(ModalScreen[bool]):
          background: rgba(10, 15, 28, 0.88);
      }
      #tool-approve-box {
@@ -2555,7 +2568,7 @@ index dd68e99..c9ef5fb 100644
      """
  
      def __init__(
-@@ -783,24 +1134,60 @@ class ToolApprovalModal(ModalScreen[bool]):
+@@ -783,24 +1140,60 @@ class ToolApprovalModal(ModalScreen[bool]):
          super().__init__()
          self._tool_name = sanitize_terminal_text(tool_name)
          self._safety = safety
@@ -2616,7 +2629,7 @@ index dd68e99..c9ef5fb 100644
 +            body = self.query_one("#tool-approval-body", Static)
 +            toggle_btn = self.query_one("#toggle-raw-json", Button)
 +            if self._showing_raw_json:
-+                body.update(self._raw_json_preview)
++                body.update(Text(self._raw_json_preview))
 +                toggle_btn.label = "Show Readable View"
 +            else:
 +                body.update(build_markdown_renderable(self._human_markdown))
@@ -2866,7 +2879,7 @@ index 94e64fe..034b42f 100644
      harness_home = tmp_path / ".em-harness"
 diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
 new file mode 100644
-index 0000000..f832105
+index 0000000..e71e9c2
 --- /dev/null
 +++ b/tests/test_v013_ux_and_providers.py
 @@ -0,0 +1,533 @@
@@ -3337,12 +3350,12 @@ index 0000000..f832105
 +        assert "### Write File" in modal.human_markdown
 +        assert "```python" in modal.human_markdown
 +
-+        # Toggle raw JSON view and back cleanly
++        # Toggle raw JSON view and back cleanly (wait past Textual's 0.5s click chain / active window)
 +        await pilot.click("#toggle-raw-json")
-+        await pilot.pause()
++        await pilot.pause(0.55)
 +        assert modal.showing_raw_json is True
 +        await pilot.click("#toggle-raw-json")
-+        await pilot.pause()
++        await pilot.pause(0.55)
 +        assert modal.showing_raw_json is False
 +
 +        # Approve and verify clean completion
@@ -3378,14 +3391,14 @@ index 0000000..f832105
 +        app.screen.query_one("#btn-upsert-model", Button).scroll_visible(animate=False)
 +        await pilot.pause()
 +        await pilot.click("#btn-upsert-model")
-+        await pilot.pause()
++        await pilot.pause(0.55)
 +
 +        app.screen.query_one("#set-model", Input).value = "deepseek-r1:14b"
 +        app.screen.query_one("#set-context-window", Input).value = "65536"
 +        app.screen.query_one("#btn-upsert-model", Button).scroll_visible(animate=False)
-+        await pilot.pause()
++        await pilot.pause(0.1)
 +        await pilot.click("#btn-upsert-model")
-+        await pilot.pause()
++        await pilot.pause(0.55)
 +
 +        await pilot.click("#save")
 +        await pilot.pause()
