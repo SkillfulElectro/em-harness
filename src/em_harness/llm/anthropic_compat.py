@@ -32,18 +32,22 @@ class AnthropicCompatibleProvider(LLMProvider):
         wire_messages: list[dict[str, Any]] = []
         for msg in messages:
             if msg.role == "tool":
-                wire_messages.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": msg.tool_call_id or "toolu_0",
-                                "content": msg.content,
-                            }
-                        ],
-                    }
-                )
+                tool_block = {
+                    "type": "tool_result",
+                    "tool_use_id": msg.tool_call_id or "toolu_0",
+                    "content": msg.content,
+                }
+                # Group consecutive tool_result blocks into one user turn (required by Anthropic)
+                if (
+                    wire_messages
+                    and wire_messages[-1]["role"] == "user"
+                    and isinstance(wire_messages[-1]["content"], list)
+                    and wire_messages[-1]["content"]
+                    and wire_messages[-1]["content"][0].get("type") == "tool_result"
+                ):
+                    wire_messages[-1]["content"].append(tool_block)
+                else:
+                    wire_messages.append({"role": "user", "content": [tool_block]})
             elif msg.role == "assistant" and msg.tool_calls:
                 blocks: list[dict[str, Any]] = []
                 if msg.content:
@@ -61,11 +65,19 @@ class AnthropicCompatibleProvider(LLMProvider):
             else:
                 wire_messages.append({"role": msg.role, "content": msg.content})
 
+        effective_max_tokens = self.max_tokens
         payload: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": self.max_tokens,
+            "max_tokens": effective_max_tokens,
             "messages": wire_messages,
         }
+        if self.thinking_enabled and self.thinking_budget_tokens >= 1024:
+            if effective_max_tokens <= self.thinking_budget_tokens:
+                payload["max_tokens"] = self.thinking_budget_tokens + 1024
+            payload["thinking"] = {
+                "type": "enabled",
+                "budget_tokens": self.thinking_budget_tokens,
+            }
         if system_prompt:
             payload["system"] = system_prompt
         if tools:
@@ -81,10 +93,17 @@ class AnthropicCompatibleProvider(LLMProvider):
 
     def parse_response(self, data: dict[str, Any]) -> LLMResponse:
         text_parts: list[str] = []
+        thinking_parts: list[str] = []
         parsed_calls: list[ToolCall] = []
         for idx, block in enumerate(data.get("content") or []):
             block_type = block.get("type")
-            if block_type == "text":
+            if block_type == "thinking":
+                thought = str(block.get("thinking", "")).strip()
+                if thought:
+                    thinking_parts.append(thought)
+            elif block_type == "redacted_thinking":
+                thinking_parts.append("[redacted thinking block]")
+            elif block_type == "text":
                 text_parts.append(str(block.get("text", "")))
             elif block_type == "tool_use":
                 raw_input = block.get("input")
@@ -95,11 +114,19 @@ class AnthropicCompatibleProvider(LLMProvider):
                         arguments=raw_input if isinstance(raw_input, dict) else {},
                     )
                 )
+        raw_usage = data.get("usage") or {}
+        usage: dict[str, int] = {}
+        if isinstance(raw_usage.get("input_tokens"), int):
+            usage["prompt_tokens"] = raw_usage["input_tokens"]
+        if isinstance(raw_usage.get("output_tokens"), int):
+            usage["completion_tokens"] = raw_usage["output_tokens"]
         return LLMResponse(
             content="\n".join(part for part in text_parts if part),
+            thinking="\n\n".join(thinking_parts),
             tool_calls=parsed_calls,
             model=str(data.get("model", self.model)),
             stop_reason=data.get("stop_reason"),
+            usage=usage,
         )
 
     async def complete(

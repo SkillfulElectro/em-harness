@@ -87,6 +87,7 @@ class SecurityPolicy:
             self.package_root,
             self.harness_home / ".git",
             self.harness_home / "settings.json",
+            self.harness_home / "sessions",
             self.modes_dir / "base",
             self.modes_dir / "customization",
         ]

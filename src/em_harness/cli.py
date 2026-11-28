@@ -46,6 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override ~/.em-harness directory location.",
     )
+    parser.add_argument(
+        "--session",
+        type=str,
+        default=None,
+        help="Resume a saved chat session ID in the TUI.",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -89,6 +95,40 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Model context window in tokens (prompted interactively if model size is unknown)",
     )
+    provider_set.add_argument(
+        "--thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable model thinking/reasoning mode",
+    )
+    provider_set.add_argument(
+        "--reasoning-effort",
+        choices=["off", "low", "medium", "high"],
+        default=None,
+        help="Reasoning effort for OpenAI-compatible reasoning models",
+    )
+    provider_set.add_argument(
+        "--thinking-budget",
+        type=int,
+        default=None,
+        help="Thinking token budget for Anthropic/Gemini models",
+    )
+    provider_set.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Maximum completion output tokens",
+    )
+
+    # Persistent chat history subcommands
+    chats_parser = subparsers.add_parser("chats", help="Manage persistent JSONL chat history sessions")
+    chats_sub = chats_parser.add_subparsers(dest="chats_action", required=True)
+    chats_list = chats_sub.add_parser("list", help="List saved chat sessions")
+    chats_list.add_argument("--limit", type=int, default=20)
+    chats_show = chats_sub.add_parser("show", help="Print messages in a saved chat session")
+    chats_show.add_argument("session_id", help="Chat session ID")
+    chats_del = chats_sub.add_parser("delete", help="Delete a saved chat session")
+    chats_del.add_argument("session_id", help="Chat session ID")
 
     # Versioning & rollback subcommands
     history_parser = subparsers.add_parser("history", help="Show pure-Python Git history of ~/.em-harness")
@@ -184,15 +224,58 @@ def main(argv: list[str] | None = None) -> int:
                 base_url=args.base_url or DEFAULT_ENDPOINTS[provider],
                 model=chosen_model,
                 api_key_ref=secret_ref,
+                max_tokens=args.max_tokens or settings.llm.max_tokens,
                 context_window_tokens=args.context_window,
+                compaction_threshold=settings.llm.compaction_threshold,
+                thinking_enabled=(
+                    args.thinking if args.thinking is not None else settings.llm.thinking_enabled
+                ),
+                reasoning_effort=args.reasoning_effort or settings.llm.reasoning_effort,
+                thinking_budget_tokens=(
+                    args.thinking_budget
+                    if args.thinking_budget is not None
+                    else settings.llm.thinking_budget_tokens
+                ),
+                show_thinking=settings.llm.show_thinking,
             )
             save_settings(settings, harness_home=harness_home)
             git_store.commit_all(f"config: update LLM provider to {provider} ({settings.llm.model})")
             print(
-                f"Updated provider to {provider} ({settings.llm.model}, context={resolved_window} tokens) "
-                f"-> {settings.llm.base_url}"
+                f"Updated provider to {provider} ({settings.llm.model}, context={resolved_window} tokens, "
+                f"thinking={'on' if settings.llm.thinking_enabled else 'off'}) -> {settings.llm.base_url}"
             )
             return 0
+
+    if args.command == "chats":
+        from em_harness.history.store import ChatHistoryStore
+        from em_harness.security.sanitizer import sanitize_terminal_text
+
+        store = ChatHistoryStore(harness_home)
+        if args.chats_action == "list":
+            sessions = store.list_sessions(limit=args.limit)
+            if not sessions:
+                print("No saved chat sessions yet.")
+                return 0
+            for meta in sessions:
+                print(
+                    f"  {meta.session_id}  [{meta.mode}]  ({meta.message_count} msgs)  "
+                    f"{meta.updated_at}  {sanitize_terminal_text(meta.title)}"
+                )
+            return 0
+        if args.chats_action == "show":
+            msgs = store.load_messages(args.session_id)
+            for msg in msgs:
+                if msg.thinking:
+                    print(f"[thinking] {sanitize_terminal_text(msg.thinking)}")
+                print(f"{msg.role.upper()}: {sanitize_terminal_text(msg.content)}")
+            return 0
+        if args.chats_action == "delete":
+            removed = store.delete_session(args.session_id)
+            if removed:
+                print(f"Deleted chat session '{args.session_id}'.")
+                return 0
+            print(f"Chat session '{args.session_id}' was not found.", file=sys.stderr)
+            return 1
 
     if args.command == "history":
         entries = git_store.history(limit=args.limit)
@@ -216,11 +299,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {info.name:<18} [{tag}]  {info.description}")
         return 0
 
-    # Default action: launch the Textual TUI
+    # Default action: launch the Textual TUI (lazy import to keep CLI fast & minimal RAM)
     workspace = canonicalize_workspace(args.workspace or Path.cwd())
     from em_harness.tui.app import EMHarnessApp
 
-    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
+    app = EMHarnessApp(
+        workspace=workspace,
+        harness_home=harness_home,
+        initial_session_id=args.session,
+    )
     app.run()
     return 0
 

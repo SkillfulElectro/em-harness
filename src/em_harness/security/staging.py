@@ -69,6 +69,43 @@ class StagingBuffer:
         self._pending[target] = change
         return change
 
+    def stage_delete(self, mode_name: str, relative_path: str) -> StagedChange:
+        target = self._policy.assert_customization_target_allowed(mode_name, relative_path)
+        if not target.exists():
+            raise FileNotFoundError(f"Cannot stage delete; file does not exist: modes/{mode_name}/{relative_path}")
+        old_content = target.read_text(encoding="utf-8")
+        display_name = f"modes/{mode_name}/{relative_path}"
+        diff_lines = list(
+            difflib.unified_diff(
+                old_content.splitlines(keepends=True),
+                [],
+                fromfile=f"a/{display_name}",
+                tofile="/dev/null",
+                lineterm="",
+            )
+        )
+        change = StagedChange(
+            mode_name=mode_name,
+            relative_path=relative_path,
+            target_path=target,
+            action="delete",
+            old_content=old_content,
+            new_content="",
+            unified_diff="\n".join(line.rstrip("\n") for line in diff_lines),
+        )
+        self._pending[target] = change
+        return change
+
+    def list_staged(self) -> list[dict[str, str]]:
+        return [
+            {
+                "mode_name": c.mode_name,
+                "relative_path": c.relative_path,
+                "action": c.action,
+            }
+            for c in self._pending.values()
+        ]
+
     def clear(self) -> None:
         self._pending.clear()
 
@@ -78,6 +115,8 @@ class StagingBuffer:
         requested_capabilities: dict[str, list[str]] = {}
 
         for change in changes:
+            if change.action == "delete":
+                continue
             if change.relative_path == "mcpservers.json":
                 mcp_warnings.extend(self._audit_mcp_change(change))
             elif change.relative_path == "mode.json":
@@ -102,10 +141,13 @@ class StagingBuffer:
 
         applied_paths: list[str] = []
         for change in self._pending.values():
-            # Re-verify immutability policy right before disk write
+            # Re-verify immutability policy right before disk write/delete
             self._policy.assert_customization_target_allowed(change.mode_name, change.relative_path)
-            change.target_path.parent.mkdir(parents=True, exist_ok=True)
-            change.target_path.write_text(change.new_content, encoding="utf-8")
+            if change.action == "delete":
+                change.target_path.unlink(missing_ok=True)
+            else:
+                change.target_path.parent.mkdir(parents=True, exist_ok=True)
+                change.target_path.write_text(change.new_content, encoding="utf-8")
             applied_paths.append(f"modes/{change.mode_name}/{change.relative_path}")
 
         commit_message = summary or f"customization: approved {len(applied_paths)} file(s): {', '.join(applied_paths)}"

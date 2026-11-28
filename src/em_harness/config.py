@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 ProviderType = Literal["openai", "anthropic", "gemini"]
+ReasoningEffort = Literal["off", "low", "medium", "high"]
 
 DEFAULT_ENDPOINTS: dict[ProviderType, str] = {
     "openai": "https://api.openai.com/v1",
@@ -52,6 +53,24 @@ class ProviderSettings(BaseModel):
         le=0.95,
         description="Trigger automatic context compaction when estimated usage reaches this ratio.",
     )
+    thinking_enabled: bool = Field(
+        default=True,
+        description="Enable native provider thinking/reasoning blocks when supported.",
+    )
+    reasoning_effort: ReasoningEffort = Field(
+        default="medium",
+        description="Reasoning depth for OpenAI-compatible reasoning models (off/low/medium/high).",
+    )
+    thinking_budget_tokens: int = Field(
+        default=2048,
+        ge=0,
+        le=65536,
+        description="Thinking token budget for Anthropic/Gemini thinking-capable models.",
+    )
+    show_thinking: bool = Field(
+        default=True,
+        description="Display sanitized model reasoning blocks in the TUI.",
+    )
 
     @field_validator("api_key_ref")
     @classmethod
@@ -88,6 +107,8 @@ class HarnessSettings(BaseModel):
     default_mode: str = "base"
     tool_timeout_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
     tool_max_memory_mb: int = Field(default=64, ge=8, le=512)
+    max_scrollback_lines: int = Field(default=500, ge=100, le=5000)
+    max_in_memory_thinking_turns: int = Field(default=2, ge=0, le=20)
 
 
 def get_harness_home(override: Path | None = None) -> Path:

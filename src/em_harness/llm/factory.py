@@ -24,6 +24,9 @@ def create_provider(settings: ProviderSettings, vault: SecretVault) -> LLMProvid
         "api_key": api_key,
         "timeout_seconds": settings.timeout_seconds,
         "max_tokens": settings.max_tokens,
+        "thinking_enabled": settings.thinking_enabled,
+        "reasoning_effort": settings.reasoning_effort,
+        "thinking_budget_tokens": settings.thinking_budget_tokens,
     }
     if settings.provider == "openai":
         return OpenAICompatibleProvider(**common_kwargs)

@@ -50,7 +50,7 @@ class DulwichConfigStore:
     def _collect_tracked_relpaths(self) -> list[str]:
         paths: list[str] = []
         for root, dirs, files in os.walk(self.repo_path):
-            dirs[:] = [d for d in dirs if d != ".git" and d != "__pycache__"]
+            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "sessions")]
             for fname in files:
                 full = Path(root) / fname
                 rel = full.relative_to(self.repo_path).as_posix()
@@ -145,9 +145,9 @@ class DulwichConfigStore:
             commit_obj = repo[commit_id]
             tree_id = commit_obj.tree
 
-            # Clean non-.git working files before restoring snapshot
+            # Clean non-.git / non-sessions working files before restoring snapshot
             for child in list(self.repo_path.iterdir()):
-                if child.name == ".git":
+                if child.name in (".git", "sessions"):
                     continue
                 if child.is_dir():
                     for sub_root, sub_dirs, sub_files in os.walk(child, topdown=False):
