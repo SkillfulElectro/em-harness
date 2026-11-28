@@ -1,0 +1,3865 @@
+diff --git a/README.md b/README.md
+index 0036f41..8a23b9b 100644
+--- a/README.md
++++ b/README.md
+@@ -6,7 +6,9 @@ EM Harness is a lightweight, cross-platform, self-evolving, multi-mode Python AI
+ 
+ - **Multi-Provider LLM Support**: Native adapters for **OpenAI-compatible**, **Anthropic-compatible**, and **Gemini-compatible** servers (including local Ollama, vLLM, LM Studio, LiteLLM, Anthropic proxies, and Google Gemini API endpoints).
+ - **Full TUI Configuration Parity**: Everything configurable via CLI commands (LLM provider/base URL/model/thinking, vaulted secrets, workspace path, context window, sandbox limits, mode switching, chat sessions, and Dulwich Git rollbacks) is directly configurable inside the TUI via modal dialogs (`F2`-`F6`, `Ctrl+T`, `Ctrl+G`, `Ctrl+U`) and slash commands.
+-- **Selectable Real-Time Streaming Mode**: Native SSE streaming across OpenAI-compatible, Anthropic-compatible, and Gemini-compatible servers, toggleable anytime via `F7`, `/stream [on|off]`, `F2 Settings`, or `em-harness provider set --stream/--no-stream`.
++- **Selectable Real-Time Streaming Mode & Stop Control**: Native SSE streaming across OpenAI-compatible, Anthropic-compatible, and Gemini-compatible servers (`F7` / `/stream`), running in a non-blocking background task with an instant **Stop** button (`Esc` / `/stop`) and smooth scroll-anywhere chat viewport while generating.
++- **Built-In `agent` Mode (Zero MCP Servers)**: Includes all 16 `modelcontextprotocol/servers/src/filesystem` tools (`read_text_file`, `read_file`, `read_media_file`, `read_multiple_files`, `write_file`, `append_file`, `edit_file`, `create_directory`, `list_directory`, `list_directory_with_sizes`, `directory_tree`, `move_file`, `copy_file`, `search_files`, `get_file_info`, `list_allowed_directories`), a cancellable workspace `shell` tool for running tests/linters/bug checks, and a `fetch` tool backed by **MarkItDown**.
++- **Selectable Tool Approval Policy**: Switch anytime via the `F8 Approval` button (`/approval`, `F2 Settings`, or `em-harness approval set`) between **Auto Approval**, **Auto Safe Approval**, and **Always Review**.
+ - **Readable Markdown TUI Message Boxes**: Distinct, bordered Markdown-rendered boxes for **User Text**, **Assistant Thinking**, and **Assistant Response** with live streaming updates and OSC-8 hyperlink isolation.
+ - **Model Thinking & Reasoning Support**: Native thinking/reasoning support across OpenAI-compatible (`reasoning_effort`, `reasoning_content`, `<think>` tags), Anthropic-compatible (`thinking` blocks), and Gemini-compatible (`thinkingConfig` / `thought` parts) with toggleable TUI display (`Ctrl+T` / `/thinking`).
+ - **Persistent Lightweight Chat History**: Disk-backed JSONL chat sessions (`~/.em-harness/sessions/`) with O(1) append and zero-RAM lazy session listing (`F5` / `/chats`), strictly isolated from `customization` mode.
+@@ -14,6 +16,7 @@ EM Harness is a lightweight, cross-platform, self-evolving, multi-mode Python AI
+ - **Isolated Mode Workspaces**: Each mode under `~/.em-harness/modes/<name>/` contains its own `system_prompt.md`, `mode.json`, `mcpservers.json`, `skills/`, and `tools/`.
+ - **Immutable Built-in Modes**:
+   - `base`: Hardcoded, read-only minimal chat mode with zero tools and zero MCP servers.
++  - `agent`: Built-in autonomous coding & debugging mode with built-in filesystem tools, workspace `shell` execution, and MarkItDown `fetch` (zero MCP servers).
+   - `customization`: Meta-builder mode equipped with multi-step staging tools (`list_modes`, `read_mode_file`, `stage_mode_file`, `stage_delete_mode_file`, `list_staged_changes`, `open_diff_review`) to build new modes, custom Python tools, skills, prompts, and MCP configs via staged diffs only.
+ - **Zero-Secret Configuration**: API keys are stored in the OS keychain (`keyring`) with an isolated `0600` fallback vault outside `~/.em-harness/` and referenced via `${secret:KEY_NAME}`.
+ - **Sandboxed Custom Tools**: Agent-authored Python tools execute strictly inside `pydantic-monty` with memory/time limits and permission-checked host capabilities (`fs:read_workspace`, `fs:write_workspace`, `fs:list_workspace`).
+@@ -45,7 +48,8 @@ em-harness provider set --provider openai --base-url https://api.openai.com/v1 -
+ | `em-harness provider show/set` | `F2` / `/settings` / `F7` | Configure OpenAI, Anthropic, or Gemini server, streaming & thinking |
+ | `em-harness chats list/show/delete` | `F5` / `/chats` | Browse, inspect, or delete saved chat sessions |
+ | `em-harness history` / `rollback` | `Ctrl+G` / `/history` | View `dulwich` Git commits and roll back `~/.em-harness/` |
+-| `em-harness modes list` | `F4` / `/modes` | Inspect and switch built-in and custom modes |
++| `em-harness approval show/set` | `F8` / `/approval` | Select Auto Approval, Auto Safe Approval, or Always Review |
++| `em-harness modes list` | `F4` / `/modes` | Inspect and switch built-in (`base`, `agent`, `customization`) and custom modes |
+ 
+ ## Context Compaction & Unknown Model Windows
+ 
+@@ -81,7 +85,7 @@ Drop unified diff `.patch` files into `patches/` (for example `patches/0001-my-f
+ ## Releasing via GitHub Actions
+ 
+ Trigger **.github/workflows/release.yml** via `workflow_dispatch` with:
+-- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.1`)
++- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.2`)
+ - `prerelease`: `false` or `true`
+ 
+ The pipeline applies all `patches/*.patch` files in sorted order, runs the full test suite, builds single-file executables for Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`), bundles `monty` / `monty.exe`, runs `--version` smoke tests, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
+diff --git a/pyproject.toml b/pyproject.toml
+index e300cc5..41cd52f 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.1.1"
++version = "0.1.2"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+@@ -17,6 +17,7 @@ dependencies = [
+   "pydantic-monty>=0.1.0",
+   "dulwich>=0.22.0",
+   "keyring>=25.0.0",
++  "markitdown>=0.1.0",
+ ]
+ 
+ [project.optional-dependencies]
+diff --git a/scripts/build_binary.py b/scripts/build_binary.py
+index 56e8013..ea0fd6d 100644
+--- a/scripts/build_binary.py
++++ b/scripts/build_binary.py
+@@ -52,6 +52,10 @@ def main() -> int:
+         "dulwich",
+         "--collect-submodules",
+         "keyring",
++        "--collect-submodules",
++        "markitdown",
++        "--collect-data",
++        "magika",
+         str(entrypoint),
+     ]
+     print("Running PyInstaller:", " ".join(cmd))
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index dafeb70..631ef19 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.1.1"
++__version__ = "0.1.2"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/cli.py b/src/em_harness/cli.py
+index 2cfda10..625472a 100644
+--- a/src/em_harness/cli.py
++++ b/src/em_harness/cli.py
+@@ -19,6 +19,7 @@ from em_harness.config import (
+ )
+ from em_harness.llm.context import resolve_context_window
+ from em_harness.modes.manager import ModeManager
++from em_harness.security.approval import APPROVAL_POLICY_LABELS
+ from em_harness.security.paths import canonicalize_workspace
+ from em_harness.security.secrets import SecretVault
+ from em_harness.versioning.git_store import DulwichConfigStore
+@@ -52,6 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
+         default=None,
+         help="Resume a saved chat session ID in the TUI.",
+     )
++    parser.add_argument(
++        "--mode",
++        type=str,
++        default=None,
++        help="Initial mode to open in TUI (e.g., base, agent, customization, or a custom mode).",
++    )
+ 
+     subparsers = parser.add_subparsers(dest="command")
+ 
+@@ -143,6 +150,19 @@ def build_parser() -> argparse.ArgumentParser:
+     rollback_parser = subparsers.add_parser("rollback", help="Roll back ~/.em-harness to a commit SHA")
+     rollback_parser.add_argument("commit_sha", help="Full or abbreviated Git commit SHA")
+ 
++    # Tool approval policy subcommands
++    approval_parser = subparsers.add_parser(
++        "approval", help="Configure tool approval policy (auto_approve, auto_safe, always_review)"
++    )
++    approval_sub = approval_parser.add_subparsers(dest="approval_action", required=True)
++    approval_sub.add_parser("show", help="Show active tool approval policy")
++    approval_set = approval_sub.add_parser("set", help="Update tool approval policy")
++    approval_set.add_argument(
++        "policy",
++        choices=["auto_approve", "auto_safe", "always_review"],
++        help="Approval policy mode",
++    )
++
+     # Mode listing subcommand
+     modes_parser = subparsers.add_parser("modes", help="Inspect installed agent modes")
+     modes_sub = modes_parser.add_subparsers(dest="modes_action", required=True)
+@@ -301,6 +321,20 @@ def main(argv: list[str] | None = None) -> int:
+         print(f"Rolled back ~/.em-harness to {args.commit_sha} (recorded commit {new_sha[:8]}).")
+         return 0
+ 
++    if args.command == "approval":
++        settings = load_settings(harness_home)
++        if args.approval_action == "show":
++            label = APPROVAL_POLICY_LABELS[settings.approval_policy]
++            print(f"{settings.approval_policy} ({label})")
++            return 0
++        if args.approval_action == "set":
++            settings.approval_policy = args.policy
++            save_settings(settings, harness_home=harness_home)
++            git_store.commit_all(f"config: set approval policy to {args.policy}")
++            label = APPROVAL_POLICY_LABELS[settings.approval_policy]
++            print(f"Updated tool approval policy to {args.policy} ({label}).")
++            return 0
++
+     if args.command == "modes":
+         workspace = canonicalize_workspace(args.workspace or Path.cwd())
+         manager = ModeManager(harness_home=harness_home, workspace=workspace, vault=vault, git_store=git_store)
+@@ -317,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
+         workspace=workspace,
+         harness_home=harness_home,
+         initial_session_id=args.session,
++        initial_mode=args.mode,
+     )
+     app.run()
+     return 0
+diff --git a/src/em_harness/config.py b/src/em_harness/config.py
+index be3b063..d84f6c0 100644
+--- a/src/em_harness/config.py
++++ b/src/em_harness/config.py
+@@ -8,6 +8,8 @@ from typing import Literal
+ 
+ from pydantic import BaseModel, Field, field_validator
+ 
++from em_harness.security.approval import ApprovalPolicy
++
+ ProviderType = Literal["openai", "anthropic", "gemini"]
+ ReasoningEffort = Literal["off", "low", "medium", "high"]
+ 
+@@ -109,6 +111,11 @@ class HarnessSettings(BaseModel):
+         description="User-supplied context window sizes (in tokens) keyed by model name.",
+     )
+     default_mode: str = "base"
++    approval_policy: ApprovalPolicy = Field(
++        default="auto_safe",
++        description="Tool approval policy: 'auto_approve', 'auto_safe', or 'always_review'.",
++    )
++    shell_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+     tool_timeout_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
+     tool_max_memory_mb: int = Field(default=64, ge=8, le=512)
+     max_scrollback_lines: int = Field(default=500, ge=100, le=5000)
+diff --git a/src/em_harness/modes/builtin.py b/src/em_harness/modes/builtin.py
+index 4f874cf..d398755 100644
+--- a/src/em_harness/modes/builtin.py
++++ b/src/em_harness/modes/builtin.py
+@@ -1,4 +1,4 @@
+-"""Hardcoded & immutable built-in modes (`base` and `customization`)."""
++"""Hardcoded & immutable built-in modes (`base`, `agent`, and `customization`)."""
+ 
+ from __future__ import annotations
+ 
+@@ -6,9 +6,42 @@ from em_harness.modes.models import ModeBundle, ModeMetadata
+ 
+ BASE_SYSTEM_PROMPT = """You are EM Harness running in `base` mode.
+ This is a minimal, safe, read-only chat workspace with NO built-in tools and NO MCP servers.
+-Answer user questions clearly and concisely. If the user wants to create or edit agent modes,
+-custom Python tools, skills, system prompts, or MCP servers, call `request_mode_switch` with
+-target_mode="customization"."""
++Answer user questions clearly and concisely.
++- If the user wants to read/edit files, run shell commands/tests to check for bugs, or fetch web docs,
++  call `request_mode_switch` with target_mode="agent".
++- If the user wants to create or edit custom agent modes, Python tools, skills, system prompts, or MCP
++  servers, call `request_mode_switch` with target_mode="customization"."""
++
++AGENT_SYSTEM_PROMPT = """You are EM Harness running in `agent` mode — a built-in autonomous engineering and debugging agent.
++All tools below are built directly into EM Harness (no external MCP servers are used).
++
++Built-in Filesystem Tools (confined to `${workspace}`):
++  - `read_text_file(path, head?, tail?)` / `read_file(path, head?, tail?)`
++  - `read_media_file(path)`
++  - `read_multiple_files(paths)`
++  - `write_file(path, content)` (parent directory must already exist)
++  - `append_file(path, content)`
++  - `edit_file(path, edits, dryRun?)` (prefer `dryRun=true` first for risky edits)
++  - `create_directory(path)`
++  - `list_directory(path)` / `list_directory_with_sizes(path, sortBy?)`
++  - `directory_tree(path, excludePatterns?, depth?)`
++  - `move_file(source, destination)` / `copy_file(source, destination)`
++  - `search_files(path, pattern, excludePatterns?)`
++  - `get_file_info(path)` / `list_allowed_directories()`
++
++Built-in Shell Tool:
++  - `shell(command, cwd?, timeout_seconds?)` — run tests, linters, compilers, git status/diff, and scripts
++    inside `${workspace}` to reproduce issues and verify bug fixes.
++
++Built-in Web Fetch Tool (MarkItDown backbone):
++  - `fetch(url, max_length?, start_index?, timeout_seconds?)` — fetch HTTP(S) URLs and convert HTML or
++    documents into clean Markdown via MarkItDown.
++
++Engineering workflow:
++  1. Inspect relevant files first with `list_directory`, `directory_tree`, `search_files`, and `read_text_file`.
++  2. Make minimal, targeted edits with `edit_file` or `write_file`.
++  3. Always verify changes with `shell` (e.g., `pytest`, `ruff`, `mypy`, build/test commands) to catch bugs early.
++  4. Respect user approval decisions cleanly — if the user denies a tool call, explain alternatives instead of retrying blindly."""
+ 
+ CUSTOMIZATION_SYSTEM_PROMPT = """You are EM Harness running in `customization` mode (Meta-Builder).
+ Your conversation context was wiped on entry for security isolation.
+@@ -49,7 +82,7 @@ Required schemas when creating a new mode or tool:
+      ALWAYS use ${workspace} for workspace paths and ${secret:KEY_NAME} for API keys.
+ 
+ Hard security rules (enforced in harness code):
+-  - You CANNOT read or modify `base`, `customization`, harness source/binary, settings,
++  - You CANNOT read or modify `base`, `agent`, `customization`, harness source/binary, settings,
+     chat history sessions, or the secrets vault.
+   - All changes go to the staging buffer first; call `open_diff_review()` once all needed files
+     are staged so the user can inspect diffs and approve."""
+@@ -67,6 +100,28 @@ BASE_MODE = ModeBundle(
+     tools={},
+ )
+ 
++AGENT_MODE = ModeBundle(
++    metadata=ModeMetadata(
++        name="agent",
++        description=(
++            "Built-in autonomous coding & debugging agent with built-in filesystem tools, "
++            "shell execution, and MarkItDown web fetch (zero MCP servers)."
++        ),
++        allowed_capabilities=[
++            "fs:read_workspace",
++            "fs:write_workspace",
++            "fs:list_workspace",
++            "shell:exec",
++            "net:fetch",
++        ],
++        immutable=True,
++    ),
++    system_prompt=AGENT_SYSTEM_PROMPT,
++    mcp_servers={},
++    skills={},
++    tools={},
++)
++
+ CUSTOMIZATION_MODE = ModeBundle(
+     metadata=ModeMetadata(
+         name="customization",
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index 952933b..c454ed5 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -2,23 +2,28 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
++from dataclasses import dataclass, field
+ import gc
+ import json
+-from dataclasses import dataclass, field
+ from pathlib import Path
+-from typing import Any, Callable
++from typing import Any, Awaitable, Callable
+ 
+ from em_harness.llm.base import LLMProvider, Message, StreamChunk, ToolCall, ToolDefinition
+ from em_harness.mcp.manager import MCPServerManager
+-from em_harness.modes.builtin import BASE_MODE, CUSTOMIZATION_MODE
++from em_harness.modes.builtin import AGENT_MODE, BASE_MODE, CUSTOMIZATION_MODE
+ from em_harness.modes.models import MCPServerConfig, ModeBundle, ModeMetadata, ToolManifest
++from em_harness.security.approval import ApprovalPolicy, ToolSafetyInfo, requires_user_approval
+ from em_harness.security.policy import IMMUTABLE_MODES, SecurityPolicy
+ from em_harness.security.sanitizer import sanitize_terminal_text
+ from em_harness.security.secrets import SecretVault
+ from em_harness.security.staging import StagingBuffer
++from em_harness.tools.fetch import FETCH_TOOL_DEFINITION, run_fetch_tool
++from em_harness.tools.filesystem import FilesystemToolkit
++from em_harness.tools.shell import SHELL_TOOL_DEFINITION, run_shell_tool
+ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+-MAX_AGENT_TOOL_ROUNDS = 12
++MAX_AGENT_TOOL_ROUNDS = 24
+ 
+ 
+ @dataclass(slots=True)
+@@ -57,15 +62,31 @@ class ModeManager:
+         self.conversation: list[Message] = []
+         self.context_wipe_count: int = 0
+         self._sandbox_runner: Any | None = None
++        self._fs_toolkit: FilesystemToolkit | None = None
+ 
+     def set_workspace(self, new_workspace: Path) -> None:
+         """Update canonical workspace and unload stale sandbox runner."""
+         self.workspace = new_workspace.resolve()
+         self.mcp_manager.workspace = self.workspace
+         self._sandbox_runner = None
++        if self._fs_toolkit is not None:
++            self._fs_toolkit.set_workspace(self.workspace)
++
++    def _get_fs_toolkit(self) -> FilesystemToolkit:
++        if self._fs_toolkit is None:
++            self._fs_toolkit = FilesystemToolkit(
++                workspace=self.workspace,
++                policy=self.policy,
++                vault=self.vault,
++            )
++        return self._fs_toolkit
+ 
+     def list_modes(self) -> list[ModeMetadata]:
+-        modes: list[ModeMetadata] = [BASE_MODE.metadata, CUSTOMIZATION_MODE.metadata]
++        modes: list[ModeMetadata] = [
++            BASE_MODE.metadata,
++            AGENT_MODE.metadata,
++            CUSTOMIZATION_MODE.metadata,
++        ]
+         modes_dir = self.harness_home / "modes"
+         if not modes_dir.exists():
+             return modes
+@@ -114,7 +135,7 @@ class ModeManager:
+         return found
+ 
+     def read_mode_file(self, mode_name: str, relative_path: str) -> str:
+-        """Read a file from a non-immutable mode (strictly blocked for base/customization/vault)."""
++        """Read a file from a non-immutable mode (strictly blocked for base/agent/customization/vault)."""
+         if self.active_mode.metadata.name != "customization":
+             raise PermissionError("Reading mode files directly is only permitted in customization mode.")
+         target = self.policy.assert_customization_target_allowed(mode_name, relative_path)
+@@ -127,6 +148,8 @@ class ModeManager:
+         name = mode_name.strip().lower()
+         if name == "base":
+             return BASE_MODE
++        if name == "agent":
++            return AGENT_MODE
+         if name == "customization":
+             return CUSTOMIZATION_MODE
+ 
+@@ -187,6 +210,9 @@ class ModeManager:
+         if self._sandbox_runner is not None and not self.active_mode.tools:
+             self._sandbox_runner = None
+             unloaded.append("monty_sandbox_runner")
++        if self._fs_toolkit is not None and self.active_mode.metadata.name != "agent":
++            self._fs_toolkit = None
++            unloaded.append("agent_filesystem_toolkit")
+         if self.active_mode.metadata.name != "customization" and not self.staging.build_review().is_empty:
+             self.staging.clear()
+             unloaded.append("stale_staging_buffer")
+@@ -196,7 +222,7 @@ class ModeManager:
+         """Switch active mode ONLY with explicit user approval.
+ 
+         - Shuts down previous mode's MCP servers cleanly.
+-        - Unloads outgoing mode bundle & idle sandbox runner.
++        - Unloads outgoing mode bundle & idle sandbox/filesystem runners.
+         - Enforces HARD CONTEXT ISOLATION (wipes conversation history) on entering customization.
+         - Starts only the new mode's MCP servers.
+         """
+@@ -220,8 +246,10 @@ class ModeManager:
+         self.active_mode = next_bundle
+         if not next_bundle.tools:
+             self._sandbox_runner = None
++        if next_bundle.metadata.name != "agent":
++            self._fs_toolkit = None
+ 
+-        # Start only the incoming mode's MCP servers (base & customization have zero)
++        # Start only the incoming mode's MCP servers (base, agent & customization have zero)
+         if next_bundle.mcp_servers:
+             await self.mcp_manager.start_servers(next_bundle.mcp_servers)
+ 
+@@ -254,31 +282,30 @@ class ModeManager:
+             )
+         ]
+ 
+-        if self.active_mode.metadata.name == "base":
+-            # Base mode has NO built-in tools and NO MCP servers
++        active_name = self.active_mode.metadata.name
++
++        if active_name == "agent":
++            tools.extend(self._get_fs_toolkit().get_tool_definitions())
++            tools.append(SHELL_TOOL_DEFINITION)
++            tools.append(FETCH_TOOL_DEFINITION)
+             return tools
+ 
+-        if self.active_mode.metadata.name == "customization":
++        if active_name == "customization":
+             tools.extend(
+                 [
+                     ToolDefinition(
+                         name="list_modes",
+-                        description=(
+-                            "List all installed agent modes and the files inside non-immutable custom modes."
+-                        ),
++                        description="List all installed modes and files inside non-immutable custom modes.",
+                         input_schema={"type": "object", "properties": {}},
+                     ),
+                     ToolDefinition(
+                         name="read_mode_file",
+-                        description=(
+-                            "Read an existing file inside a non-immutable mode "
+-                            "(mode.json, system_prompt.md, mcpservers.json, skills/*, tools/*)."
+-                        ),
++                        description="Read a file inside a non-immutable custom mode directory.",
+                         input_schema={
+                             "type": "object",
+                             "properties": {
+-                                "mode_name": {"type": "string", "description": "Target custom mode name"},
+-                                "relative_path": {"type": "string", "description": "Relative file path inside the mode"},
++                                "mode_name": {"type": "string"},
++                                "relative_path": {"type": "string"},
+                             },
+                             "required": ["mode_name", "relative_path"],
+                         },
+@@ -286,14 +313,13 @@ class ModeManager:
+                     ToolDefinition(
+                         name="stage_mode_file",
+                         description=(
+-                            "Stage creating or updating a file for a new or existing custom mode "
+-                            "(never base/customization). Use this to create mode.json, system_prompt.md, "
+-                            "mcpservers.json, skills/*.md, tools/*.json, and tools/*.py."
++                            "Stage creating or updating a file in a custom mode (mode.json, system_prompt.md, "
++                            "mcpservers.json, skills/<name>.md, tools/<name>.json, tools/<name>.py)."
+                         ),
+                         input_schema={
+                             "type": "object",
+                             "properties": {
+-                                "mode_name": {"type": "string", "description": "Lowercase mode name (2-32 chars)"},
++                                "mode_name": {"type": "string", "description": "Target custom mode name"},
+                                 "relative_path": {"type": "string", "description": "Path inside mode directory"},
+                                 "content": {"type": "string", "description": "Complete UTF-8 file content"},
+                             },
+@@ -396,7 +422,7 @@ class ModeManager:
+         tool_timeout_seconds: float = 5.0,
+         tool_max_memory_mb: int = 64,
+     ) -> dict[str, Any]:
+-        """Execute a single normalized tool call under active-mode security boundaries."""
++        """Execute a single synchronous normalized tool call under active-mode security boundaries."""
+         name = call.name
+         args = call.arguments or {}
+ 
+@@ -410,8 +436,19 @@ class ModeManager:
+                 "__ui_action__": "mode_switch",
+             }
+ 
++        active_name = self.active_mode.metadata.name
++
++        # Built-in agent mode filesystem tools (sync)
++        if active_name == "agent":
++            fs = self._get_fs_toolkit()
++            if name in fs.tool_names:
++                return fs.execute(name, args)
++            if name in {"shell", "fetch"}:
++                raise RuntimeError(f"Tool {name!r} requires async execution via execute_tool_call_async().")
++            raise KeyError(f"Unknown tool {name!r} in active mode 'agent'.")
++
+         # Customization mode meta-builder tools
+-        if self.active_mode.metadata.name == "customization":
++        if active_name == "customization":
+             if name == "list_modes":
+                 modes_payload = []
+                 for meta in self.list_modes():
+@@ -465,7 +502,7 @@ class ModeManager:
+ 
+             raise PermissionError(f"Tool {name!r} is not available in customization mode.")
+ 
+-        if self.active_mode.metadata.name == "base":
++        if active_name == "base":
+             raise PermissionError("base mode has zero tools and cannot execute custom tools.")
+ 
+         # Custom mode sandboxed Python tools
+@@ -489,7 +526,46 @@ class ModeManager:
+                 "capabilities_used": result.capabilities_used,
+             }
+ 
+-        raise KeyError(f"Unknown tool {name!r} in active mode {self.active_mode.metadata.name!r}.")
++        raise KeyError(f"Unknown tool {name!r} in active mode {active_name!r}.")
++
++    async def execute_tool_call_async(
++        self,
++        call: ToolCall,
++        *,
++        tool_timeout_seconds: float = 5.0,
++        tool_max_memory_mb: int = 64,
++        shell_timeout_seconds: float = 30.0,
++        fetch_transport: Any | None = None,
++    ) -> dict[str, Any]:
++        """Execute any tool call asynchronously without blocking the Textual event loop."""
++        active_name = self.active_mode.metadata.name
++        args = call.arguments or {}
++
++        if active_name == "agent":
++            if call.name == "shell":
++                return await run_shell_tool(
++                    workspace=self.workspace,
++                    arguments=args,
++                    vault=self.vault,
++                    policy=self.policy,
++                    default_timeout=shell_timeout_seconds,
++                )
++            if call.name == "fetch":
++                return await run_fetch_tool(
++                    arguments=args,
++                    vault=self.vault,
++                    transport=fetch_transport,
++                )
++            fs = self._get_fs_toolkit()
++            if call.name in fs.tool_names:
++                return await asyncio.to_thread(fs.execute, call.name, args)
++
++        return await asyncio.to_thread(
++            self.execute_tool_call,
++            call,
++            tool_timeout_seconds=tool_timeout_seconds,
++            tool_max_memory_mb=tool_max_memory_mb,
++        )
+ 
+     async def run_agent_turn(
+         self,
+@@ -497,8 +573,12 @@ class ModeManager:
+         provider: LLMProvider,
+         tool_timeout_seconds: float = 5.0,
+         tool_max_memory_mb: int = 64,
++        shell_timeout_seconds: float = 30.0,
+         max_rounds: int = MAX_AGENT_TOOL_ROUNDS,
+         stream: bool = False,
++        approval_policy: ApprovalPolicy = "auto_safe",
++        approval_callback: Callable[[ToolCall, ToolSafetyInfo], Awaitable[bool]] | None = None,
++        fetch_transport: Any | None = None,
+         on_thinking: Callable[[str], None] | None = None,
+         on_stream_chunk: Callable[[StreamChunk], None] | None = None,
+         on_round_start: Callable[[int], None] | None = None,
+@@ -506,7 +586,7 @@ class ModeManager:
+         on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
+         on_message_appended: Callable[[Message], None] | None = None,
+     ) -> AgentTurnResult:
+-        """Run a full multi-step LLM + tool-calling loop until completion or HITL pause."""
++        """Run a full multi-step LLM + tool-calling loop until completion, stop, or HITL pause."""
+         result = AgentTurnResult(final_text="")
+ 
+         for round_idx in range(max(1, max_rounds)):
+@@ -575,12 +655,49 @@ class ModeManager:
+ 
+             pause_for_hitl = False
+             for call in response.tool_calls:
++                needs_approval, safety_info = requires_user_approval(
++                    approval_policy,
++                    call.name,
++                    call.arguments or {},
++                )
++
++                if needs_approval:
++                    approved = False
++                    if approval_callback is not None:
++                        approved = bool(await approval_callback(call, safety_info))
++                    if not approved:
++                        outcome: dict[str, Any] = {
++                            "status": "denied_by_user",
++                            "error": (
++                                f"Tool '{call.name}' denied under '{approval_policy}' approval policy "
++                                f"({safety_info.reason})."
++                            ),
++                            "risk": safety_info.risk,
++                        }
++                        result.tool_events.append({"tool": call.name, "outcome": outcome})
++                        if on_tool_event:
++                            on_tool_event(call.name, outcome)
++                        tool_msg = Message(
++                            role="tool",
++                            content=json.dumps(outcome, ensure_ascii=False),
++                            tool_call_id=call.id,
++                            tool_name=call.name,
++                        )
++                        self.conversation.append(tool_msg)
++                        if on_message_appended:
++                            on_message_appended(tool_msg)
++                        continue
++
+                 try:
+-                    outcome = self.execute_tool_call(
++                    outcome = await self.execute_tool_call_async(
+                         call,
+                         tool_timeout_seconds=tool_timeout_seconds,
+                         tool_max_memory_mb=tool_max_memory_mb,
++                        shell_timeout_seconds=shell_timeout_seconds,
++                        fetch_transport=fetch_transport,
+                     )
++                except asyncio.CancelledError:
++                    raise
+                 except Exception as exc:
+                     outcome = {
+                         "error": sanitize_terminal_text(self.vault.redact(str(exc))),
+diff --git a/src/em_harness/security/approval.py b/src/em_harness/security/approval.py
+new file mode 100644
+index 0000000..8285a55
+--- /dev/null
++++ b/src/em_harness/security/approval.py
+@@ -0,0 +1,415 @@
++"""Tool execution approval policies and safety classification for EM Harness."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++import shlex
++from typing import Any, Literal
++
++ApprovalPolicy = Literal["auto_approve", "auto_safe", "always_review"]
++ToolRiskLevel = Literal["safe", "write", "shell", "network", "custom"]
++
++APPROVAL_POLICY_LABELS: dict[ApprovalPolicy, str] = {
++    "auto_approve": "Auto Approval",
++    "auto_safe": "Auto Safe Approval",
++    "always_review": "Always Review",
++}
++
++APPROVAL_POLICY_SHORT_LABELS: dict[ApprovalPolicy, str] = {
++    "auto_approve": "Auto",
++    "auto_safe": "Auto Safe",
++    "always_review": "Review",
++}
++
++APPROVAL_POLICY_DESCRIPTIONS: dict[ApprovalPolicy, str] = {
++    "auto_approve": (
++        "Automatically approve all tool calls (filesystem edits, shell commands, fetch, custom tools) "
++        "without prompting. Core harness and vault immutability still apply."
++    ),
++    "auto_safe": (
++        "Auto-approve read-only filesystem tools, MarkItDown fetch, and safe inspection/test shell "
++        "commands (pytest, ruff, git status/diff/log, ls, rg, etc.). Prompt before writes or risky shell commands."
++    ),
++    "always_review": (
++        "Require explicit approval in a protected modal before running every tool call "
++        "(filesystem, shell, fetch, and custom tools)."
++    ),
++}
++
++# Tools that are inherently handled by dedicated harness HITL modals or mode-isolation meta-tools
++HARNESS_META_TOOLS: frozenset[str] = frozenset(
++    {
++        "request_mode_switch",
++        "list_modes",
++        "read_mode_file",
++        "stage_mode_file",
++        "stage_delete_mode_file",
++        "list_staged_changes",
++        "open_diff_review",
++    }
++)
++
++SAFE_FILESYSTEM_TOOLS: frozenset[str] = frozenset(
++    {
++        "read_text_file",
++        "read_file",
++        "read_media_file",
++        "read_multiple_files",
++        "list_directory",
++        "list_directory_with_sizes",
++        "directory_tree",
++        "search_files",
++        "get_file_info",
++        "list_allowed_directories",
++    }
++)
++
++WRITE_FILESYSTEM_TOOLS: frozenset[str] = frozenset(
++    {
++        "write_file",
++        "append_file",
++        "edit_file",
++        "create_directory",
++        "move_file",
++        "copy_file",
++    }
++)
++
++_SAFE_READONLY_COMMANDS: frozenset[str] = frozenset(
++    {
++        "ls",
++        "dir",
++        "pwd",
++        "echo",
++        "cat",
++        "type",
++        "head",
++        "tail",
++        "wc",
++        "grep",
++        "egrep",
++        "fgrep",
++        "rg",
++        "ag",
++        "tree",
++        "stat",
++        "file",
++        "which",
++        "where",
++        "uname",
++        "whoami",
++        "id",
++        "date",
++        "true",
++        "false",
++        "sort",
++        "uniq",
++        "cut",
++        "tr",
++        "diff",
++        "cmp",
++        "realpath",
++        "dirname",
++        "basename",
++        "pytest",
++        "py.test",
++        "mypy",
++        "pyright",
++        "flake8",
++        "pylint",
++        "bandit",
++        "vitest",
++        "jest",
++        "eslint",
++    }
++)
++
++_SAFE_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
++    {
++        "status",
++        "diff",
++        "log",
++        "show",
++        "rev-parse",
++        "ls-files",
++        "blame",
++        "describe",
++        "shortlog",
++        "grep",
++        "check-ignore",
++    }
++)
++
++_SAFE_PYTHON_MODULES: frozenset[str] = frozenset(
++    {
++        "pytest",
++        "unittest",
++        "py_compile",
++        "compileall",
++        "ruff",
++        "mypy",
++        "flake8",
++        "pylint",
++        "json.tool",
++    }
++)
++
++_UNSAFE_SHELL_SUBSTRINGS: tuple[str, ...] = (
++    "\n",
++    "\r",
++    "`",
++    "$(",
++    "${",
++    ">",
++    "<",
++    ";",
++    "||",
++    "&",
++)
++
++
++@dataclass(slots=True)
++class ToolSafetyInfo:
++    """Safety classification metadata shown in approval prompts and logs."""
++
++    risk: ToolRiskLevel
++    is_safe: bool
++    reason: str
++
++
++def _split_safe_segments(command: str) -> list[str] | None:
++    """Split a command on `&&` and `|` outside quotes; reject unsafe shell syntax."""
++    if any(tok in command for tok in _UNSAFE_SHELL_SUBSTRINGS):
++        # Allow `&&` specifically while rejecting single `&`, `;`, `||`, redirects, subshells
++        # Check cleanly character by character below.
++        pass
++
++    segments: list[str] = []
++    buf: list[str] = []
++    in_single = False
++    in_double = False
++    escaped = False
++    i = 0
++    n = len(command)
++
++    while i < n:
++        ch = command[i]
++        if escaped:
++            buf.append(ch)
++            escaped = False
++            i += 1
++            continue
++        if ch == "\\" and not in_single:
++            escaped = True
++            buf.append(ch)
++            i += 1
++            continue
++        if ch == "'" and not in_double:
++            in_single = not in_single
++            buf.append(ch)
++            i += 1
++            continue
++        if ch == '"' and not in_single:
++            in_double = not in_double
++            buf.append(ch)
++            i += 1
++            continue
++
++        if not in_single:
++            if ch in ("\n", "\r", "`"):
++                return None
++            if ch == "$" and i + 1 < n and command[i + 1] in ("(", "{"):
++                return None
++
++        if not in_single and not in_double:
++            if ch in (">", "<", ";", "(", ")"):
++                return None
++            if ch == "&":
++                if i + 1 < n and command[i + 1] == "&":
++                    seg = "".join(buf).strip()
++                    if not seg:
++                        return None
++                    segments.append(seg)
++                    buf = []
++                    i += 2
++                    continue
++                return None
++            if ch == "|":
++                if i + 1 < n and command[i + 1] == "|":
++                    return None
++                seg = "".join(buf).strip()
++                if not seg:
++                    return None
++                segments.append(seg)
++                buf = []
++                i += 1
++                continue
++
++        buf.append(ch)
++        i += 1
++
++    if in_single or in_double or escaped:
++        return None
++    tail = "".join(buf).strip()
++    if tail:
++        segments.append(tail)
++    return segments if segments else None
++
++
++def _is_safe_single_command(segment: str) -> tuple[bool, str]:
++    try:
++        tokens = shlex.split(segment, posix=True)
++    except ValueError:
++        return False, "Unparseable shell quoting"
++    if not tokens:
++        return False, "Empty command"
++
++    # Reject inline env-var assignments that could alter execution semantics (e.g. LD_PRELOAD=...)
++    if "=" in tokens[0] and not tokens[0].startswith("-"):
++        return False, "Environment overrides require approval"
++
++    exe = tokens[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
++    if exe.endswith(".exe"):
++        exe = exe[:-4]
++    args = tokens[1:]
++
++    if exe in _SAFE_READONLY_COMMANDS:
++        return True, f"Read-only / test command '{exe}'"
++
++    if exe == "find":
++        unsafe_find = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls"}
++        if any(a in unsafe_find for a in args):
++            return False, "'find' with mutating/exec flags requires approval"
++        return True, "Read-only 'find' traversal"
++
++    if exe == "git":
++        if not args:
++            return True, "Read-only 'git' invocation"
++        sub = args[0]
++        if sub in _SAFE_GIT_SUBCOMMANDS:
++            return True, f"Read-only 'git {sub}'"
++        if sub == "branch" and not any(a in {"-d", "-D", "-m", "-M", "-c", "-C", "--delete"} for a in args[1:]):
++            return True, "Read-only 'git branch' listing"
++        if sub == "tag" and not any(a in {"-d", "-a", "-s", "-f", "--delete"} for a in args[1:]):
++            return True, "Read-only 'git tag' listing"
++        return False, f"State-changing 'git {sub}' requires approval"
++
++    if exe in {"python", "python3", "py"}:
++        if args in (["--version"], ["-V"]):
++            return True, "Python version check"
++        if len(args) >= 2 and args[0] == "-m" and args[1] in _SAFE_PYTHON_MODULES:
++            return True, f"Safe Python check module '{args[1]}'"
++        return False, "Arbitrary Python execution requires approval"
++
++    if exe == "ruff":
++        if not args or args[0] in {"check", "version", "--version", "rule", "linter"}:
++            if "--fix" in args or "--unsafe-fixes" in args:
++                return False, "'ruff check --fix' modifies files and requires approval"
++            return True, "Read-only 'ruff' inspection"
++        if args[0] == "format" and ("--check" in args or "--diff" in args):
++            return True, "Read-only 'ruff format --check'"
++        return False, "Mutating 'ruff' command requires approval"
++
++    if exe in {"black", "isort"}:
++        if "--check" in args or "--diff" in args:
++            return True, f"Read-only '{exe} --check'"
++        return False, f"Mutating '{exe}' command requires approval"
++
++    if exe == "tsc":
++        if "--noEmit" in args or "--version" in args or "-v" in args:
++            return True, "Read-only TypeScript typecheck"
++        return False, "'tsc' emit requires approval"
++
++    if exe == "cargo":
++        if args and args[0] in {"test", "check", "clippy", "--version"}:
++            return True, f"Cargo verification command 'cargo {args[0]}'"
++        if args[:2] == ["fmt", "--check"]:
++            return True, "Read-only 'cargo fmt --check'"
++        return False, "Mutating 'cargo' command requires approval"
++
++    if exe == "go":
++        if args and args[0] in {"test", "vet", "version"}:
++            return True, f"Go verification command 'go {args[0]}'"
++        return False, "Mutating 'go' command requires approval"
++
++    if exe in {"npm", "pnpm", "yarn", "bun"}:
++        if args in (["test"], ["--version"], ["-v"]):
++            return True, f"Test/version command '{exe}'"
++        if len(args) >= 2 and args[0] == "run" and args[1] in {"test", "lint", "check", "typecheck"}:
++            return True, f"Verification script '{exe} run {args[1]}'"
++        return False, f"Package manager command '{exe}' requires approval"
++
++    if exe == "node" and args in (["--version"], ["-v"]):
++        return True, "Node version check"
++
++    return False, f"Shell command '{exe}' requires explicit review"
++
++
++def classify_shell_command(command: str) -> tuple[bool, str]:
++    """Return (is_safe, reason) for a shell command string under auto_safe policy."""
++    stripped = command.strip()
++    if not stripped:
++        return False, "Empty shell command"
++    segments = _split_safe_segments(stripped)
++    if segments is None:
++        return False, "Shell redirection, chaining, or subshell syntax requires approval"
++    reasons: list[str] = []
++    for seg in segments:
++        ok, why = _is_safe_single_command(seg)
++        if not ok:
++            return False, why
++        reasons.append(why)
++    return True, "; ".join(reasons)
++
++
++def classify_tool_call(tool_name: str, arguments: dict[str, Any] | None = None) -> ToolSafetyInfo:
++    """Classify a tool invocation for Auto Safe Approval vs Always Review."""
++    args = arguments or {}
++
++    if tool_name in SAFE_FILESYSTEM_TOOLS:
++        return ToolSafetyInfo(risk="safe", is_safe=True, reason="Read-only filesystem operation")
++
++    if tool_name == "edit_file" and bool(args.get("dryRun", False)):
++        return ToolSafetyInfo(risk="safe", is_safe=True, reason="Dry-run edit preview (no disk write)")
++
++    if tool_name in WRITE_FILESYSTEM_TOOLS:
++        return ToolSafetyInfo(risk="write", is_safe=False, reason="Modifies files or directories in workspace")
++
++    if tool_name == "fetch":
++        return ToolSafetyInfo(
++            risk="network",
++            is_safe=True,
++            reason="Read-only HTTP(S) fetch converted via MarkItDown",
++        )
++
++    if tool_name == "shell":
++        cmd = str(args.get("command", ""))
++        safe, why = classify_shell_command(cmd)
++        return ToolSafetyInfo(risk="safe" if safe else "shell", is_safe=safe, reason=why)
++
++    return ToolSafetyInfo(risk="custom", is_safe=False, reason="Custom tool execution")
++
++
++def requires_user_approval(
++    policy: ApprovalPolicy,
++    tool_name: str,
++    arguments: dict[str, Any] | None = None,
++) -> tuple[bool, ToolSafetyInfo]:
++    """Determine whether executing `tool_name` requires user modal approval under `policy`."""
++    if tool_name in HARNESS_META_TOOLS:
++        return (
++            False,
++            ToolSafetyInfo(
++                risk="safe",
++                is_safe=True,
++                reason="Harness meta-tool with dedicated confirmation flow",
++            ),
++        )
++
++    info = classify_tool_call(tool_name, arguments)
++    if policy == "auto_approve":
++        return False, info
++    if policy == "always_review":
++        return True, info
++    # auto_safe
++    return (not info.is_safe), info
+diff --git a/src/em_harness/security/policy.py b/src/em_harness/security/policy.py
+index c3bc1e9..1e93414 100644
+--- a/src/em_harness/security/policy.py
++++ b/src/em_harness/security/policy.py
+@@ -7,7 +7,7 @@ import re
+ import sys
+ from pathlib import Path
+ 
+-IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization"})
++IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization", "agent"})
+ VALID_MODE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+ ALLOWED_MODE_SUBPATHS: tuple[str, ...] = (
+     "system_prompt.md",
+@@ -90,6 +90,7 @@ class SecurityPolicy:
+             self.harness_home / "sessions",
+             self.modes_dir / "base",
+             self.modes_dir / "customization",
++            self.modes_dir / "agent",
+         ]
+         for root in protected_roots:
+             canon = Path(os.path.realpath(root))
+diff --git a/src/em_harness/tools/__init__.py b/src/em_harness/tools/__init__.py
+new file mode 100644
+index 0000000..b837ac2
+--- /dev/null
++++ b/src/em_harness/tools/__init__.py
+@@ -0,0 +1,13 @@
++"""Built-in tools for EM Harness `agent` mode (zero MCP servers required)."""
++
++from em_harness.tools.fetch import FETCH_TOOL_DEFINITION, run_fetch_tool
++from em_harness.tools.filesystem import FilesystemToolkit
++from em_harness.tools.shell import SHELL_TOOL_DEFINITION, run_shell_tool
++
++__all__ = [
++    "FETCH_TOOL_DEFINITION",
++    "FilesystemToolkit",
++    "SHELL_TOOL_DEFINITION",
++    "run_fetch_tool",
++    "run_shell_tool",
++]
+diff --git a/src/em_harness/tools/fetch.py b/src/em_harness/tools/fetch.py
+new file mode 100644
+index 0000000..d73426d
+--- /dev/null
++++ b/src/em_harness/tools/fetch.py
+@@ -0,0 +1,155 @@
++"""Built-in web fetch tool backed by MarkItDown for EM Harness `agent` mode."""
++
++from __future__ import annotations
++
++import asyncio
++import io
++import mimetypes
++from pathlib import PurePosixPath
++from typing import Any
++from urllib.parse import urlparse
++
++import httpx
++
++from em_harness import __version__
++from em_harness.llm.base import ToolDefinition
++from em_harness.security.sanitizer import sanitize_terminal_text
++from em_harness.security.secrets import SecretVault
++
++DEFAULT_FETCH_MAX_LENGTH = 20_000
++MAX_FETCH_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap
++
++FETCH_TOOL_DEFINITION = ToolDefinition(
++    name="fetch",
++    description=(
++        "Fetch an HTTP or HTTPS URL and convert its contents (HTML, documents, JSON, plain text) "
++        "into clean Markdown using MarkItDown as the conversion backbone."
++    ),
++    input_schema={
++        "type": "object",
++        "properties": {
++            "url": {"type": "string", "description": "HTTP or HTTPS URL to fetch"},
++            "max_length": {
++                "type": "integer",
++                "minimum": 100,
++                "maximum": 200000,
++                "default": DEFAULT_FETCH_MAX_LENGTH,
++                "description": "Maximum Markdown characters to return",
++            },
++            "start_index": {
++                "type": "integer",
++                "minimum": 0,
++                "default": 0,
++                "description": "Character offset for paginating long responses",
++            },
++            "timeout_seconds": {
++                "type": "number",
++                "minimum": 1,
++                "maximum": 60,
++                "default": 20.0,
++                "description": "HTTP request timeout in seconds",
++            },
++        },
++        "required": ["url"],
++    },
++)
++
++
++def _guess_extension(url: str, mimetype: str | None) -> str | None:
++    parsed_path = urlparse(url).path
++    suffix = PurePosixPath(parsed_path).suffix
++    if suffix and len(suffix) <= 10:
++        return suffix.lower()
++    if mimetype:
++        ext = mimetypes.guess_extension(mimetype)
++        if ext:
++            return ext.lower()
++    return None
++
++
++def _convert_bytes_with_markitdown(
++    raw_bytes: bytes,
++    *,
++    url: str,
++    mimetype: str | None,
++    charset: str | None,
++) -> tuple[str, str | None, str]:
++    """Convert raw HTTP response bytes to Markdown via MarkItDown."""
++    from markitdown import MarkItDown, StreamInfo
++
++    ext = _guess_extension(url, mimetype)
++    converter = MarkItDown()
++    stream_info = StreamInfo(
++        mimetype=mimetype or None,
++        extension=ext,
++        charset=charset or None,
++        url=url,
++    )
++    try:
++        res = converter.convert_stream(io.BytesIO(raw_bytes), stream_info=stream_info)
++        return res.text_content or "", res.title, "markitdown"
++    except Exception:
++        # Graceful fallback for exotic binary/text content types when MarkItDown raises
++        decoded = raw_bytes.decode(charset or "utf-8", errors="replace")
++        return decoded, None, "markitdown-text-fallback"
++
++
++async def run_fetch_tool(
++    *,
++    arguments: dict[str, Any],
++    vault: SecretVault,
++    transport: httpx.AsyncBaseTransport | None = None,
++) -> dict[str, Any]:
++    """Fetch an HTTP(S) URL and convert the payload to Markdown using MarkItDown."""
++    url = str(arguments.get("url", "")).strip()
++    parsed = urlparse(url)
++    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
++        raise ValueError("URL must be a valid http:// or https:// address.")
++
++    max_length = int(arguments.get("max_length", DEFAULT_FETCH_MAX_LENGTH))
++    max_length = max(100, min(200_000, max_length))
++    start_index = max(0, int(arguments.get("start_index", 0)))
++    timeout = max(1.0, min(60.0, float(arguments.get("timeout_seconds", 20.0))))
++
++    headers = {
++        "User-Agent": f"em-harness/{__version__}",
++        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
++    }
++
++    async with httpx.AsyncClient(
++        follow_redirects=True,
++        timeout=timeout,
++        transport=transport,
++    ) as client:
++        response = await client.get(url, headers=headers)
++        response.raise_for_status()
++        raw_bytes = response.content[:MAX_FETCH_BYTES]
++        final_url = str(response.url)
++        raw_ct = response.headers.get("content-type", "")
++        mimetype = raw_ct.split(";", 1)[0].strip().lower() or None
++        charset = response.encoding or "utf-8"
++
++    markdown_text, title, converter_name = await asyncio.to_thread(
++        _convert_bytes_with_markitdown,
++        raw_bytes,
++        url=final_url,
++        mimetype=mimetype,
++        charset=charset,
++    )
++
++    clean_full = sanitize_terminal_text(vault.redact(markdown_text))
++    total_len = len(clean_full)
++    sliced = clean_full[start_index : start_index + max_length]
++    truncated = (start_index + len(sliced)) < total_len
++
++    return {
++        "url": sanitize_terminal_text(vault.redact(final_url)),
++        "status_code": response.status_code,
++        "content_type": sanitize_terminal_text(raw_ct),
++        "converter": converter_name,
++        "title": sanitize_terminal_text(vault.redact(title)) if title else "",
++        "total_length": total_len,
++        "start_index": start_index,
++        "truncated": truncated,
++        "content": sliced,
++    }
+diff --git a/src/em_harness/tools/filesystem.py b/src/em_harness/tools/filesystem.py
+new file mode 100644
+index 0000000..4797844
+--- /dev/null
++++ b/src/em_harness/tools/filesystem.py
+@@ -0,0 +1,865 @@
++"""Built-in filesystem tools matching modelcontextprotocol/servers/src/filesystem.
++
++All operations are built directly into EM Harness (no external MCP servers) and strictly
++confined to the canonicalized `${workspace}` directory while respecting harness immutability.
++"""
++
++from __future__ import annotations
++
++import base64
++from datetime import datetime, timezone
++import difflib
++import fnmatch
++import json
++import mimetypes
++import os
++from pathlib import Path
++import shutil
++import stat
++from typing import Any
++
++from em_harness.llm.base import ToolDefinition
++from em_harness.security.paths import PathSecurityError, resolve_within_workspace
++from em_harness.security.policy import SecurityPolicy
++from em_harness.security.sanitizer import sanitize_terminal_text
++from em_harness.security.secrets import SecretVault
++
++MAX_WALK_ENTRIES = 100_000
++
++
++def _format_size(num_bytes: int) -> str:
++    if num_bytes < 1024:
++        return f"{num_bytes} B"
++    val = float(num_bytes)
++    for unit in ("KB", "MB", "GB", "TB"):
++        val /= 1024.0
++        if val < 1024.0 or unit == "TB":
++            return f"{val:.2f} {unit}"
++    return f"{num_bytes} B"
++
++
++def _normalize_line_endings(text: str) -> str:
++    return text.replace("\r\n", "\n").replace("\r", "\n")
++
++
++def _detect_line_ending(text: str) -> str:
++    return "\r\n" if "\r\n" in text else "\n"
++
++
++def _matches_exclude_pattern(rel_posix: str, entry_name: str, patterns: list[str]) -> bool:
++    for raw in patterns:
++        pat = raw.strip().replace("\\", "/")
++        if not pat:
++            continue
++        # Bare name excludes matching entry name at any depth
++        if "/" not in pat and "*" not in pat and "?" not in pat and "[" not in pat:
++            if entry_name == pat or pat in rel_posix.split("/"):
++                return True
++            continue
++        # Glob ending in /** also excludes the directory itself
++        if pat.endswith("/**"):
++            prefix = pat[:-3]
++            if prefix.startswith("**/"):
++                sub = prefix[3:]
++                if entry_name == sub or rel_posix == sub or rel_posix.endswith(f"/{sub}") or fnmatch.fnmatch(rel_posix, prefix):
++                    return True
++            elif rel_posix == prefix or rel_posix.startswith(f"{prefix}/") or fnmatch.fnmatch(rel_posix, prefix):
++                return True
++        if pat.startswith("**/"):
++            tail = pat[3:]
++            if fnmatch.fnmatch(rel_posix, pat) or fnmatch.fnmatch(rel_posix, tail) or fnmatch.fnmatch(entry_name, tail):
++                return True
++        elif fnmatch.fnmatch(rel_posix, pat):
++            return True
++    return False
++
++
++def _matches_search_pattern(rel_posix: str, entry_name: str, pattern: str) -> bool:
++    pat = pattern.strip().replace("\\", "/")
++    if not pat:
++        return False
++    if "**" in pat:
++        if pat.startswith("**/"):
++            tail = pat[3:]
++            return fnmatch.fnmatch(rel_posix, pat) or fnmatch.fnmatch(rel_posix, tail) or fnmatch.fnmatch(entry_name, tail)
++        return fnmatch.fnmatch(rel_posix, pat)
++    if "/" in pat:
++        return fnmatch.fnmatch(rel_posix, pat)
++    # Single-depth pattern matches direct entries under start path
++    if "/" not in rel_posix:
++        return fnmatch.fnmatch(rel_posix, pat)
++    return False
++
++
++def _apply_file_edits(
++    original_raw: str,
++    edits: list[dict[str, Any]],
++    display_path: str,
++) -> tuple[str, str]:
++    """Apply MCP-compatible edits with exact + whitespace-normalized line matching."""
++    line_ending = _detect_line_ending(original_raw)
++    normalized = _normalize_line_endings(original_raw)
++    modified = normalized
++
++    for idx, edit in enumerate(edits):
++        if not isinstance(edit, dict) or "oldText" not in edit or "newText" not in edit:
++            raise ValueError(f"Edit #{idx + 1} must be an object containing 'oldText' and 'newText'.")
++        old_text = _normalize_line_endings(str(edit["oldText"]))
++        new_text = _normalize_line_endings(str(edit["newText"]))
++
++        if old_text in modified:
++            modified = modified.replace(old_text, new_text, 1)
++            continue
++
++        # Whitespace-normalized line-by-line match with indentation preservation
++        old_had_trailing_nl = old_text.endswith("\n")
++        new_had_trailing_nl = new_text.endswith("\n")
++        old_core = old_text[:-1] if old_had_trailing_nl else old_text
++        new_core = new_text[:-1] if new_had_trailing_nl else new_text
++        old_lines = old_core.split("\n")
++        new_lines = new_core.split("\n")
++        content_lines = modified.split("\n")
++
++        match_start: int | None = None
++        for i in range(0, len(content_lines) - len(old_lines) + 1):
++            window = content_lines[i : i + len(old_lines)]
++            if all(w.strip() == o.strip() for w, o in zip(window, old_lines)):
++                if old_had_trailing_nl and i + len(old_lines) >= len(content_lines):
++                    continue
++                match_start = i
++                break
++
++        if match_start is None:
++            # Find closest snippet for actionable error reporting
++            first_target = old_lines[0].strip() if old_lines else ""
++            closest_idx = 0
++            best_ratio = -1.0
++            for i, line in enumerate(content_lines):
++                ratio = difflib.SequenceMatcher(None, line.strip(), first_target).ratio()
++                if ratio > best_ratio:
++                    best_ratio = ratio
++                    closest_idx = i
++            lo = max(0, closest_idx - 2)
++            hi = min(len(content_lines), closest_idx + len(old_lines) + 2)
++            snippet = "\n".join(f"  {n + 1}: {json.dumps(content_lines[n])}" for n in range(lo, hi))
++            raise ValueError(
++                f"Could not find exact match for edit #{idx + 1} in {display_path}.\n"
++                f"Expected: {json.dumps(old_lines[0] if old_lines else old_text)}\n"
++                f"Closest lines:\n{snippet}"
++            )
++
++        matched_window = content_lines[match_start : match_start + len(old_lines)]
++        base_indent = ""
++        for line in matched_window:
++            if line.strip():
++                base_indent = line[: len(line) - len(line.lstrip())]
++                break
++
++        old_base_indent = ""
++        for line in old_lines:
++            if line.strip():
++                old_base_indent = line[: len(line) - len(line.lstrip())]
++                break
++
++        reindented: list[str] = []
++        for j, new_line in enumerate(new_lines):
++            if not new_line.strip():
++                reindented.append("")
++                continue
++            if j < len(matched_window) and j < len(old_lines):
++                orig_line = matched_window[j]
++                orig_indent = orig_line[: len(orig_line) - len(orig_line.lstrip())]
++                new_indent = new_line[: len(new_line) - len(new_line.lstrip())]
++                old_indent = old_lines[j][: len(old_lines[j]) - len(old_lines[j].lstrip())]
++                if new_indent == old_indent:
++                    reindented.append(orig_indent + new_line.lstrip())
++                    continue
++            if old_base_indent and new_line.startswith(old_base_indent):
++                reindented.append(base_indent + new_line[len(old_base_indent) :])
++            else:
++                reindented.append(base_indent + new_line.lstrip() if base_indent and not new_line[:1].isspace() else new_line)
++
++        if old_had_trailing_nl and not new_had_trailing_nl and match_start + len(old_lines) < len(content_lines):
++            # Merge the following line onto the last replacement line since trailing newline was removed
++            next_line = content_lines[match_start + len(old_lines)]
++            if reindented:
++                reindented[-1] = reindented[-1] + next_line
++            else:
++                reindented = [next_line]
++            content_lines[match_start : match_start + len(old_lines) + 1] = reindented
++        else:
++            content_lines[match_start : match_start + len(old_lines)] = reindented
++
++        modified = "\n".join(content_lines)
++
++    diff_lines = list(
++        difflib.unified_diff(
++            normalized.splitlines(keepends=True),
++            modified.splitlines(keepends=True),
++            fromfile=f"a/{display_path}",
++            tofile=f"b/{display_path}",
++            lineterm="",
++        )
++    )
++    formatted_diff = "\n".join(line.rstrip("\n") for line in diff_lines)
++    final_output = modified.replace("\n", line_ending) if line_ending != "\n" else modified
++    return final_output, formatted_diff
++
++
++class FilesystemToolkit:
++    """Built-in MCP-specification filesystem toolkit strictly scoped to `${workspace}`."""
++
++    def __init__(
++        self,
++        *,
++        workspace: Path,
++        policy: SecurityPolicy | None = None,
++        vault: SecretVault | None = None,
++    ) -> None:
++        self.workspace = Path(os.path.realpath(workspace))
++        self._policy = policy
++        self._vault = vault
++
++    def set_workspace(self, workspace: Path) -> None:
++        self.workspace = Path(os.path.realpath(workspace))
++
++    def _safe_text(self, value: str) -> str:
++        redacted = self._vault.redact(value) if self._vault is not None else value
++        return sanitize_terminal_text(redacted)
++
++    def _resolve(self, raw_path: str) -> Path:
++        target = resolve_within_workspace(self.workspace, raw_path)
++        if self._policy is not None:
++            self._policy.assert_path_not_protected(target)
++        return target
++
++    @staticmethod
++    def _assert_regular_file(path: Path, raw_path: str) -> None:
++        if not path.exists():
++            raise FileNotFoundError(f"File not found: {raw_path}")
++        st = path.stat()
++        if not stat.S_ISREG(st.st_mode):
++            raise ValueError(f"Path is not a regular file: {raw_path}")
++
++    def get_tool_definitions(self) -> list[ToolDefinition]:
++        """Return all 16 tool definitions matching modelcontextprotocol/servers/src/filesystem."""
++        return [
++            ToolDefinition(
++                name="read_text_file",
++                description=(
++                    "Read complete or partial contents of a file as UTF-8 text. "
++                    "Supports optional 'head' (first N lines) or 'tail' (last N lines), not both."
++                ),
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "File path inside workspace"},
++                        "head": {"type": "integer", "minimum": 0, "description": "Return first N lines"},
++                        "tail": {"type": "integer", "minimum": 0, "description": "Return last N lines"},
++                    },
++                    "required": ["path"],
++                },
++            ),
++            ToolDefinition(
++                name="read_file",
++                description="Alias of read_text_file. Read complete or partial UTF-8 text contents of a file.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "File path inside workspace"},
++                        "head": {"type": "integer", "minimum": 0, "description": "Return first N lines"},
++                        "tail": {"type": "integer", "minimum": 0, "description": "Return last N lines"},
++                    },
++                    "required": ["path"],
++                },
++            ),
++            ToolDefinition(
++                name="read_media_file",
++                description="Read a binary/media file and return base64-encoded content with its MIME type.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "Media or binary file path inside workspace"},
++                    },
++                    "required": ["path"],
++                },
++            ),
++            ToolDefinition(
++                name="read_multiple_files",
++                description="Read multiple text files simultaneously; individual errors do not fail the batch.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "paths": {
++                            "type": "array",
++                            "items": {"type": "string"},
++                            "description": "List of file paths inside workspace",
++                        }
++                    },
++                    "required": ["paths"],
++                },
++            ),
++            ToolDefinition(
++                name="write_file",
++                description=(
++                    "Create a new file or overwrite an existing file with UTF-8 content. "
++                    "Parent directory must already exist (use create_directory first)."
++                ),
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "Target file path inside workspace"},
++                        "content": {"type": "string", "description": "Complete UTF-8 file content"},
++                    },
++                    "required": ["path", "content"],
++                },
++            ),
++            ToolDefinition(
++                name="append_file",
++                description="Append exact text to the end of a file, creating it if it does not exist.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "Target file path inside workspace"},
++                        "content": {"type": "string", "description": "Exact UTF-8 text to append"},
++                    },
++                    "required": ["path", "content"],
++                },
++            ),
++            ToolDefinition(
++                name="edit_file",
++                description=(
++                    "Make selective search-and-replace edits to a text file with whitespace-tolerant "
++                    "line matching, indentation preservation, and git-style diff output. Supports dryRun."
++                ),
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "File path to edit"},
++                        "edits": {
++                            "type": "array",
++                            "items": {
++                                "type": "object",
++                                "properties": {
++                                    "oldText": {"type": "string"},
++                                    "newText": {"type": "string"},
++                                },
++                                "required": ["oldText", "newText"],
++                            },
++                            "description": "Ordered list of search-and-replace edit operations",
++                        },
++                        "dryRun": {
++                            "type": "boolean",
++                            "default": False,
++                            "description": "Preview unified diff without writing to disk",
++                        },
++                    },
++                    "required": ["path", "edits"],
++                },
++            ),
++            ToolDefinition(
++                name="create_directory",
++                description="Create a directory (and parent directories if needed). Succeeds if it already exists.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "Directory path inside workspace"},
++                    },
++                    "required": ["path"],
++                },
++            ),
++            ToolDefinition(
++                name="list_directory",
++                description="List direct entries inside a directory with [DIR] and [FILE] prefixes.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "Directory path inside workspace", "default": "."},
++                    },
++                    "required": ["path"],
++                },
++            ),
++            ToolDefinition(
++                name="list_directory_with_sizes",
++                description="List direct directory entries with [DIR]/[FILE] prefixes, file sizes, and summary totals.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "Directory path inside workspace", "default": "."},
++                        "sortBy": {
++                            "type": "string",
++                            "enum": ["name", "size"],
++                            "default": "name",
++                            "description": "Sort by 'name' or 'size' (largest first)",
++                        },
++                    },
++                    "required": ["path"],
++                },
++            ),
++            ToolDefinition(
++                name="directory_tree",
++                description="Return a recursive JSON tree of files and directories with optional excludePatterns and depth.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "Root directory inside workspace", "default": "."},
++                        "excludePatterns": {
++                            "type": "array",
++                            "items": {"type": "string"},
++                            "description": "Bare names or globs to exclude",
++                        },
++                        "depth": {
++                            "type": "integer",
++                            "minimum": 1,
++                            "description": "Optional maximum traversal depth",
++                        },
++                    },
++                    "required": ["path"],
++                },
++            ),
++            ToolDefinition(
++                name="move_file",
++                description="Move or rename a file or directory within workspace. Fails if destination already exists.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "source": {"type": "string", "description": "Existing source path"},
++                        "destination": {"type": "string", "description": "Target path (must not exist)"},
++                    },
++                    "required": ["source", "destination"],
++                },
++            ),
++            ToolDefinition(
++                name="copy_file",
++                description="Copy a regular file to a new destination path. Never overwrites existing files.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "source": {"type": "string", "description": "Existing regular file path"},
++                        "destination": {"type": "string", "description": "Destination file path (must not exist)"},
++                    },
++                    "required": ["source", "destination"],
++                },
++            ),
++            ToolDefinition(
++                name="search_files",
++                description="Recursively search for files and directories matching a glob pattern by path name.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "Starting directory inside workspace", "default": "."},
++                        "pattern": {"type": "string", "description": "Case-sensitive glob pattern (e.g. '**/*.py')"},
++                        "excludePatterns": {
++                            "type": "array",
++                            "items": {"type": "string"},
++                            "description": "Bare names or globs to skip",
++                        },
++                    },
++                    "required": ["path", "pattern"],
++                },
++            ),
++            ToolDefinition(
++                name="get_file_info",
++                description="Return detailed metadata (size, timestamps, type, permissions, hardLinks) for a path.",
++                input_schema={
++                    "type": "object",
++                    "properties": {
++                        "path": {"type": "string", "description": "File or directory path inside workspace"},
++                    },
++                    "required": ["path"],
++                },
++            ),
++            ToolDefinition(
++                name="list_allowed_directories",
++                description="List all workspace directories that built-in filesystem tools are permitted to access.",
++                input_schema={"type": "object", "properties": {}},
++            ),
++        ]
++
++    @property
++    def tool_names(self) -> frozenset[str]:
++        return frozenset(t.name for t in self.get_tool_definitions())
++
++    def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
++        args = arguments or {}
++        dispatch = {
++            "read_text_file": self._read_text_file,
++            "read_file": self._read_text_file,
++            "read_media_file": self._read_media_file,
++            "read_multiple_files": self._read_multiple_files,
++            "write_file": self._write_file,
++            "append_file": self._append_file,
++            "edit_file": self._edit_file,
++            "create_directory": self._create_directory,
++            "list_directory": self._list_directory,
++            "list_directory_with_sizes": self._list_directory_with_sizes,
++            "directory_tree": self._directory_tree,
++            "move_file": self._move_file,
++            "copy_file": self._copy_file,
++            "search_files": self._search_files,
++            "get_file_info": self._get_file_info,
++            "list_allowed_directories": self._list_allowed_directories,
++        }
++        handler = dispatch.get(name)
++        if handler is None:
++            raise KeyError(f"Unknown built-in filesystem tool: {name!r}")
++        return handler(args)
++
++    def _read_text_file(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", ""))
++        head = args.get("head")
++        tail = args.get("tail")
++        if head is not None and tail is not None:
++            raise ValueError("Cannot specify both 'head' and 'tail' simultaneously.")
++        if head is not None and (not isinstance(head, int) or isinstance(head, bool) or head < 0):
++            raise ValueError("'head' must be a non-negative integer.")
++        if tail is not None and (not isinstance(tail, int) or isinstance(tail, bool) or tail < 0):
++            raise ValueError("'tail' must be a non-negative integer.")
++
++        target = self._resolve(raw_path)
++        self._assert_regular_file(target, raw_path)
++        text = target.read_text(encoding="utf-8", errors="replace")
++
++        if head is not None:
++            if head == 0:
++                text = ""
++            else:
++                text = "\n".join(text.splitlines()[:head])
++        elif tail is not None:
++            if tail == 0:
++                text = ""
++            else:
++                text = "\n".join(text.splitlines()[-tail:])
++
++        return {"path": str(target), "content": self._safe_text(text)}
++
++    def _read_media_file(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", ""))
++        target = self._resolve(raw_path)
++        self._assert_regular_file(target, raw_path)
++        raw_bytes = target.read_bytes()
++        mime_type, _enc = mimetypes.guess_type(str(target))
++        mime_type = mime_type or "application/octet-stream"
++        encoded = base64.b64encode(raw_bytes).decode("ascii")
++        if mime_type.startswith("image/"):
++            kind = "image"
++        elif mime_type.startswith("audio/"):
++            kind = "audio"
++        else:
++            kind = "resource"
++        return {
++            "path": str(target),
++            "type": kind,
++            "mimeType": mime_type,
++            "size": len(raw_bytes),
++            "data": encoded,
++        }
++
++    def _read_multiple_files(self, args: dict[str, Any]) -> dict[str, Any]:
++        paths = args.get("paths")
++        if not isinstance(paths, list):
++            raise ValueError("'paths' must be a list of file path strings.")
++        results: list[dict[str, Any]] = []
++        for item in paths:
++            raw_path = str(item)
++            try:
++                res = self._read_text_file({"path": raw_path})
++                results.append({"path": raw_path, "content": res["content"]})
++            except Exception as exc:
++                results.append({"path": raw_path, "error": self._safe_text(str(exc))})
++        return {"files": results}
++
++    def _write_file(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", ""))
++        content = str(args.get("content", ""))
++        target = self._resolve(raw_path)
++        if not target.parent.is_dir():
++            raise FileNotFoundError(f"Parent directory does not exist: {target.parent}")
++        if target.exists():
++            self._assert_regular_file(target, raw_path)
++            if not os.access(target, os.W_OK):
++                raise PermissionError(f"Refusing to overwrite read-only file: {raw_path}")
++        with target.open("w", encoding="utf-8", newline="") as handle:
++            handle.write(content)
++        return {
++            "status": "written",
++            "path": str(target),
++            "bytes": len(content.encode("utf-8")),
++        }
++
++    def _append_file(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", ""))
++        content = str(args.get("content", ""))
++        target = self._resolve(raw_path)
++        if not target.parent.is_dir():
++            raise FileNotFoundError(f"Parent directory does not exist: {target.parent}")
++        if target.exists():
++            self._assert_regular_file(target, raw_path)
++        with target.open("a", encoding="utf-8", newline="") as handle:
++            handle.write(content)
++        return {
++            "status": "appended",
++            "path": str(target),
++            "bytes_appended": len(content.encode("utf-8")),
++        }
++
++    def _edit_file(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", ""))
++        edits = args.get("edits")
++        dry_run = bool(args.get("dryRun", False))
++        if not isinstance(edits, list) or not edits:
++            raise ValueError("'edits' must be a non-empty list of {oldText, newText} operations.")
++
++        target = self._resolve(raw_path)
++        self._assert_regular_file(target, raw_path)
++        if not dry_run and not os.access(target, os.W_OK):
++            raise PermissionError(f"Refusing to edit read-only file: {raw_path}")
++
++        original = target.read_text(encoding="utf-8", errors="replace")
++        rel_display = target.relative_to(self.workspace).as_posix()
++        updated, diff_text = _apply_file_edits(original, edits, rel_display)
++        if not dry_run:
++            with target.open("w", encoding="utf-8", newline="") as handle:
++                handle.write(updated)
++        return {
++            "status": "dry_run" if dry_run else "edited",
++            "path": str(target),
++            "dryRun": dry_run,
++            "diff": self._safe_text(diff_text),
++        }
++
++    def _create_directory(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", ""))
++        target = self._resolve(raw_path)
++        if target.exists() and not target.is_dir():
++            raise FileExistsError(f"Path exists and is not a directory: {raw_path}")
++        target.mkdir(parents=True, exist_ok=True)
++        return {"status": "created", "path": str(target)}
++
++    def _list_directory(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", "."))
++        target = self._resolve(raw_path)
++        if not target.is_dir():
++            raise NotADirectoryError(f"Not a directory: {raw_path}")
++        entries: list[str] = []
++        for child in sorted(target.iterdir(), key=lambda p: p.name):
++            prefix = "[DIR]" if child.is_dir() else "[FILE]"
++            entries.append(f"{prefix} {child.name}")
++        return {"path": str(target), "entries": entries, "listing": "\n".join(entries)}
++
++    def _list_directory_with_sizes(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", "."))
++        sort_by = str(args.get("sortBy", "name")).lower()
++        if sort_by not in {"name", "size"}:
++            raise ValueError("'sortBy' must be 'name' or 'size'.")
++        target = self._resolve(raw_path)
++        if not target.is_dir():
++            raise NotADirectoryError(f"Not a directory: {raw_path}")
++
++        rows: list[tuple[str, bool, int | None]] = []
++        file_count = 0
++        dir_count = 0
++        total_size = 0
++
++        for child in target.iterdir():
++            try:
++                resolved = self._resolve(str(child))
++                st = resolved.stat()
++                is_dir = stat.S_ISDIR(st.st_mode)
++                size_val = 0 if is_dir else st.st_size
++                if is_dir:
++                    dir_count += 1
++                else:
++                    file_count += 1
++                    total_size += size_val
++                rows.append((child.name, is_dir, size_val))
++            except Exception:
++                rows.append((child.name, False, None))
++
++        if sort_by == "size":
++            rows.sort(key=lambda r: (-(r[2] if r[2] is not None else -1), r[0]))
++        else:
++            rows.sort(key=lambda r: r[0])
++
++        lines: list[str] = []
++        for name, is_dir, size_val in rows:
++            prefix = "[DIR]" if is_dir else "[FILE]"
++            size_str = "" if is_dir else f"  ({_format_size(size_val) if size_val is not None else 'unknown'})"
++            lines.append(f"{prefix} {name}{size_str}")
++
++        summary = f"Total: {file_count} files, {dir_count} directories ({_format_size(total_size)})"
++        lines.append("")
++        lines.append(summary)
++        return {
++            "path": str(target),
++            "sortBy": sort_by,
++            "total_files": file_count,
++            "total_directories": dir_count,
++            "total_bytes": total_size,
++            "listing": "\n".join(lines),
++        }
++
++    def _directory_tree(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", "."))
++        exclude = [str(p) for p in (args.get("excludePatterns") or [])]
++        depth = args.get("depth")
++        if depth is not None and (not isinstance(depth, int) or isinstance(depth, bool) or depth < 1):
++            raise ValueError("'depth' must be a positive integer.")
++
++        root = self._resolve(raw_path)
++        if not root.is_dir():
++            raise NotADirectoryError(f"Not a directory: {raw_path}")
++
++        visited = 0
++
++        def _walk(current: Path, current_depth: int) -> list[dict[str, Any]]:
++            nonlocal visited
++            nodes: list[dict[str, Any]] = []
++            for child in sorted(current.iterdir(), key=lambda p: p.name):
++                rel = child.relative_to(root).as_posix()
++                if _matches_exclude_pattern(rel, child.name, exclude):
++                    continue
++                visited += 1
++                if visited > MAX_WALK_ENTRIES:
++                    raise RuntimeError(
++                        f"directory_tree stopped after visiting {MAX_WALK_ENTRIES} entries; narrow path or add excludePatterns."
++                    )
++                try:
++                    resolved = self._resolve(str(child))
++                except (PathSecurityError, PermissionError):
++                    continue
++                if resolved.is_dir():
++                    node: dict[str, Any] = {"name": child.name, "type": "directory"}
++                    if depth is None or current_depth < depth:
++                        node["children"] = _walk(resolved, current_depth + 1)
++                    nodes.append(node)
++                else:
++                    nodes.append({"name": child.name, "type": "file"})
++            return nodes
++
++        tree = _walk(root, 1)
++        return {"path": str(root), "tree": tree, "json": json.dumps(tree, indent=2)}
++
++    def _move_file(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_src = str(args.get("source", ""))
++        raw_dst = str(args.get("destination", ""))
++        src = self._resolve(raw_src)
++        dst = self._resolve(raw_dst)
++        if not src.exists():
++            raise FileNotFoundError(f"Source does not exist: {raw_src}")
++        if dst.exists():
++            raise FileExistsError(f"Destination already exists: {raw_dst}")
++        if not dst.parent.is_dir():
++            raise FileNotFoundError(f"Parent directory does not exist: {dst.parent}")
++        if src.is_dir():
++            try:
++                dst.relative_to(src)
++                raise ValueError(f"Cannot move a directory into itself: {dst} is inside {src}")
++            except ValueError as exc:
++                if "Cannot move a directory into itself" in str(exc):
++                    raise
++        shutil.move(str(src), str(dst))
++        return {"status": "moved", "source": str(src), "destination": str(dst)}
++
++    def _copy_file(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_src = str(args.get("source", ""))
++        raw_dst = str(args.get("destination", ""))
++        src = self._resolve(raw_src)
++        dst = self._resolve(raw_dst)
++        self._assert_regular_file(src, raw_src)
++        if dst.exists():
++            raise FileExistsError(f"Destination already exists: {raw_dst}")
++        if not dst.parent.is_dir():
++            raise FileNotFoundError(f"Parent directory does not exist: {dst.parent}")
++        try:
++            shutil.copy2(str(src), str(dst))
++        except Exception:
++            dst.unlink(missing_ok=True)
++            raise
++        return {"status": "copied", "source": str(src), "destination": str(dst)}
++
++    def _search_files(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", "."))
++        pattern = str(args.get("pattern", ""))
++        exclude = [str(p) for p in (args.get("excludePatterns") or [])]
++        if not pattern.strip():
++            raise ValueError("'pattern' cannot be empty.")
++
++        root = self._resolve(raw_path)
++        if not root.is_dir():
++            raise NotADirectoryError(f"Not a directory: {raw_path}")
++
++        matches: list[str] = []
++        unreadable: list[str] = []
++        visited = 0
++
++        def _scan(current: Path) -> None:
++            nonlocal visited
++            try:
++                children = sorted(current.iterdir(), key=lambda p: p.name)
++            except OSError as exc:
++                unreadable.append(f"{current}: {exc.strerror or exc}")
++                return
++
++            for child in children:
++                rel = child.relative_to(root).as_posix()
++                if _matches_exclude_pattern(rel, child.name, exclude):
++                    continue
++                visited += 1
++                if visited > MAX_WALK_ENTRIES:
++                    raise RuntimeError(
++                        f"search_files stopped after visiting {MAX_WALK_ENTRIES} entries; narrow path or add excludePatterns."
++                    )
++                try:
++                    resolved = self._resolve(str(child))
++                except (PathSecurityError, PermissionError):
++                    continue
++
++                if _matches_search_pattern(rel, child.name, pattern):
++                    matches.append(str(resolved))
++
++                if resolved.is_dir():
++                    _scan(resolved)
++
++        _scan(root)
++
++        if not matches:
++            hint = ""
++            if "**" not in pattern:
++                hint = f" Tip: '{pattern}' matches only one level; try '**/{pattern}' to match at any depth."
++            msg = f"No matches found for pattern '{pattern}' under {root}.{hint}"
++            if unreadable:
++                msg += "\nIncomplete search (unreadable directories): " + "; ".join(unreadable)
++            return {"path": str(root), "pattern": pattern, "matches": [], "message": msg}
++
++        result: dict[str, Any] = {"path": str(root), "pattern": pattern, "matches": matches}
++        if unreadable:
++            result["unreadable_directories"] = unreadable
++        return result
++
++    def _get_file_info(self, args: dict[str, Any]) -> dict[str, Any]:
++        raw_path = str(args.get("path", ""))
++        target = self._resolve(raw_path)
++        if not target.exists():
++            raise FileNotFoundError(f"Path not found: {raw_path}")
++        st = target.stat()
++        kind = "directory" if stat.S_ISDIR(st.st_mode) else "file"
++
++        def _iso(ts: float) -> str:
++            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
++
++        return {
++            "path": str(target),
++            "size": st.st_size,
++            "created": _iso(st.st_ctime),
++            "modified": _iso(st.st_mtime),
++            "accessed": _iso(st.st_atime),
++            "type": kind,
++            "isDirectory": kind == "directory",
++            "isFile": kind == "file",
++            "permissions": oct(stat.S_IMODE(st.st_mode)),
++            "hardLinks": st.st_nlink,
++        }
++
++    def _list_allowed_directories(self, _args: dict[str, Any]) -> dict[str, Any]:
++        return {"allowed_directories": [str(self.workspace)]}
+diff --git a/src/em_harness/tools/shell.py b/src/em_harness/tools/shell.py
+new file mode 100644
+index 0000000..aca6011
+--- /dev/null
++++ b/src/em_harness/tools/shell.py
+@@ -0,0 +1,126 @@
++"""Built-in cancellable workspace shell tool for EM Harness `agent` mode."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++from pathlib import Path
++from typing import Any
++
++from em_harness.llm.base import ToolDefinition
++from em_harness.security.paths import resolve_within_workspace
++from em_harness.security.policy import SecurityPolicy
++from em_harness.security.sanitizer import sanitize_terminal_text
++from em_harness.security.secrets import SecretVault
++
++MAX_STREAM_OUTPUT_CHARS = 32_768
++
++SHELL_TOOL_DEFINITION = ToolDefinition(
++    name="shell",
++    description=(
++        "Execute a shell command inside the canonical workspace directory so the agent can run tests, "
++        "linters, compilers, git checks, and inspect bugs. Supports optional 'cwd' (within workspace) "
++        "and 'timeout_seconds' (1-300)."
++    ),
++    input_schema={
++        "type": "object",
++        "properties": {
++            "command": {"type": "string", "description": "Shell command to execute"},
++            "cwd": {
++                "type": "string",
++                "description": "Optional working directory relative to workspace (defaults to workspace root)",
++            },
++            "timeout_seconds": {
++                "type": "number",
++                "minimum": 1,
++                "maximum": 300,
++                "description": "Command timeout in seconds (default 30)",
++            },
++        },
++        "required": ["command"],
++    },
++)
++
++
++async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
++    if proc.returncode is None:
++        with contextlib.suppress(ProcessLookupError):
++            proc.terminate()
++        try:
++            await asyncio.wait_for(proc.wait(), timeout=1.0)
++        except asyncio.TimeoutError:
++            with contextlib.suppress(ProcessLookupError):
++                proc.kill()
++            with contextlib.suppress(Exception):
++                await asyncio.wait_for(proc.wait(), timeout=1.0)
++    transport = getattr(proc, "_transport", None)
++    if transport is not None:
++        with contextlib.suppress(Exception):
++            transport.close()
++
++
++def _clean_output(raw: bytes, vault: SecretVault) -> tuple[str, bool]:
++    decoded = raw.decode("utf-8", errors="replace")
++    truncated = len(decoded) > MAX_STREAM_OUTPUT_CHARS
++    if truncated:
++        decoded = decoded[:MAX_STREAM_OUTPUT_CHARS] + "\n... [output truncated]"
++    return sanitize_terminal_text(vault.redact(decoded)), truncated
++
++
++async def run_shell_tool(
++    *,
++    workspace: Path,
++    arguments: dict[str, Any],
++    vault: SecretVault,
++    policy: SecurityPolicy | None = None,
++    default_timeout: float = 30.0,
++) -> dict[str, Any]:
++    """Run a shell command asynchronously inside `${workspace}` with clean Stop cancellation."""
++    command = str(arguments.get("command", "")).strip()
++    if not command:
++        raise ValueError("'command' cannot be empty.")
++
++    raw_cwd = str(arguments.get("cwd") or ".")
++    target_cwd = resolve_within_workspace(workspace, raw_cwd)
++    if policy is not None:
++        policy.assert_path_not_protected(target_cwd)
++    if not target_cwd.is_dir():
++        raise NotADirectoryError(f"Working directory does not exist: {raw_cwd}")
++
++    raw_timeout = arguments.get("timeout_seconds", default_timeout)
++    try:
++        timeout = max(1.0, min(300.0, float(raw_timeout)))
++    except (TypeError, ValueError) as exc:
++        raise ValueError("'timeout_seconds' must be a number between 1 and 300.") from exc
++
++    proc = await asyncio.create_subprocess_shell(
++        command,
++        cwd=str(target_cwd),
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.PIPE,
++    )
++
++    timed_out = False
++    try:
++        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)
++    except asyncio.TimeoutError:
++        timed_out = True
++        await _terminate_process(proc)
++        stdout_bytes = b""
++        stderr_bytes = f"Command timed out after {timeout:.1f}s.".encode("utf-8")
++    except asyncio.CancelledError:
++        await _terminate_process(proc)
++        raise
++
++    stdout_text, out_trunc = _clean_output(stdout_bytes, vault)
++    stderr_text, err_trunc = _clean_output(stderr_bytes, vault)
++
++    return {
++        "command": sanitize_terminal_text(vault.redact(command)),
++        "cwd": str(target_cwd),
++        "exit_code": proc.returncode if proc.returncode is not None else -1,
++        "timed_out": timed_out,
++        "truncated": out_trunc or err_trunc,
++        "stdout": stdout_text,
++        "stderr": stderr_text,
++    }
+diff --git a/src/em_harness/tui/__init__.py b/src/em_harness/tui/__init__.py
+index d4e2ff3..6e73df8 100644
+--- a/src/em_harness/tui/__init__.py
++++ b/src/em_harness/tui/__init__.py
+@@ -3,6 +3,7 @@
+ from em_harness.tui.app import EMHarnessApp
+ from em_harness.tui.widgets import (
+     AssistantResponseBox,
++    ChatScroll,
+     MarkdownMessageBox,
+     SystemNoticeBox,
+     ThinkingMessageBox,
+@@ -11,6 +12,7 @@ from em_harness.tui.widgets import (
+ 
+ __all__ = [
+     "AssistantResponseBox",
++    "ChatScroll",
+     "EMHarnessApp",
+     "MarkdownMessageBox",
+     "SystemNoticeBox",
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index 4b517c8..a725d3c 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -1,20 +1,21 @@
+-"""Main cross-platform Textual TUI for EM Harness (Markdown boxes, streaming, lean RAM)."""
++"""Main cross-platform Textual TUI for EM Harness (Markdown boxes, streaming, Stop, Approval, lean RAM)."""
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ from pathlib import Path
+ import time
+ from typing import Any
+ 
+ from textual.app import App, ComposeResult
+ from textual.binding import Binding
+-from textual.containers import Horizontal, Vertical, VerticalScroll
++from textual.containers import Horizontal, Vertical
+ from textual.widgets import Button, Input, Static
+ 
+ from em_harness import __version__
+ from em_harness.config import get_harness_home, load_settings, save_settings
+ from em_harness.history.store import ChatHistoryStore
+-from em_harness.llm.base import Message, StreamChunk
++from em_harness.llm.base import Message, StreamChunk, ToolCall
+ from em_harness.llm.context import (
+     ContextCompactor,
+     estimate_conversation_tokens,
+@@ -23,10 +24,17 @@ from em_harness.llm.context import (
+ from em_harness.llm.factory import create_provider
+ from em_harness.modes.manager import ModeManager
+ from em_harness.runtime.memory import MemoryManager, get_process_rss_mb
++from em_harness.security.approval import (
++    APPROVAL_POLICY_LABELS,
++    APPROVAL_POLICY_SHORT_LABELS,
++    ApprovalPolicy,
++    ToolSafetyInfo,
++)
+ from em_harness.security.sanitizer import sanitize_terminal_text
+ from em_harness.security.secrets import SecretVault
+ from em_harness.tui.widgets import (
+     AssistantResponseBox,
++    ChatScroll,
+     NoticeLevel,
+     SystemNoticeBox,
+     ThinkingMessageBox,
+@@ -36,7 +44,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ class EMHarnessApp(App[None]):
+-    """Lightweight Textual TUI with selectable streaming, Markdown boxes, and strict isolation."""
++    """Lightweight Textual TUI with selectable streaming, Stop control, approval policy, and Markdown boxes."""
+ 
+     TITLE = f"EM Harness v{__version__}"
+     BINDINGS = [
+@@ -46,6 +54,10 @@ class EMHarnessApp(App[None]):
+         Binding("f5", "open_chats", "Chats"),
+         Binding("f6", "open_review", "Review"),
+         Binding("f7", "toggle_stream", "Stream"),
++        Binding("f8", "open_approval_policy", "Approval"),
++        Binding("escape", "stop_generation", "Stop"),
++        Binding("pageup", "scroll_chat_up", "Scroll Up", show=False),
++        Binding("pagedown", "scroll_chat_down", "Scroll Down", show=False),
+         Binding("ctrl+t", "toggle_thinking", "Thinking"),
+         Binding("ctrl+g", "open_git_history", "Git"),
+         Binding("ctrl+u", "unload_memory", "Unload RAM"),
+@@ -74,7 +86,7 @@ class EMHarnessApp(App[None]):
+     }
+     #action-bar Button {
+         margin-right: 1;
+-        min-width: 9;
++        min-width: 8;
+     }
+     #thinking-banner {
+         height: auto;
+@@ -91,9 +103,14 @@ class EMHarnessApp(App[None]):
+         padding: 1 2;
+         background: #0b1120;
+     }
+-    #prompt-input {
++    #composer-bar {
+         dock: bottom;
++        height: auto;
+         margin: 0 1 1 1;
++        align-vertical: middle;
++    }
++    #prompt-input {
++        width: 1fr;
+         border: round #334155;
+         background: #0f172a;
+         color: #f8fafc;
+@@ -101,6 +118,10 @@ class EMHarnessApp(App[None]):
+     #prompt-input:focus {
+         border: round #38bdf8;
+     }
++    #btn-stop {
++        margin-left: 1;
++        min-width: 10;
++    }
+     """
+ 
+     def __init__(
+@@ -109,6 +130,7 @@ class EMHarnessApp(App[None]):
+         workspace: Path,
+         harness_home: Path | None = None,
+         initial_session_id: str | None = None,
++        initial_mode: str | None = None,
+     ) -> None:
+         super().__init__()
+         self.workspace = workspace.resolve()
+@@ -126,17 +148,35 @@ class EMHarnessApp(App[None]):
+             vault=self.vault,
+             git_store=self.git_store,
+         )
++        if initial_mode:
++            target = initial_mode.strip().lower()
++            if target != self.mode_manager.active_mode.metadata.name:
++                self.mode_manager.active_mode = self.mode_manager.load_mode(target)
+         self.compactor = ContextCompactor(
+             threshold_ratio=self.settings.llm.compaction_threshold
+         )
+         self.active_session_id: str | None = initial_session_id
+         self._busy = False
++        self._active_turn_task: asyncio.Task[None] | None = None
++        self._pending_approval_future: asyncio.Future[bool] | None = None
+         self._thinking_started_at: float | None = None
+         self._thinking_timer: Any | None = None
+ 
+     def _stream_button_label(self) -> str:
+         return "F7 Stream: ON" if self.settings.llm.stream_enabled else "F7 Stream: OFF"
+ 
++    def _approval_button_label(self) -> str:
++        short = APPROVAL_POLICY_SHORT_LABELS[self.settings.approval_policy]
++        return f"F8 Approval: {short}"
++
++    def _approval_button_variant(self) -> str:
++        policy = self.settings.approval_policy
++        if policy == "auto_approve":
++            return "error"
++        if policy == "always_review":
++            return "warning"
++        return "primary"
++
+     def _max_chat_widgets(self) -> int:
+         # Derive a bounded widget ceiling from max_scrollback_lines to preserve lean RAM
+         return max(40, self.settings.max_scrollback_lines // 4)
+@@ -155,30 +195,36 @@ class EMHarnessApp(App[None]):
+                     id="btn-stream",
+                     variant="success" if self.settings.llm.stream_enabled else "default",
+                 )
++                yield Button(
++                    self._approval_button_label(),
++                    id="btn-approval",
++                    variant=self._approval_button_variant(),  # type: ignore[arg-type]
++                )
+                 yield Button("Think", id="btn-thinking")
+                 yield Button("Git", id="btn-git")
+                 yield Button("Unload", id="btn-unload")
+             yield Static("", id="thinking-banner")
+-            yield VerticalScroll(id="chat-scroll")
+-            yield Input(
+-                placeholder=(
+-                    "Message (Markdown supported) or /stream /settings /secrets /modes "
+-                    "/chats /new /thinking /unload /review /compact /help"
+-                ),
+-                id="prompt-input",
+-            )
+-
+-    def _chat_scroll(self) -> VerticalScroll:
+-        return self.query_one("#chat-scroll", VerticalScroll)
++            yield ChatScroll(id="chat-scroll")
++            with Horizontal(id="composer-bar"):
++                yield Input(
++                    placeholder=(
++                        "Message (Markdown) or /mode agent /approval /stop /stream /settings "
++                        "/secrets /modes /chats /new /thinking /unload /review /compact /help"
++                    ),
++                    id="prompt-input",
++                )
++                yield Button("Stop", id="btn-stop", variant="error", disabled=True)
+ 
+-    def _should_auto_scroll(self, chat: VerticalScroll) -> bool:
+-        return chat.scroll_y >= max(0.0, chat.max_scroll_y - 4.0)
++    def _chat_scroll(self) -> ChatScroll:
++        return self.query_one("#chat-scroll", ChatScroll)
+ 
+-    def _scroll_chat_to_end(self, chat: VerticalScroll, *, force: bool = False) -> None:
+-        if force or self._should_auto_scroll(chat):
+-            chat.scroll_end(animate=False)
++    def _scroll_chat_to_end(self, chat: ChatScroll, *, force: bool = False) -> None:
++        if force:
++            chat.enable_auto_follow(scroll_now=True)
++        else:
++            chat.schedule_follow_scroll()
+ 
+-    def _prune_old_chat_widgets(self, chat: VerticalScroll) -> None:
++    def _prune_old_chat_widgets(self, chat: ChatScroll) -> None:
+         limit = self._max_chat_widgets()
+         children = list(chat.children)
+         excess = len(children) - limit
+@@ -186,16 +232,14 @@ class EMHarnessApp(App[None]):
+             for widget in children[:excess]:
+                 widget.remove()
+ 
+-    def _append_chat_widget(self, widget: Any, *, force_scroll: bool = True) -> None:
++    def _append_chat_widget(self, widget: Any, *, force_scroll: bool = False) -> None:
+         chat = self._chat_scroll()
+-        should_scroll = force_scroll or self._should_auto_scroll(chat)
+         chat.mount(widget)
+         self._prune_old_chat_widgets(chat)
+-        if should_scroll:
+-            self.call_later(chat.scroll_end, animate=False)
++        self._scroll_chat_to_end(chat, force=force_scroll)
+ 
+     def _append_notice(self, message: str, *, level: NoticeLevel = "info") -> None:
+-        self._append_chat_widget(SystemNoticeBox(message, level=level))
++        self._append_chat_widget(SystemNoticeBox(message, level=level), force_scroll=False)
+ 
+     def _append_user_box(self, text: str) -> UserMessageBox:
+         box = UserMessageBox(text)
+@@ -234,16 +278,24 @@ class EMHarnessApp(App[None]):
+     def _clear_chat_view(self) -> None:
+         chat = self._chat_scroll()
+         chat.remove_children()
++        chat.enable_auto_follow(scroll_now=False)
+ 
+     def _sync_thinking_box_visibility(self) -> None:
+         visible = self.settings.llm.show_thinking
+         for box in self._chat_scroll().query(ThinkingMessageBox):
+             box.display = visible
+ 
+-    def _sync_stream_button(self) -> None:
+-        btn = self.query_one("#btn-stream", Button)
+-        btn.label = self._stream_button_label()
+-        btn.variant = "success" if self.settings.llm.stream_enabled else "default"
++    def _sync_action_buttons(self) -> None:
++        stream_btn = self.query_one("#btn-stream", Button)
++        stream_btn.label = self._stream_button_label()
++        stream_btn.variant = "success" if self.settings.llm.stream_enabled else "default"
++
++        approval_btn = self.query_one("#btn-approval", Button)
++        approval_btn.label = self._approval_button_label()
++        approval_btn.variant = self._approval_button_variant()  # type: ignore[assignment]
++
++        stop_btn = self.query_one("#btn-stop", Button)
++        stop_btn.disabled = not self._busy
+ 
+     def _current_context_window(self) -> int | None:
+         return resolve_context_window(
+@@ -291,29 +343,34 @@ class EMHarnessApp(App[None]):
+ 
+     def on_mount(self) -> None:
+         stream_label = "on" if self.settings.llm.stream_enabled else "off"
++        approval_label = APPROVAL_POLICY_LABELS[self.settings.approval_policy]
+         self._append_notice(
+             f"EM Harness v{__version__} ready | Mode: {self.mode_manager.active_mode.metadata.name} "
+-            f"| Provider: {self.settings.llm.provider} ({self.settings.llm.model}) | Stream: {stream_label}",
++            f"| Provider: {self.settings.llm.provider} ({self.settings.llm.model}) "
++            f"| Stream: {stream_label} | Approval: {approval_label}",
+             level="info",
+         )
+         self._append_notice(
+-            f"Workspace: {self.workspace} | Keys: F2 Settings, F3 Secrets, F4 Modes, F5 Chats, F7 Stream, Ctrl+T Thinking",
++            f"Workspace: {self.workspace} | Keys: F2 Settings, F3 Secrets, F4 Modes, F5 Chats, "
++            "F7 Stream, F8 Approval, Esc Stop, PgUp/PgDn Scroll",
+             level="info",
+         )
+         if self.active_session_id:
+             self._load_chat_session(self.active_session_id)
+         if self._current_context_window() is None:
+-            self._append_notice(
+-                f"[context] Unknown context window for model '{self.settings.llm.model}'. Asking user...",
+-                level="warning",
+-            )
+             self._prompt_unknown_context_window()
++        self.query_one("#prompt-input", Input).focus()
++
++    async def on_unmount(self) -> None:
++        if self._active_turn_task is not None and not self._active_turn_task.done():
++            self._active_turn_task.cancel()
+ 
+     def _format_status_bar(self) -> str:
+         mode = self.mode_manager.active_mode.metadata.name
+         mcp_count = self.mode_manager.mcp_manager.active_count
+         provider = f"{self.settings.llm.provider}:{self.settings.llm.model}"
+         stream_state = "on" if self.settings.llm.stream_enabled else "off"
++        approval_short = APPROVAL_POLICY_SHORT_LABELS[self.settings.approval_policy]
+         think_state = (
+             f"on/{self.settings.llm.reasoning_effort}"
+             if self.settings.llm.thinking_enabled
+@@ -332,13 +389,13 @@ class EMHarnessApp(App[None]):
+         rss_mb = get_process_rss_mb()
+         rss_label = f"RAM: {rss_mb:.1f}MB" if rss_mb > 0 else "RAM: lean"
+         return (
+-            f"v{__version__} | MODE: {mode} | STREAM: {stream_state} | THINK: {think_state} | "
+-            f"MCP: {mcp_count} | {ctx_label} | {rss_label} | {provider}"
++            f"v{__version__} | MODE: {mode} | APPROVAL: {approval_short} | STREAM: {stream_state} | "
++            f"THINK: {think_state} | MCP: {mcp_count} | {ctx_label} | {rss_label} | {provider}"
+         )
+ 
+     def _refresh_status_bar(self) -> None:
+         self.query_one("#status-bar", Static).update(self._format_status_bar())
+-        self._sync_stream_button()
++        self._sync_action_buttons()
+ 
+     def _banner_verb(self) -> str:
+         return "Streaming" if self.settings.llm.stream_enabled else "Thinking"
+@@ -348,7 +405,8 @@ class EMHarnessApp(App[None]):
+         if active:
+             self._thinking_started_at = time.monotonic()
+             banner.update(
+-                f"{self._banner_verb()} ({self.settings.llm.provider}:{self.settings.llm.model})... 0.0s"
++                f"{self._banner_verb()} ({self.settings.llm.provider}:{self.settings.llm.model})... "
++                "0.0s  [Press Esc or click Stop to cancel]"
+             )
+             banner.add_class("visible")
+             if self._thinking_timer is None:
+@@ -366,7 +424,8 @@ class EMHarnessApp(App[None]):
+             return
+         elapsed = time.monotonic() - self._thinking_started_at
+         self.query_one("#thinking-banner", Static).update(
+-            f"{self._banner_verb()} ({self.settings.llm.provider}:{self.settings.llm.model})... {elapsed:.1f}s"
++            f"{self._banner_verb()} ({self.settings.llm.provider}:{self.settings.llm.model})... "
++            f"{elapsed:.1f}s  [Press Esc or click Stop to cancel]"
+         )
+ 
+     def on_button_pressed(self, event: Button.Pressed) -> None:
+@@ -383,6 +442,10 @@ class EMHarnessApp(App[None]):
+             self.action_open_review()
+         elif bid == "btn-stream":
+             self.action_toggle_stream()
++        elif bid == "btn-approval":
++            self.action_open_approval_policy()
++        elif bid == "btn-stop":
++            self.action_stop_generation()
+         elif bid == "btn-thinking":
+             self.action_toggle_thinking()
+         elif bid == "btn-git":
+@@ -390,6 +453,42 @@ class EMHarnessApp(App[None]):
+         elif bid == "btn-unload":
+             self.action_unload_memory()
+ 
++    def action_scroll_chat_up(self) -> None:
++        self._chat_scroll().user_scroll_page_up()
++
++    def action_scroll_chat_down(self) -> None:
++        self._chat_scroll().user_scroll_page_down()
++
++    def action_stop_generation(self) -> None:
++        """Cancel the currently running LLM stream or tool execution cleanly."""
++        if not self._busy or self._active_turn_task is None or self._active_turn_task.done():
++            return
++        if self._pending_approval_future is not None and not self._pending_approval_future.done():
++            self._pending_approval_future.set_result(False)
++        self._active_turn_task.cancel()
++
++    def _set_approval_policy(self, policy: ApprovalPolicy) -> None:
++        self.settings.approval_policy = policy
++        save_settings(self.settings, harness_home=self.harness_home)
++        label = APPROVAL_POLICY_LABELS[policy]
++        self._append_notice(
++            f"[approval] Tool approval policy set to '{label}' ({policy}).",
++            level="warning" if policy == "auto_approve" else "success",
++        )
++        self._refresh_status_bar()
++
++    def action_open_approval_policy(self) -> None:
++        from em_harness.tui.modals import ApprovalPolicyModal
++
++        def _after_pick(chosen: ApprovalPolicy | None) -> None:
++            if chosen is not None and chosen != self.settings.approval_policy:
++                self._set_approval_policy(chosen)
++
++        self.push_screen(
++            ApprovalPolicyModal(self.settings.approval_policy),
++            callback=_after_pick,
++        )
++
+     def action_toggle_stream(self) -> None:
+         self.settings.llm.stream_enabled = not self.settings.llm.stream_enabled
+         save_settings(self.settings, harness_home=self.harness_home)
+@@ -419,6 +518,7 @@ class EMHarnessApp(App[None]):
+             )
+             self._append_notice(
+                 f"[settings] Saved {self.settings.llm.provider}:{self.settings.llm.model} "
++                f"| approval={self.settings.approval_policy} "
+                 f"| stream={'on' if self.settings.llm.stream_enabled else 'off'} "
+                 f"| thinking={'on' if self.settings.llm.thinking_enabled else 'off'} "
+                 f"| workspace={self.workspace}",
+@@ -454,7 +554,7 @@ class EMHarnessApp(App[None]):
+     def _load_chat_session(self, session_id: str) -> None:
+         if self.mode_manager.active_mode.metadata.name == "customization":
+             self._append_notice(
+-                "[isolated] Chat history cannot be loaded inside customization mode. Switch to base or a custom mode first.",
++                "[isolated] Chat history cannot be loaded inside customization mode. Switch to base or agent mode first.",
+                 level="warning",
+             )
+             return
+@@ -585,6 +685,32 @@ class EMHarnessApp(App[None]):
+         self._append_notice(f"[memory] Released unused resources ({', '.join(parts)}).", level="info")
+         self._refresh_status_bar()
+ 
++    async def _request_tool_approval(self, call: ToolCall, safety: ToolSafetyInfo) -> bool:
++        from em_harness.tui.modals import ToolApprovalModal
++
++        loop = asyncio.get_running_loop()
++        fut: asyncio.Future[bool] = loop.create_future()
++        self._pending_approval_future = fut
++
++        def _on_decision(approved: bool | None) -> None:
++            if not fut.done():
++                fut.set_result(bool(approved))
++
++        self.push_screen(
++            ToolApprovalModal(
++                tool_name=call.name,
++                arguments=call.arguments or {},
++                safety=safety,
++                vault=self.vault,
++            ),
++            callback=_on_decision,
++        )
++        try:
++            return await fut
++        finally:
++            if self._pending_approval_future is fut:
++                self._pending_approval_future = None
++
+     async def _run_compaction(self, *, auto: bool) -> None:
+         provider = None
+         try:
+@@ -623,6 +749,9 @@ class EMHarnessApp(App[None]):
+         )
+         self._refresh_status_bar()
+ 
++    def _create_llm_provider(self) -> Any:
++        return create_provider(self.settings.llm, self.vault)
++
+     async def on_input_submitted(self, event: Input.Submitted) -> None:
+         text = event.value.strip()
+         event.input.value = ""
+@@ -634,7 +763,10 @@ class EMHarnessApp(App[None]):
+             return
+ 
+         if self._busy:
+-            self._append_notice("[busy] Still waiting for the current response...", level="warning")
++            self._append_notice(
++                "[busy] Model is still generating. Press Esc or click Stop to cancel first.",
++                level="warning",
++            )
+             return
+ 
+         if self._current_context_window() is None:
+@@ -652,23 +784,28 @@ class EMHarnessApp(App[None]):
+         self.mode_manager.conversation.append(user_msg)
+         self._persist_message_if_allowed(user_msg)
+ 
+-        if self.compactor.needs_compaction(
+-            system_prompt=self.mode_manager.compose_system_prompt(),
+-            messages=self.mode_manager.conversation,
+-            context_window=self._current_context_window(),
+-        ):
+-            await self._run_compaction(auto=True)
+-
++        # Spawn generation in a non-blocking asyncio Task so scrolling, Stop button,
++        # and approval modals stay 100% responsive while the model is streaming.
+         self._busy = True
++        self._sync_action_buttons()
+         self._set_thinking_banner(True)
+-        stream_mode = self.settings.llm.stream_enabled
++        self._active_turn_task = asyncio.create_task(self._execute_active_turn())
+ 
++    async def _execute_active_turn(self) -> None:
++        stream_mode = self.settings.llm.stream_enabled
+         round_thinking_box: ThinkingMessageBox | None = None
+         round_response_box: AssistantResponseBox | None = None
+         round_started_at = time.monotonic()
+ 
+         try:
+-            provider = create_provider(self.settings.llm, self.vault)
++            if self.compactor.needs_compaction(
++                system_prompt=self.mode_manager.compose_system_prompt(),
++                messages=self.mode_manager.conversation,
++                context_window=self._current_context_window(),
++            ):
++                await self._run_compaction(auto=True)
++
++            provider = self._create_llm_provider()
+ 
+             def _on_round_start(_round_idx: int) -> None:
+                 nonlocal round_thinking_box, round_response_box, round_started_at
+@@ -687,7 +824,7 @@ class EMHarnessApp(App[None]):
+                             subtitle=" reasoning · live ",
+                         )
+                     round_thinking_box.append_chunk(chunk.text)
+-                    self._scroll_chat_to_end(chat)
++                    chat.schedule_follow_scroll()
+                 elif chunk.kind == "content":
+                     if round_thinking_box is not None and round_thinking_box.is_streaming:
+                         elapsed = time.monotonic() - round_started_at
+@@ -699,7 +836,7 @@ class EMHarnessApp(App[None]):
+                             subtitle=f" {self.settings.llm.model} · stream ",
+                         )
+                     round_response_box.append_chunk(chunk.text)
+-                    self._scroll_chat_to_end(chat)
++                    chat.schedule_follow_scroll()
+ 
+             def _on_round_complete(
+                 _round_idx: int,
+@@ -740,14 +877,35 @@ class EMHarnessApp(App[None]):
+                 elif round_response_box is not None and round_response_box.is_streaming:
+                     round_response_box.mark_complete(subtitle=f" {self.settings.llm.model} ")
+ 
+-                self._scroll_chat_to_end(self._chat_scroll())
++                self._chat_scroll().schedule_follow_scroll()
+ 
+             def _on_tool_event(tool_name: str, outcome: dict[str, Any]) -> None:
+-                if "error" in outcome:
++                if outcome.get("status") == "denied_by_user":
++                    self._append_notice(
++                        f"[tool:{tool_name} denied] {outcome.get('error', 'Denied by user')}",
++                        level="warning",
++                    )
++                elif "error" in outcome:
+                     self._append_notice(
+                         f"[tool:{tool_name} blocked/error] {outcome['error']}",
+                         level="error",
+                     )
++                elif tool_name == "shell":
++                    exit_code = outcome.get("exit_code", 0)
++                    cmd_preview = str(outcome.get("command", ""))[:80]
++                    lvl: NoticeLevel = "tool" if exit_code == 0 and not outcome.get("timed_out") else "warning"
++                    self._append_notice(
++                        f"[tool:shell] exit={exit_code} | {cmd_preview}",
++                        level=lvl,
++                    )
++                elif tool_name == "fetch":
++                    status_code = outcome.get("status_code", 200)
++                    conv = outcome.get("converter", "markitdown")
++                    url_preview = str(outcome.get("url", ""))[:80]
++                    self._append_notice(
++                        f"[tool:fetch] HTTP {status_code} ({conv}) | {url_preview}",
++                        level="tool",
++                    )
+                 elif tool_name == "stage_mode_file":
+                     self._append_notice(
+                         f"[staged] {outcome.get('action', 'write')}: "
+@@ -766,13 +924,35 @@ class EMHarnessApp(App[None]):
+                 provider=provider,
+                 tool_timeout_seconds=self.settings.tool_timeout_seconds,
+                 tool_max_memory_mb=self.settings.tool_max_memory_mb,
++                shell_timeout_seconds=self.settings.shell_timeout_seconds,
+                 stream=stream_mode,
++                approval_policy=self.settings.approval_policy,
++                approval_callback=self._request_tool_approval,
+                 on_stream_chunk=_on_stream_chunk if stream_mode else None,
+                 on_round_start=_on_round_start,
+                 on_round_complete=_on_round_complete,
+                 on_tool_event=_on_tool_event,
+                 on_message_appended=self._persist_message_if_allowed,
+             )
++        except asyncio.CancelledError:
++            partial_thinking = ""
++            partial_content = ""
++            if round_thinking_box is not None and round_thinking_box.is_streaming:
++                partial_thinking = round_thinking_box.markdown_text
++                round_thinking_box.mark_complete(subtitle=" stopped ")
++            if round_response_box is not None and round_response_box.is_streaming:
++                partial_content = round_response_box.markdown_text
++                round_response_box.mark_complete(subtitle=" stopped ")
++            if partial_content:
++                partial_msg = Message(
++                    role="assistant",
++                    content=partial_content,
++                    thinking=partial_thinking,
++                )
++                self.mode_manager.conversation.append(partial_msg)
++                self._persist_message_if_allowed(partial_msg)
++            self._append_notice("[stopped] Generation stopped by user.", level="warning")
++            return
+         except Exception as exc:
+             if round_thinking_box is not None and round_thinking_box.is_streaming:
+                 round_thinking_box.mark_complete(subtitle=" interrupted ")
+@@ -782,13 +962,14 @@ class EMHarnessApp(App[None]):
+                 f"[error] {sanitize_terminal_text(self.vault.redact(str(exc)))}",
+                 level="error",
+             )
+-            self._refresh_status_bar()
+             return
+         finally:
+             self._busy = False
++            self._active_turn_task = None
+             self._set_thinking_banner(False)
+             # Prune verbose thinking traces from older turns in RAM (still saved on disk)
+             self.memory_manager.prune_old_thinking(self.mode_manager.conversation)
++            self._refresh_status_bar()
+ 
+         if turn.usage:
+             reasoning_tok = turn.usage.get("reasoning_tokens")
+@@ -845,11 +1026,42 @@ class EMHarnessApp(App[None]):
+ 
+         if cmd == "/help":
+             self._append_notice(
+-                "Commands: /stream [on|off|toggle] | /settings | /provider | /secrets | /modes | "
+-                "/mode <name> | /chats | /new | /thinking [on|off|show|hide|low|medium|high] | "
+-                "/compact | /context <tokens> | /review | /history | /rollback <sha> | /unload | /clear | /quit",
++                "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
++                "/settings | /provider | /secrets | /modes | /mode <base|agent|customization|...> | "
++                "/chats | /new | /thinking [on|off|show|hide|low|medium|high] | /compact | "
++                "/context <tokens> | /review | /history | /rollback <sha> | /unload | /clear | /quit",
+                 level="info",
+             )
++        elif cmd == "/stop":
++            if self._busy:
++                self.action_stop_generation()
++            else:
++                self._append_notice("[stop] No active generation is running.", level="info")
++        elif cmd == "/approval":
++            if len(parts) < 2:
++                self.action_open_approval_policy()
++                return
++            raw_policy = parts[1].lower()
++            aliases: dict[str, ApprovalPolicy] = {
++                "auto": "auto_approve",
++                "auto_approve": "auto_approve",
++                "auto-approval": "auto_approve",
++                "safe": "auto_safe",
++                "auto_safe": "auto_safe",
++                "auto-safe": "auto_safe",
++                "review": "always_review",
++                "always": "always_review",
++                "always_review": "always_review",
++                "always-review": "always_review",
++            }
++            resolved = aliases.get(raw_policy)
++            if resolved is None:
++                self._append_notice(
++                    "[error] Usage: /approval [auto|safe|review]",
++                    level="error",
++                )
++                return
++            self._set_approval_policy(resolved)
+         elif cmd == "/stream":
+             arg = parts[1].lower() if len(parts) >= 2 else "toggle"
+             if arg == "on":
+@@ -907,6 +1119,8 @@ class EMHarnessApp(App[None]):
+         elif cmd == "/clear":
+             self._clear_chat_view()
+         elif cmd == "/quit":
++            if self._active_turn_task is not None and not self._active_turn_task.done():
++                self._active_turn_task.cancel()
+             await self.mode_manager.mcp_manager.shutdown_all()
+             self.exit()
+         elif cmd == "/compact":
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index 910ee11..dd68e99 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import json
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -19,6 +20,12 @@ from em_harness.config import (
+ )
+ from em_harness.history.store import ChatHistoryStore
+ from em_harness.modes.models import ModeMetadata
++from em_harness.security.approval import (
++    APPROVAL_POLICY_DESCRIPTIONS,
++    APPROVAL_POLICY_LABELS,
++    ApprovalPolicy,
++    ToolSafetyInfo,
++)
+ from em_harness.security.paths import canonicalize_workspace
+ from em_harness.security.sanitizer import sanitize_terminal_text
+ from em_harness.security.secrets import SecretVault
+@@ -291,6 +298,19 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 yield Static("Thinking Budget Tokens (Anthropic/Gemini)", classes="field-label")
+                 yield Input(value=str(llm.thinking_budget_tokens), id="set-thinking-budget")
+ 
++                yield Static("Tool Approval Policy", classes="field-label")
++                yield Select(
++                    [
++                        ("Auto Safe Approval", "auto_safe"),
++                        ("Always Review", "always_review"),
++                        ("Auto Approval", "auto_approve"),
++                    ],
++                    value=self._settings.approval_policy,
++                    id="set-approval-policy",
++                )
++                yield Static("Shell Command Timeout (seconds)", classes="field-label")
++                yield Input(value=str(self._settings.shell_timeout_seconds), id="set-shell-timeout")
++
+                 yield Static("Workspace Directory (${workspace})", classes="field-label")
+                 yield Input(value=str(self._workspace), id="set-workspace")
+                 yield Static("Sandbox Timeout (seconds) / Max Memory (MiB)", classes="field-label")
+@@ -338,6 +358,8 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             stream_enabled = bool(self.query_one("#set-stream-enabled", Switch).value)
+             effort = str(self.query_one("#set-reasoning-effort", Select).value)
+             budget = int(self.query_one("#set-thinking-budget", Input).value.strip() or "0")
++            approval_policy = str(self.query_one("#set-approval-policy", Select).value)
++            shell_timeout = float(self.query_one("#set-shell-timeout", Input).value.strip())
+             workspace_raw = self.query_one("#set-workspace", Input).value.strip()
+             canon_ws = canonicalize_workspace(workspace_raw)
+             tool_timeout = float(self.query_one("#set-tool-timeout", Input).value.strip())
+@@ -363,6 +385,8 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 llm=new_llm,
+                 model_context_windows=dict(self._settings.model_context_windows),
+                 default_mode=self._settings.default_mode,
++                approval_policy=approval_policy,  # type: ignore[arg-type]
++                shell_timeout_seconds=shell_timeout,
+                 tool_timeout_seconds=tool_timeout,
+                 tool_max_memory_mb=tool_mem,
+                 max_scrollback_lines=scrollback,
+@@ -640,3 +664,143 @@ class GitHistoryModal(ModalScreen[str | None]):
+             self.dismiss(None)
+         elif bid.startswith("rb--"):
+             self.dismiss(bid[len("rb--") :])
++
++
++class ApprovalPolicyModal(ModalScreen[ApprovalPolicy | None]):
++    """Modal selector allowing the user to pick Auto Approval, Always Review, or Auto Safe Approval."""
++
++    DEFAULT_CSS = """
++    ApprovalPolicyModal {
++        align: center middle;
++        background: rgba(10, 15, 28, 0.88);
++    }
++    #approval-box {
++        width: 84;
++        height: auto;
++        max-height: 85%;
++        background: #0f172a;
++        border: heavy #38bdf8;
++        padding: 1 2;
++    }
++    .policy-row {
++        height: auto;
++        margin-top: 1;
++        padding: 1;
++        border: solid #1e293b;
++        background: #111c33;
++    }
++    .policy-desc {
++        color: #cbd5e1;
++        margin-top: 1;
++    }
++    #approval-actions {
++        margin-top: 1;
++        height: auto;
++        align-horizontal: right;
++    }
++    """
++
++    def __init__(self, current_policy: ApprovalPolicy) -> None:
++        super().__init__()
++        self._current_policy: ApprovalPolicy = current_policy
++
++    def compose(self) -> ComposeResult:
++        options: list[tuple[ApprovalPolicy, str]] = [
++            ("auto_safe", "primary"),
++            ("always_review", "warning"),
++            ("auto_approve", "error"),
++        ]
++        with Vertical(id="approval-box"):
++            yield Label(
++                f"TOOL APPROVAL POLICY (CURRENT: {APPROVAL_POLICY_LABELS[self._current_policy]})"
++            )
++            for policy_key, variant in options:
++                active = " [ACTIVE]" if policy_key == self._current_policy else ""
++                with Vertical(classes="policy-row"):
++                    yield Button(
++                        f"{APPROVAL_POLICY_LABELS[policy_key]}{active}",
++                        id=f"policy-{policy_key}",
++                        variant=variant,
++                    )
++                    yield Static(APPROVAL_POLICY_DESCRIPTIONS[policy_key], classes="policy-desc")
++            with Horizontal(id="approval-actions"):
++                yield Button("Cancel", id="cancel")
++
++    def on_button_pressed(self, event: Button.Pressed) -> None:
++        bid = event.button.id or ""
++        if bid == "cancel":
++            self.dismiss(None)
++        elif bid == "policy-auto_approve":
++            self.dismiss("auto_approve")
++        elif bid == "policy-auto_safe":
++            self.dismiss("auto_safe")
++        elif bid == "policy-always_review":
++            self.dismiss("always_review")
++
++
++class ToolApprovalModal(ModalScreen[bool]):
++    """Protected HITL confirmation modal for a pending tool invocation."""
++
++    DEFAULT_CSS = """
++    ToolApprovalModal {
++        align: center middle;
++        background: rgba(10, 15, 28, 0.88);
++    }
++    #tool-approve-box {
++        width: 90;
++        max-height: 85%;
++        background: #0f172a;
++        border: heavy #f59e0b;
++        padding: 1 2;
++    }
++    #tool-meta {
++        color: #fcd34d;
++        margin-top: 1;
++    }
++    #tool-args-scroll {
++        height: 1fr;
++        min-height: 6;
++        max-height: 22;
++        margin: 1 0;
++        border: solid #334155;
++        padding: 1;
++        background: #0b1120;
++    }
++    #tool-approve-actions {
++        height: auto;
++        align-horizontal: right;
++    }
++    """
++
++    def __init__(
++        self,
++        *,
++        tool_name: str,
++        arguments: dict[str, Any],
++        safety: ToolSafetyInfo,
++        vault: SecretVault,
++    ) -> None:
++        super().__init__()
++        self._tool_name = sanitize_terminal_text(tool_name)
++        self._safety = safety
++        try:
++            pretty = json.dumps(arguments, indent=2, ensure_ascii=False)
++        except Exception:
++            pretty = str(arguments)
++        self._formatted_args = sanitize_terminal_text(vault.redact(pretty))
++
++    def compose(self) -> ComposeResult:
++        with Vertical(id="tool-approve-box"):
++            yield Label(f"TOOL APPROVAL REQUIRED: {self._tool_name}")
++            yield Static(
++                f"Risk: {self._safety.risk.upper()} | Reason: {sanitize_terminal_text(self._safety.reason)}",
++                id="tool-meta",
++            )
++            with VerticalScroll(id="tool-args-scroll"):
++                yield Static(self._formatted_args, markup=False)
++            with Horizontal(id="tool-approve-actions"):
++                yield Button("Deny Tool", id="deny", variant="error")
++                yield Button("Approve Tool", id="approve", variant="success")
++
++    def on_button_pressed(self, event: Button.Pressed) -> None:
++        self.dismiss(event.button.id == "approve")
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index dc21c95..fd17bd1 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -1,4 +1,4 @@
+-"""Readable Markdown message box widgets for the EM Harness Textual TUI."""
++"""Readable Markdown message box widgets and non-blocking ChatScroll for the Textual TUI."""
+ 
+ from __future__ import annotations
+ 
+@@ -7,8 +7,9 @@ import time
+ from typing import Any, Literal
+ 
+ from rich.markdown import Markdown as RichMarkdown
++from textual import events
+ from textual.app import ComposeResult
+-from textual.containers import Vertical
++from textual.containers import Vertical, VerticalScroll
+ from textual.widgets import Static
+ 
+ from em_harness.security.sanitizer import sanitize_terminal_text
+@@ -33,6 +34,68 @@ def build_markdown_renderable(
+     return RichMarkdown(rendered_source, code_theme=code_theme, hyperlinks=False)
+ 
+ 
++class ChatScroll(VerticalScroll):
++    """Scrollable chat viewport that never fights user scrolling while streaming."""
++
++    def __init__(self, **kwargs: Any) -> None:
++        super().__init__(**kwargs)
++        self.auto_follow: bool = True
++        self._programmatic_scroll: bool = False
++        self._scroll_scheduled: bool = False
++
++    def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
++        self.auto_follow = False
++        super()._on_mouse_scroll_up(event)
++
++    def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
++        super()._on_mouse_scroll_down(event)
++        if self.max_scroll_y <= 0.0 or self.scroll_y >= self.max_scroll_y - 0.5:
++            self.auto_follow = True
++
++    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
++        super().watch_scroll_y(old_value, new_value)
++        if self._programmatic_scroll:
++            return
++        if new_value < old_value:
++            self.auto_follow = False
++        elif self.max_scroll_y > 0.0 and new_value >= self.max_scroll_y - 0.5:
++            self.auto_follow = True
++
++    def enable_auto_follow(self, *, scroll_now: bool = True) -> None:
++        """Re-engage bottom auto-follow (for example when submitting a new user prompt)."""
++        self.auto_follow = True
++        if scroll_now:
++            self.schedule_follow_scroll()
++
++    def schedule_follow_scroll(self) -> None:
++        """Scroll to bottom after layout refresh ONLY if auto-follow is still active."""
++        if not self.auto_follow or self._scroll_scheduled or not self.is_mounted:
++            return
++        self._scroll_scheduled = True
++        self.call_after_refresh(self._perform_follow_scroll)
++
++    def _perform_follow_scroll(self) -> None:
++        self._scroll_scheduled = False
++        if not self.auto_follow or not self.is_mounted:
++            return
++        self._programmatic_scroll = True
++        try:
++            self.scroll_end(animate=False)
++        finally:
++            self._programmatic_scroll = False
++
++    def user_scroll_page_up(self) -> None:
++        """Scroll up one page and disengage auto-follow so generation never yanks back."""
++        self.auto_follow = False
++        self.scroll_page_up(animate=False)
++
++    def user_scroll_page_down(self) -> None:
++        """Scroll down one page; re-engage auto-follow once the user reaches the bottom."""
++        self.scroll_page_down(animate=False)
++        if self.max_scroll_y <= 0.0 or self.scroll_y >= self.max_scroll_y - 0.5:
++            self.auto_follow = True
++
++
+ class MarkdownMessageBox(Vertical):
+     """Base bordered Markdown message box supporting instant and throttled live streaming."""
+ 
+@@ -107,6 +170,9 @@ class MarkdownMessageBox(Vertical):
+             self._body_widget.update(
+                 build_markdown_renderable(self._raw_text, placeholder=self._placeholder)
+             )
++            parent = self.parent
++            if isinstance(parent, ChatScroll):
++                parent.schedule_follow_scroll()
+ 
+     def _flush_pending(self) -> None:
+         if self._pending_render:
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 8cff7a4..d5d98c6 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -32,12 +32,12 @@ from em_harness.tui.widgets import (
+ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+-def test_release_version_is_0_1_1() -> None:
+-    assert __version__ == "0.1.1"
++def test_release_version_is_0_1_2() -> None:
++    assert __version__ == "0.1.2"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.1"' in pyproject_text
++    assert 'version = "0.1.2"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -294,7 +294,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.1.1" in app._format_status_bar()
++        assert "v0.1.2" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+new file mode 100644
+index 0000000..7a7abe1
+--- /dev/null
++++ b/tests/test_v012_agent_and_tui.py
+@@ -0,0 +1,601 @@
++"""Comprehensive tests for EM Harness v0.1.2: agent mode, built-in tools, approval policy, Stop button, and scrolling."""
++
++from __future__ import annotations
++
++import asyncio
++import base64
++import os
++from pathlib import Path
++import sys
++from typing import Any
++
++import httpx
++import pytest
++from textual.widgets import Button, Input
++
++from em_harness import __version__
++from em_harness.cli import main as cli_main
++from em_harness.config import load_settings
++from em_harness.llm.base import (
++    LLMProvider,
++    LLMResponse,
++    Message,
++    StreamChunk,
++    ToolCall,
++    ToolDefinition,
++)
++from em_harness.modes.manager import ModeManager
++from em_harness.security.approval import (
++    classify_shell_command,
++    requires_user_approval,
++)
++from em_harness.security.paths import PathSecurityError
++from em_harness.security.policy import ImmutabilityError
++from em_harness.security.secrets import SecretVault
++from em_harness.tools.fetch import run_fetch_tool
++from em_harness.tools.filesystem import FilesystemToolkit
++from em_harness.tools.shell import run_shell_tool
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.modals import ApprovalPolicyModal, ToolApprovalModal
++from em_harness.tui.widgets import AssistantResponseBox, ChatScroll, SystemNoticeBox
++from em_harness.versioning.git_store import DulwichConfigStore
++
++EXPECTED_MCP_FS_TOOLS = {
++    "read_text_file",
++    "read_file",
++    "read_media_file",
++    "read_multiple_files",
++    "write_file",
++    "append_file",
++    "edit_file",
++    "create_directory",
++    "list_directory",
++    "list_directory_with_sizes",
++    "directory_tree",
++    "move_file",
++    "copy_file",
++    "search_files",
++    "get_file_info",
++    "list_allowed_directories",
++}
++
++
++def test_version_is_0_1_2(tmp_path: Path) -> None:
++    assert __version__ == "0.1.2"
++    pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.1.2"' in pyproject_text
++
++    # CLI approval subcommand round-trip
++    harness_home = tmp_path / ".em-harness"
++    rc = cli_main(["--harness-home", str(harness_home), "approval", "set", "always_review"])
++    assert rc == 0
++    assert load_settings(harness_home).approval_policy == "always_review"
++
++
++@pytest.mark.asyncio
++async def test_agent_mode_is_builtin_immutable_with_zero_mcp_and_all_tools(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++    vault = SecretVault(fallback_path=tmp_path / "vault" / "secrets.json", use_keyring=False)
++    store = DulwichConfigStore(harness_home)
++    manager = ModeManager(harness_home=harness_home, workspace=workspace, vault=vault, git_store=store)
++
++    mode_names = [m.name for m in manager.list_modes()]
++    assert "agent" in mode_names
++
++    # Built-in agent mode is immutable against customization tampering
++    with pytest.raises(ImmutabilityError):
++        manager.staging.stage_write("agent", "system_prompt.md", "tampered")
++
++    bundle = await manager.switch_mode("agent", user_approved=True)
++    assert bundle.metadata.name == "agent"
++    assert bundle.metadata.immutable is True
++    assert bundle.mcp_servers == {}
++    assert manager.mcp_manager.active_count == 0
++
++    tool_names = {t.name for t in manager.get_available_tools()}
++    assert EXPECTED_MCP_FS_TOOLS.issubset(tool_names)
++    assert "shell" in tool_names
++    assert "fetch" in tool_names
++    assert "request_mode_switch" in tool_names
++
++
++def test_builtin_filesystem_tools_cover_full_mcp_spec_and_security(tmp_path: Path) -> None:
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++    vault = SecretVault(fallback_path=tmp_path / "vault" / "secrets.json", use_keyring=False)
++    vault.set_secret("API_TOKEN", "top-secret-xyz")
++    fs = FilesystemToolkit(workspace=workspace, vault=vault)
++
++    assert fs.tool_names == EXPECTED_MCP_FS_TOOLS
++
++    # list_allowed_directories
++    allowed = fs.execute("list_allowed_directories", {})
++    assert allowed["allowed_directories"] == [str(Path(os.path.realpath(workspace)))]
++
++    # write_file fails if parent directory does not exist (MCP spec)
++    with pytest.raises(FileNotFoundError, match="Parent directory does not exist"):
++        fs.execute("write_file", {"path": "missing_dir/a.txt", "content": "hi"})
++
++    # create_directory + write_file + append_file
++    fs.execute("create_directory", {"path": "src/pkg"})
++    fs.execute("write_file", {"path": "src/pkg/app.py", "content": "def greet():\n    return 'old'\n"})
++    fs.execute("append_file", {"path": "src/pkg/app.py", "content": "# token=top-secret-xyz\n"})
++
++    # read_text_file & read_file + head/tail + redaction
++    full = fs.execute("read_text_file", {"path": "src/pkg/app.py"})
++    assert "def greet():" in full["content"]
++    assert "top-secret-xyz" not in full["content"]
++    assert "[REDACTED_SECRET]" in full["content"]
++
++    head1 = fs.execute("read_file", {"path": "src/pkg/app.py", "head": 1})
++    assert head1["content"] == "def greet():"
++    tail1 = fs.execute("read_text_file", {"path": "src/pkg/app.py", "tail": 1})
++    assert "[REDACTED_SECRET]" in tail1["content"]
++    with pytest.raises(ValueError, match="Cannot specify both"):
++        fs.execute("read_text_file", {"path": "src/pkg/app.py", "head": 1, "tail": 1})
++
++    # edit_file dryRun + whitespace-normalized indentation-preserving edit
++    dry = fs.execute(
++        "edit_file",
++        {
++            "path": "src/pkg/app.py",
++            "edits": [{"oldText": "return 'old'", "newText": "return 'new'"}],
++            "dryRun": True,
++        },
++    )
++    assert dry["status"] == "dry_run"
++    assert "-    return 'old'" in dry["diff"]
++    assert "+    return 'new'" in dry["diff"]
++    assert "old" in (workspace / "src/pkg/app.py").read_text(encoding="utf-8")
++
++    applied = fs.execute(
++        "edit_file",
++        {
++            "path": "src/pkg/app.py",
++            "edits": [{"oldText": "return 'old'", "newText": "return 'new'"}],
++            "dryRun": False,
++        },
++    )
++    assert applied["status"] == "edited"
++    assert "    return 'new'" in (workspace / "src/pkg/app.py").read_text(encoding="utf-8")
++
++    # read_media_file
++    png_bytes = b"\x89PNG\r\n\x1a\nfake"
++    (workspace / "logo.png").write_bytes(png_bytes)
++    media = fs.execute("read_media_file", {"path": "logo.png"})
++    assert media["type"] == "image"
++    assert media["mimeType"] == "image/png"
++    assert base64.b64decode(media["data"]) == png_bytes
++
++    # read_multiple_files (one valid, one missing)
++    multi = fs.execute("read_multiple_files", {"paths": ["src/pkg/app.py", "does_not_exist.txt"]})
++    assert len(multi["files"]) == 2
++    assert "content" in multi["files"][0]
++    assert "error" in multi["files"][1]
++
++    # copy_file & move_file
++    fs.execute("copy_file", {"source": "src/pkg/app.py", "destination": "src/pkg/app_copy.py"})
++    assert (workspace / "src/pkg/app_copy.py").is_file()
++    fs.execute("move_file", {"source": "src/pkg/app_copy.py", "destination": "src/pkg/app_moved.py"})
++    assert not (workspace / "src/pkg/app_copy.py").exists()
++    assert (workspace / "src/pkg/app_moved.py").is_file()
++
++    # list_directory & list_directory_with_sizes
++    listing = fs.execute("list_directory", {"path": "src/pkg"})
++    assert "[FILE] app.py" in listing["entries"]
++    sized = fs.execute("list_directory_with_sizes", {"path": "src/pkg", "sortBy": "size"})
++    assert sized["total_files"] == 2
++
++    # directory_tree with depth & excludePatterns
++    fs.execute("create_directory", {"path": "node_modules/fake"})
++    fs.execute("write_file", {"path": "node_modules/fake/index.js", "content": "x"})
++    tree = fs.execute("directory_tree", {"path": ".", "excludePatterns": ["node_modules"], "depth": 2})
++    top_names = [n["name"] for n in tree["tree"]]
++    assert "node_modules" not in top_names
++    assert "src" in top_names
++
++    # search_files
++    found = fs.execute("search_files", {"path": ".", "pattern": "**/*.py", "excludePatterns": ["node_modules"]})
++    assert any(p.endswith("app.py") for p in found["matches"])
++    none_found = fs.execute("search_files", {"path": ".", "pattern": "*.rs"})
++    assert none_found["matches"] == []
++    assert "No matches found" in none_found["message"]
++
++    # get_file_info
++    info = fs.execute("get_file_info", {"path": "src/pkg/app.py"})
++    assert info["isFile"] is True
++    assert info["hardLinks"] >= 1
++    assert info["size"] > 0
++
++    # Path traversal blocked
++    with pytest.raises(PathSecurityError):
++        fs.execute("read_text_file", {"path": "../../etc/passwd"})
++
++
++@pytest.mark.asyncio
++async def test_builtin_shell_tool_executes_redacts_and_cancels(tmp_path: Path) -> None:
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++    vault = SecretVault(fallback_path=tmp_path / "vault" / "secrets.json", use_keyring=False)
++    vault.set_secret("DB_PASS", "super-secret-db-pass")
++
++    (workspace / "probe.py").write_text("print('hello super-secret-db-pass')\n", encoding="utf-8")
++    (workspace / "sleep_probe.py").write_text("import time; time.sleep(30)\n", encoding="utf-8")
++    py = f'"{sys.executable}"'
++
++    res = await run_shell_tool(
++        workspace=workspace,
++        arguments={"command": f"{py} probe.py"},
++        vault=vault,
++    )
++    assert res["exit_code"] == 0
++    assert "hello [REDACTED_SECRET]" in res["stdout"]
++    assert "super-secret-db-pass" not in res["stdout"]
++
++    # cwd outside workspace is rejected
++    with pytest.raises(PathSecurityError):
++        await run_shell_tool(
++            workspace=workspace,
++            arguments={"command": f"{py} --version", "cwd": ".."},
++            vault=vault,
++        )
++
++    # Task cancellation terminates long-running command cleanly
++    task = asyncio.create_task(
++        run_shell_tool(
++            workspace=workspace,
++            arguments={"command": f"{py} sleep_probe.py", "timeout_seconds": 30},
++            vault=vault,
++        )
++    )
++    await asyncio.sleep(0.15)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
++
++
++@pytest.mark.asyncio
++async def test_builtin_fetch_tool_uses_markitdown_backbone(tmp_path: Path) -> None:
++    vault = SecretVault(fallback_path=tmp_path / "vault" / "secrets.json", use_keyring=False)
++    vault.set_secret("LEAK_KEY", "secret-page-token")
++
++    html = (
++        "<html><head><title>EM Docs</title></head>"
++        "<body><h1>Guide</h1><p>Use <strong>MarkItDown</strong> safely. secret-page-token</p></body></html>"
++    )
++
++    def _handler(request: httpx.Request) -> httpx.Response:
++        return httpx.Response(
++            200,
++            headers={"content-type": "text/html; charset=utf-8"},
++            content=html.encode("utf-8"),
++        )
++
++    transport = httpx.MockTransport(_handler)
++    res = await run_fetch_tool(
++        arguments={"url": "https://docs.example.test/guide", "max_length": 5000},
++        vault=vault,
++        transport=transport,
++    )
++    assert res["status_code"] == 200
++    assert res["converter"] == "markitdown"
++    assert res["title"] == "EM Docs"
++    assert "# Guide" in res["content"]
++    assert "**MarkItDown**" in res["content"]
++    assert "secret-page-token" not in res["content"]
++    assert "[REDACTED_SECRET]" in res["content"]
++
++    # Non-http(s) schemes are rejected
++    with pytest.raises(ValueError, match="http:// or https://"):
++        await run_fetch_tool(arguments={"url": "file:///etc/passwd"}, vault=vault, transport=transport)
++
++
++def test_approval_policy_classification_and_gating() -> None:
++    assert classify_shell_command("pytest -v")[0] is True
++    assert classify_shell_command("git status && git diff")[0] is True
++    assert classify_shell_command("ruff check src")[0] is True
++    assert classify_shell_command("rm -rf build")[0] is False
++    assert classify_shell_command("echo x > out.txt")[0] is False
++    assert classify_shell_command("python3 -c 'import os'")[0] is False
++    assert classify_shell_command("git push origin main")[0] is False
++
++    # auto_approve never prompts
++    assert requires_user_approval("auto_approve", "write_file", {"path": "a.py"})[0] is False
++    assert requires_user_approval("auto_approve", "shell", {"command": "rm -rf tmp"})[0] is False
++
++    # always_review prompts for everything (even read-only)
++    assert requires_user_approval("always_review", "read_text_file", {"path": "a.py"})[0] is True
++    assert requires_user_approval("always_review", "fetch", {"url": "https://example.com"})[0] is True
++
++    # auto_safe auto-approves safe reads/fetch/tests and prompts for writes/risky shell
++    assert requires_user_approval("auto_safe", "read_text_file", {"path": "a.py"})[0] is False
++    assert requires_user_approval("auto_safe", "edit_file", {"path": "a.py", "dryRun": True})[0] is False
++    assert requires_user_approval("auto_safe", "edit_file", {"path": "a.py", "dryRun": False})[0] is True
++    assert requires_user_approval("auto_safe", "write_file", {"path": "a.py"})[0] is True
++    assert requires_user_approval("auto_safe", "fetch", {"url": "https://example.com"})[0] is False
++    assert requires_user_approval("auto_safe", "shell", {"command": "pytest -q"})[0] is False
++    assert requires_user_approval("auto_safe", "shell", {"command": "rm foo.txt"})[0] is True
++
++
++class _SlowStreamingProvider(LLMProvider):
++    """Streams chunks incrementally so tests can verify Stop cancellation and live scrolling."""
++
++    def __init__(self, *, chunks: int = 40, delay: float = 0.04) -> None:
++        super().__init__(base_url="http://local", model="gpt-4o", api_key="")
++        self.chunks = chunks
++        self.delay = delay
++        self.cancelled = False
++        self.chunks_emitted = 0
++
++    def build_request(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++    ) -> tuple[str, dict[str, str], dict[str, Any]]:
++        return self.base_url, {}, {}
++
++    def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        return LLMResponse(content="", model=self.model)
++
++    async def complete(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++    ) -> LLMResponse:
++        return LLMResponse(content="done", model=self.model)
++
++    async def stream_complete(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++        on_chunk=None,
++    ) -> LLMResponse:
++        parts: list[str] = []
++        try:
++            for idx in range(self.chunks):
++                piece = f"Line {idx + 1}: streaming output token block for testing.\n\n"
++                parts.append(piece)
++                self.chunks_emitted += 1
++                if on_chunk:
++                    on_chunk(StreamChunk(kind="content", text=piece))
++                await asyncio.sleep(self.delay)
++        except asyncio.CancelledError:
++            self.cancelled = True
++            raise
++        return LLMResponse(content="".join(parts), model=self.model)
++
++
++class _ToolCallingAgentProvider(LLMProvider):
++    """Emits a single write_file tool call in round 1 and summarizes in round 2."""
++
++    def __init__(self) -> None:
++        super().__init__(base_url="http://local", model="gpt-4o", api_key="")
++        self.calls = 0
++
++    def build_request(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++    ) -> tuple[str, dict[str, str], dict[str, Any]]:
++        return self.base_url, {}, {}
++
++    def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        return LLMResponse(content="", model=self.model)
++
++    async def complete(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++    ) -> LLMResponse:
++        self.calls += 1
++        if self.calls == 1:
++            return LLMResponse(
++                content="",
++                tool_calls=[
++                    ToolCall(
++                        id="tc_1",
++                        name="write_file",
++                        arguments={"path": "created_by_agent.txt", "content": "hello agent"},
++                    )
++                ],
++                model=self.model,
++            )
++        return LLMResponse(content="Finished tool turn.", model=self.model)
++
++    async def stream_complete(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++        on_chunk=None,
++    ) -> LLMResponse:
++        return await self.complete(system_prompt=system_prompt, messages=messages, tools=tools)
++
++
++@pytest.mark.asyncio
++async def test_tui_approval_button_switches_all_three_policies(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    async with app.run_test(size=(140, 40)) as pilot:
++        await pilot.pause()
++        assert app.settings.approval_policy == "auto_safe"
++        assert "APPROVAL: Auto Safe" in app._format_status_bar()
++
++        # Click Approval button -> select Always Review
++        await pilot.click("#btn-approval")
++        await pilot.pause()
++        assert isinstance(app.screen, ApprovalPolicyModal)
++        await pilot.click("#policy-always_review")
++        await pilot.pause()
++        assert app.settings.approval_policy == "always_review"
++        assert "APPROVAL: Review" in app._format_status_bar()
++        assert load_settings(harness_home).approval_policy == "always_review"
++
++        # Click Approval button -> select Auto Approval
++        await pilot.click("#btn-approval")
++        await pilot.pause()
++        await pilot.click("#policy-auto_approve")
++        await pilot.pause()
++        assert app.settings.approval_policy == "auto_approve"
++        assert "APPROVAL: Auto" in app._format_status_bar()
++        assert load_settings(harness_home).approval_policy == "auto_approve"
++
++        # Slash command back to Auto Safe Approval
++        await app._handle_slash_command("/approval safe")
++        await pilot.pause()
++        assert app.settings.approval_policy == "auto_safe"
++
++
++@pytest.mark.asyncio
++async def test_tui_stop_button_cancels_active_generation_cleanly(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    provider = _SlowStreamingProvider(chunks=80, delay=0.05)
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
++
++    async with app.run_test(size=(140, 40)) as pilot:
++        await pilot.pause()
++        stop_btn = app.query_one("#btn-stop", Button)
++        assert stop_btn.disabled is True
++
++        inp = app.query_one("#prompt-input", Input)
++        inp.value = "Generate a long response"
++        await pilot.press("enter")
++        await asyncio.sleep(0.18)
++        await pilot.pause()
++
++        assert app._busy is True
++        assert stop_btn.disabled is False
++        assert provider.chunks_emitted >= 2
++
++        # Click Stop button while streaming
++        await pilot.click("#btn-stop")
++        await asyncio.sleep(0.1)
++        await pilot.pause()
++
++        assert provider.cancelled is True
++        assert app._busy is False
++        assert stop_btn.disabled is True
++        notices = [n.notice_text for n in app.query(SystemNoticeBox)]
++        assert any("[stopped]" in n for n in notices)
++        boxes = list(app.query(AssistantResponseBox))
++        assert len(boxes) == 1
++        assert boxes[0].is_streaming is False
++
++
++@pytest.mark.asyncio
++async def test_tui_scrolling_works_during_active_streaming_without_yanking_back(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    provider = _SlowStreamingProvider(chunks=45, delay=0.04)
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
++
++    async with app.run_test(size=(120, 28)) as pilot:
++        await pilot.pause()
++        chat = app.query_one("#chat-scroll", ChatScroll)
++
++        # Pre-populate enough boxes so vertical overflow exists immediately
++        for idx in range(8):
++            app._append_assistant_box(f"### Prior Message {idx}\n\n" + ("Line of prior text.\n" * 4))
++        await pilot.pause()
++
++        inp = app.query_one("#prompt-input", Input)
++        inp.value = "Stream lots of lines"
++        await pilot.press("enter")
++        await asyncio.sleep(0.25)
++        await pilot.pause()
++
++        assert app._busy is True
++        assert chat.max_scroll_y > 10.0
++
++        # User scrolls UP while the model is still actively streaming chunks
++        await pilot.press("pageup")
++        await pilot.pause()
++        scrolled_y = chat.scroll_y
++        assert chat.auto_follow is False
++        assert scrolled_y < chat.max_scroll_y - 2.0
++
++        # Wait for several more streamed chunks to arrive while user is reading above
++        emitted_before = provider.chunks_emitted
++        await asyncio.sleep(0.28)
++        await pilot.pause()
++        assert provider.chunks_emitted > emitted_before
++        assert chat.auto_follow is False
++        assert chat.scroll_y == pytest.approx(scrolled_y, abs=1.0)
++
++        # Cleanly stop the stream
++        await pilot.click("#btn-stop")
++        await asyncio.sleep(0.1)
++        await pilot.pause()
++        assert app._busy is False
++
++
++@pytest.mark.asyncio
++async def test_tui_agent_mode_tool_approval_modal_approve_and_deny(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    # 1. Approve flow under auto_safe (write_file requires approval)
++    provider1 = _ToolCallingAgentProvider()
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home, initial_mode="agent")
++    app._create_llm_provider = lambda: provider1  # type: ignore[method-assign]
++
++    async with app.run_test(size=(140, 40)) as pilot:
++        await pilot.pause()
++        assert app.mode_manager.active_mode.metadata.name == "agent"
++
++        inp = app.query_one("#prompt-input", Input)
++        inp.value = "Create a file"
++        await pilot.press("enter")
++        await asyncio.sleep(0.12)
++        await pilot.pause()
++
++        assert isinstance(app.screen, ToolApprovalModal)
++        await pilot.click("#approve")
++        await asyncio.sleep(0.15)
++        await pilot.pause()
++
++        assert (workspace / "created_by_agent.txt").read_text(encoding="utf-8") == "hello agent"
++        assert app._busy is False
++
++        # 2. Deny flow -> file is NOT modified
++        (workspace / "created_by_agent.txt").unlink()
++        provider2 = _ToolCallingAgentProvider()
++        app._create_llm_provider = lambda: provider2  # type: ignore[method-assign]
++
++        inp.value = "Create the file again"
++        await pilot.press("enter")
++        await asyncio.sleep(0.12)
++        await pilot.pause()
++
++        assert isinstance(app.screen, ToolApprovalModal)
++        await pilot.click("#deny")
++        await asyncio.sleep(0.15)
++        await pilot.pause()
++
++        assert not (workspace / "created_by_agent.txt").exists()
++        notices = [n.notice_text for n in app.query(SystemNoticeBox)]
++        assert any("denied" in n.lower() for n in notices)
