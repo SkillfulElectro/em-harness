@@ -1,0 +1,602 @@
+diff --git a/README.md b/README.md
+index b9dee8e..6ed853b 100644
+--- a/README.md
++++ b/README.md
+@@ -96,7 +96,37 @@ Drop unified diff `.patch` files into `patches/` (for example `patches/0001-my-f
+ ## Releasing via GitHub Actions
+ 
+ Trigger **.github/workflows/release.yml** via `workflow_dispatch` with:
+-- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.7`)
++- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.8`)
+ - `prerelease`: `false` or `true`
+ 
+ The pipeline applies all `patches/*.patch` files in sorted order, runs the full test suite, builds single-file executables for Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`), bundles `monty` / `monty.exe`, runs `--version` smoke tests, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
++
++### MCP configuration and troubleshooting
++
++In **F4 Modes**, select a mode and edit its `mcpServers` JSON, then choose
++**Save MCP JSON**. Saving replaces that mode's server list; switches control
++which entries are enabled. Starting a server executes the configured command
++with your user's permissions, so only configure servers you trust. For example:
++
++```json
++{
++  "mcpServers": {
++    "memory": {
++      "command": "npx",
++      "args": ["-y", "@modelcontextprotocol/server-memory"]
++    }
++  }
++}
++```
++
++Node.js and npx must be installed on the host. The first npx launch may need
++network access. Loaded servers and tool names (or startup errors) appear in
++Modes and in the chat. The customization mode retains its isolated meta-tool
++policy and does not expose MCP tools to its model. The standalone Linux binary
++restores the host library search path when starting MCP subprocesses; if Node
++still reports a missing `libffi.so`, install the compatible libffi package for
++that Node installation using your operating system's package manager.
++Clipboard access depends on terminal support for bracketed paste or a local
++clipboard utility (such as `wl-paste`/`wl-copy` or `xclip`); terminals may
++intercept shortcuts before the app receives them. Token counts marked `~` are
++estimates, not exact billing figures.
+diff --git a/pyproject.toml b/pyproject.toml
+index 04c519b..5c73198 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.1.7"
++version = "0.1.8"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index 7331329..3f9876b 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.1.7"
++__version__ = "0.1.8"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/mcp/__init__.py b/src/em_harness/mcp/__init__.py
+index e32162e..bb8d2cd 100644
+--- a/src/em_harness/mcp/__init__.py
++++ b/src/em_harness/mcp/__init__.py
+@@ -1,7 +1,12 @@
+ """Per-mode Model Context Protocol (MCP) client and process lifecycle manager."""
+ 
+ from em_harness.mcp.client import MCPHttpClient, MCPStdioClient
+-from em_harness.mcp.manager import MCPServerLoadStatus, MCPServerManager
++
++def __getattr__(name: str):
++    if name in {"MCPServerLoadStatus", "MCPServerManager"}:
++        from em_harness.mcp.manager import MCPServerLoadStatus, MCPServerManager
++        return {"MCPServerLoadStatus": MCPServerLoadStatus, "MCPServerManager": MCPServerManager}[name]
++    raise AttributeError(name)
+ 
+ __all__ = [
+     "MCPHttpClient",
+diff --git a/src/em_harness/mcp/client.py b/src/em_harness/mcp/client.py
+index e3a6253..2aa9661 100644
+--- a/src/em_harness/mcp/client.py
++++ b/src/em_harness/mcp/client.py
+@@ -165,6 +165,15 @@ class MCPStdioClient:
+ 
+     async def start(self) -> None:
+         merged_env = dict(os.environ)
++        # PyInstaller changes the dynamic linker search path for its own bundled
++        # libraries. Restore the host path for external programs such as node.
++        if getattr(sys, "frozen", False):
++            for key in ("LD_LIBRARY_PATH", "LIBPATH"):
++                original = merged_env.pop(key + "_ORIG", None)
++                if original is None:
++                    merged_env.pop(key, None)
++                else:
++                    merged_env[key] = original
+         merged_env.update(self.env)
+         exe = _resolve_executable(self.command)
+         # Strictly argument-array exec (equivalent to subprocess shell=False)
+diff --git a/src/em_harness/modes/__init__.py b/src/em_harness/modes/__init__.py
+index 16ff2e9..de867b9 100644
+--- a/src/em_harness/modes/__init__.py
++++ b/src/em_harness/modes/__init__.py
+@@ -1,7 +1,12 @@
+ """Isolated mode architecture for EM Harness."""
+ 
+ from em_harness.modes.builtin import BASE_MODE, CUSTOMIZATION_MODE
+-from em_harness.modes.manager import AgentTurnResult, ModeManager
++
++def __getattr__(name: str):
++    if name in {"AgentTurnResult", "ModeManager"}:
++        from em_harness.modes.manager import AgentTurnResult, ModeManager
++        return {"AgentTurnResult": AgentTurnResult, "ModeManager": ModeManager}[name]
++    raise AttributeError(name)
+ from em_harness.modes.models import MCPServerConfig, ModeBundle, ModeMetadata, ToolManifest
+ 
+ __all__ = [
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index a2f0171..7ac9d2c 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -653,6 +653,50 @@ class ModeManager:
+                 self.active_mode = self.load_mode(name)
+         return removed
+ 
++    def replace_mode_mcp_servers(self, mode_name: str, document: Any) -> None:
++        """Validate the complete JSON document before replacing a mode's server set."""
++        if not isinstance(document, dict) or set(document) != {"mcpServers"}:
++            raise ValueError('Expected an object containing only "mcpServers".')
++        entries = document["mcpServers"]
++        if not isinstance(entries, dict):
++            raise ValueError('"mcpServers" must be an object.')
++        servers = {}
++        for name, value in entries.items():
++            if not isinstance(name, str) or not _VALID_RESOURCE_NAME_RE.fullmatch(name):
++                raise ValueError(f"Invalid MCP server name {name!r}.")
++            if not isinstance(value, dict):
++                raise ValueError(f"Server {name!r} must be an object.")
++            allowed = {"transport", "command", "args", "env", "url", "headers"}
++            if set(value) - allowed:
++                raise ValueError(f"Unknown fields for server {name!r}: {set(value) - allowed}")
++            value = dict(value)
++            if "transport" not in value and value.get("url") and not value.get("command"):
++                value["transport"] = "http"
++            cfg = MCPServerConfig.model_validate(value)
++            if cfg.transport == "stdio" and not (cfg.command and cfg.command.strip()):
++                raise ValueError(f"Server {name!r} requires a command.")
++            if cfg.transport == "http" and not (cfg.url and cfg.url.startswith(("http://", "https://"))):
++                raise ValueError(f"Server {name!r} requires an HTTP(S) URL.")
++            servers[name] = cfg
++        mode = mode_name.strip().lower()
++        if mode in IMMUTABLE_MODES:
++            overrides = self._load_builtin_overrides()
++            ov = overrides.get(mode, ModeUserOverride())
++            ov.mcp_servers = servers
++            ov.disabled_mcp_servers = [n for n in ov.disabled_mcp_servers if n in servers]
++            overrides[mode] = ov
++            self._save_builtin_overrides(overrides)
++        else:
++            safe = self.policy.validate_target_mode_name(mode)
++            directory = self.harness_home / "modes" / safe
++            if not directory.is_dir():
++                raise FileNotFoundError(f"Mode {safe!r} does not exist.")
++            raw = {"mcpServers": {n: c.model_dump(mode="json", exclude_defaults=True, exclude_none=True) for n, c in servers.items()}}
++            (directory / "mcpservers.json").write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
++        self.git_store.commit_all(f"mode: update MCP servers for '{mode}'")
++        if self.active_mode.metadata.name == mode:
++            self.active_mode = self.load_mode(mode)
++
+     def add_mode_mcp_server(self, mode_name: str, server_name: str, config: MCPServerConfig) -> None:
+         """Add or update an MCP server entry for a mode from the Modes tab."""
+         clean_srv = server_name.strip()
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index 566c797..4b0c957 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -88,7 +88,7 @@ class EMHarnessApp(App[None]):
+     }
+     #model-context-bar {
+         dock: top;
+-        height: 1;
++        height: 2;
+         background: #131d33;
+         color: #7dd3fc;
+         padding: 0 2;
+@@ -200,6 +200,7 @@ class EMHarnessApp(App[None]):
+         self.active_session_id: str | None = initial_session_id
+         self._busy = False
+         self._compacting = False
++        self._mcp_startup_task: asyncio.Task[None] | None = None
+         self._active_turn_task: asyncio.Task[None] | None = None
+         self._pending_approval_future: asyncio.Future[bool] | None = None
+         self._pending_approval_call: ToolCall | None = None
+@@ -480,7 +481,7 @@ class EMHarnessApp(App[None]):
+         if self.active_session_id:
+             self._load_chat_session(self.active_session_id)
+         if self.mode_manager._enabled_mcp_servers(self.mode_manager.active_mode):
+-            asyncio.create_task(self._startup_active_mode_mcp())
++            self._mcp_startup_task = asyncio.create_task(self._startup_active_mode_mcp())
+         if self._current_context_window() is None:
+             self._prompt_unknown_context_window()
+         self._sync_action_buttons()
+@@ -520,7 +521,7 @@ class EMHarnessApp(App[None]):
+         model_id = sanitize_terminal_text(self.settings.llm.model)
+         provider_name = sanitize_terminal_text(active_prof.name)
+         return (
+-            f"Model: {self.settings.llm.provider}:{model_id} ({provider_name})  │  "
++            f"Model: {self.settings.llm.provider}:{model_id} ({provider_name})\n"
+             f"Context Window Used: {usage_str}  [{meter}]"
+         )
+ 
+@@ -591,7 +592,7 @@ class EMHarnessApp(App[None]):
+         frame = SPINNER_FRAMES[self._banner_frame_idx % len(SPINNER_FRAMES)]
+         return (
+             f"{frame} {self._banner_verb()} ({self.settings.llm.provider}:{self.settings.llm.model})... "
+-            f"{elapsed:.1f}s  [Press Esc or click Stop to cancel]"
++            f"{elapsed:.1f}s" + ("  [Press Esc or click Stop to cancel]" if self._busy else "")
+         )
+ 
+     def _set_banner_phase(self, phase: str) -> None:
+@@ -739,15 +740,20 @@ class EMHarnessApp(App[None]):
+             return
+         if self._compacting:
+             return
++        self._compacting = True
+         asyncio.create_task(self._run_manual_compaction_task())
+ 
+     async def _run_manual_compaction_task(self) -> None:
+         self._compacting = True
+         self._sync_action_buttons()
++        self._set_thinking_banner(True, phase="Compacting conversation")
+         try:
+             await self._run_compaction(auto=False)
++        except Exception as exc:
++            self._append_notice(f"[compact] Failed: {sanitize_terminal_text(self.vault.redact(str(exc)))}", level="error")
+         finally:
+             self._compacting = False
++            self._set_thinking_banner(False)
+             self._refresh_status_bar()
+ 
+     def action_open_approval_policy(self) -> None:
+@@ -1127,6 +1133,9 @@ class EMHarnessApp(App[None]):
+             await self._handle_slash_command(text)
+             return
+ 
++        if self._compacting:
++            self._append_notice("[compact] Please wait until compaction finishes.", level="warning")
++            return
+         if self._busy:
+             self._append_notice(
+                 "[busy] Model is still generating. Press Esc or click Stop to cancel first.",
+@@ -1187,13 +1196,19 @@ class EMHarnessApp(App[None]):
+         round_final_stats_text = ""
+ 
+         try:
++            if self._mcp_startup_task and not self._mcp_startup_task.done():
++                self._set_banner_phase("Loading MCP servers and discovering tools")
++                await asyncio.shield(self._mcp_startup_task)
++                self._set_banner_phase("")
+             if self.compactor.needs_compaction(
+                 system_prompt=self.mode_manager.compose_system_prompt(),
+                 messages=self.mode_manager.conversation,
+                 context_window=self._current_context_window(),
+                 tools=self.mode_manager.get_available_tools(),
+             ):
++                self._set_banner_phase("Compacting conversation")
+                 await self._run_compaction(auto=True)
++                self._set_banner_phase("")
+ 
+             provider = self._create_llm_provider()
+ 
+@@ -1258,7 +1273,7 @@ class EMHarnessApp(App[None]):
+                         round_response_box = self._append_assistant_box(
+                             "",
+                             streaming=True,
+-                            subtitle=f" {self.settings.llm.model} · stream ",
++                            subtitle=" stream ",
+                         )
+                     round_response_box.append_chunk(chunk.text)
+                     round_response_box.set_stats(_live_stats_line())
+@@ -1271,7 +1286,7 @@ class EMHarnessApp(App[None]):
+                     if round_response_box is not None and round_response_box.is_streaming:
+                         elapsed = time.monotonic() - round_started_at
+                         round_response_box.mark_complete(
+-                            subtitle=f" {self.settings.llm.model} · stream · {elapsed:.1f}s ",
++                            subtitle=f" stream · {elapsed:.1f}s ",
+                             stats=_live_stats_line(),
+                         )
+                     if round_tool_box is None:
+@@ -1347,7 +1362,7 @@ class EMHarnessApp(App[None]):
+ 
+                 if clean_content:
+                     mode_tag = "stream" if stream_mode else "batch"
+-                    subtitle = f" {self.settings.llm.model} · {mode_tag} · {elapsed:.1f}s "
++                    subtitle = f" {mode_tag} · {elapsed:.1f}s "
+                     if round_response_box is None:
+                         round_response_box = self._append_assistant_box(
+                             clean_content,
+@@ -1363,7 +1378,7 @@ class EMHarnessApp(App[None]):
+                         )
+                 elif round_response_box is not None and round_response_box.is_streaming:
+                     round_response_box.mark_complete(
+-                        subtitle=f" {self.settings.llm.model} ",
++                        subtitle="",
+                         stats=round_final_stats_text,
+                     )
+ 
+@@ -1755,7 +1770,7 @@ class EMHarnessApp(App[None]):
+             await self.mode_manager.mcp_manager.shutdown_all()
+             self.exit()
+         elif cmd == "/compact":
+-            await self._run_compaction(auto=False)
++            self.action_compact_context()
+         elif cmd == "/context":
+             if len(parts) < 2:
+                 self._prompt_unknown_context_window()
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index 948d3d2..2d6a909 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -974,6 +974,7 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+         color: #94a3b8;
+         margin-bottom: 1;
+     }
++    #mcp-json-input { height: 12; min-height: 8; border: round #334155; }
+     #mode-prompt-input, #create-mode-prompt {
+         height: 6;
+         min-height: 5;
+@@ -1247,6 +1248,17 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 )
+             )
+ 
++        # JSON is editable as a complete server set. The per-server form remains
++        # available for users who prefer it.
++        if self._mode_manager is not None:
++            bundle = self._mode_manager.load_mode(self._selected_mode)
++            entries = {name: cfg.model_dump(mode="json", exclude_defaults=True, exclude_none=True)
++                       for name, cfg in bundle.mcp_servers.items()}
++            widgets.append(Static("Edit MCP servers as JSON (save replaces this mode's server list):", classes="section-heading"))
++            widgets.append(TextArea(json.dumps({"mcpServers": entries}, indent=2, ensure_ascii=False), id="mcp-json-input"))
++            widgets.append(Static('Example: {"mcpServers": {"memory": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"]}}}', markup=False, classes="mode-submeta"))
++            widgets.append(Button("Save MCP JSON", id="btn-save-mcp-json"))
++
+         # MCP servers toggle + add section
+         widgets.append(
+             Static(f"MCP Servers ({len(inv.mcp_servers)} configured — toggle ON/OFF):", classes="section-heading")
+@@ -1269,6 +1281,11 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                     if srv_tools
+                     else ""
+                 )
++                if self._mode_manager is not None and self._selected_mode == self._active_name:
++                    status = self._mode_manager.mcp_manager.server_statuses.get(srv_name)
++                    if status and status.error:
++                        error = self._mode_manager.vault.redact(status.error)
++                        widgets.append(Static(f"{sanitize_terminal_text(srv_name)}: {sanitize_terminal_text(error)}", classes="mode-submeta", markup=False))
+                 widgets.append(
+                     Horizontal(
+                         Switch(value=is_enabled, id=sw_id),
+@@ -1605,6 +1622,21 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 self._set_status(f"Error removing skill: {exc}")
+             return
+ 
++        if bid == "btn-save-mcp-json" and self._mode_manager is not None:
++            try:
++                document = json.loads(self.query_one("#mcp-json-input", TextArea).text)
++                self._mode_manager.replace_mode_mcp_servers(self._selected_mode, document)
++                self._changed = True
++                if self._selected_mode == self._active_name:
++                    self._active_mode_modified = True
++                    self._set_status("Starting MCP servers and discovering tools...")
++                    await self._mode_manager.reload_active_mode()
++                await self._rebuild_panes()
++                self._set_status("MCP configuration saved. Check the server list for discovered tools and errors.")
++            except Exception as exc:
++                self._set_status(f"Error saving MCP JSON: {exc}")
++            return
++
+         if bid == "btn-add-mcp" and self._mode_manager is not None:
+             srv_name = self.query_one("#new-mcp-name", Input).value.strip()
+             cmd_or_url = self.query_one("#new-mcp-cmd", Input).value.strip()
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 2d3c721..b31dcf7 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.7"
++    assert __version__ == "0.1.8"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.7"' in pyproject_text
++    assert 'version = "0.1.8"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.1.7" in app._format_status_bar()
++        assert "v0.1.8" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index 67667dc..d4a221c 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.1.7"
++    assert __version__ == "0.1.8"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.1.7"' in pyproject_text
++    assert 'version = "0.1.8"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index 846eb72..2281fa2 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.7"
++    assert __version__ == "0.1.8"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.7"' in pyproject_text
++    assert 'version = "0.1.8"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index 8701177..d8b68bb 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.7"
++    assert __version__ == "0.1.8"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.7"' in pyproject_text
++    assert 'version = "0.1.8"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index c9b0c45..edd7e24 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.1.7"
++    assert __version__ == "0.1.8"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.7"' in pyproject_text
++    assert 'version = "0.1.8"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -368,7 +368,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.1.7" in ver_proc.stdout
++    assert "0.1.8" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index 1b90e36..c04fb77 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.1.7"
++    assert __version__ == "0.1.8"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.7"' in pyproject_text
++    assert 'version = "0.1.8"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index c50b97e..2d57840 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -1,10 +1,10 @@
+-"""Comprehensive tests for EM Harness v0.1.7:
++"""Comprehensive tests for EM Harness v0.1.8:
+ - MCP stdio & HTTP tool discovery (`initialize` + `tools/list`) and tool execution (`tools/call`)
+ - Displaying loaded MCP servers and their discovered tool lists in chat notices and Modes panel
+ - Universal copy/cut/paste (`ClipboardInput` & `ClipboardTextArea`) across all text inputs in TUI
+ - Adding mode skills from HTTP(S) URLs (including GitHub tree/blob links), local skill directories, or inline Markdown
+ - Top bar & model context bar showing context window usage (`CTX:` + `Context Window Used:`)
+-- Release version bumped to v0.1.7
++- Release version bumped to v0.1.8
+ """
+ 
+ from __future__ import annotations
+@@ -214,15 +214,15 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.1.7"
++    assert __version__ == "0.1.8"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.7"' in pyproject_text
++    assert 'version = "0.1.8"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+-    assert "v0.1.7" in readme_text
++    assert "v0.1.8" in readme_text
+     assert parse_mcp_cli_args("-y @modelcontextprotocol/server-memory") == [
+         "-y",
+         "@modelcontextprotocol/server-memory",
+diff --git a/tests/test_v018_regressions.py b/tests/test_v018_regressions.py
+new file mode 100644
+index 0000000..ef7034b
+--- /dev/null
++++ b/tests/test_v018_regressions.py
+@@ -0,0 +1,50 @@
++import asyncio
++import json
++import sys
++from pathlib import Path
++
++import pytest
++
++from em_harness.mcp.client import MCPStdioClient
++from em_harness.modes.manager import ModeManager
++from em_harness.security.secrets import SecretVault
++from em_harness.versioning.git_store import DulwichConfigStore
++
++
++def make_manager(tmp_path):
++    home = tmp_path / 'home'
++    home.mkdir()
++    return ModeManager(harness_home=home, workspace=tmp_path, vault=SecretVault(),
++                       git_store=DulwichConfigStore(home))
++
++
++def test_json_replacement_validates_before_saving(tmp_path):
++    manager = make_manager(tmp_path)
++    name = manager.active_mode.metadata.name
++    config = {'mcpServers': {'memory': {'command': 'npx', 'args': ['-y', '@modelcontextprotocol/server-memory']}}}
++    manager.replace_mode_mcp_servers(name, config)
++    assert manager.load_mode(name).mcp_servers['memory'].args == config['mcpServers']['memory']['args']
++    with pytest.raises(ValueError):
++        manager.replace_mode_mcp_servers(name, {'mcpServers': {'invalid': {'command': ''}}})
++    assert 'memory' in manager.load_mode(name).mcp_servers
++    manager.replace_mode_mcp_servers(name, {'mcpServers': {}})
++    assert not manager.load_mode(name).mcp_servers
++
++
++@pytest.mark.asyncio
++async def test_frozen_subprocess_restores_library_path(tmp_path, monkeypatch):
++    monkeypatch.setattr(sys, 'frozen', True, raising=False)
++    monkeypatch.setenv('LD_LIBRARY_PATH', '/bundle')
++    monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '/host')
++    client = MCPStdioClient(name='test', command=sys.executable, args=['-c', 'import os; print(os.environ.get("LD_LIBRARY_PATH"), flush=True)'], env={}, cwd=str(tmp_path))
++    try:
++        await client.start()
++        assert (await client._proc.stdout.readline()).decode().strip() == '/host'
++    finally:
++        await client.stop()
++
++
++def test_mcp_import_in_fresh_process():
++    import subprocess
++    result = subprocess.run([sys.executable, '-c', 'from em_harness.mcp.client import MCPStdioClient; from em_harness.mcp import MCPServerManager'], capture_output=True, text=True)
++    assert result.returncode == 0, result.stderr
