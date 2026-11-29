@@ -1030,7 +1030,7 @@ index 8d371db..1eb9eff 100644
      "MarkdownMessageBox",
      "SPINNER_FRAMES",
 diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
-index 4b0c957..e554653 100644
+index 4b0c957..e6950ff 100644
 --- a/src/em_harness/tui/app.py
 +++ b/src/em_harness/tui/app.py
 @@ -42,6 +42,7 @@ from em_harness.security.secrets import SecretVault
@@ -1041,10 +1041,26 @@ index 4b0c957..e554653 100644
      NoticeLevel,
      PromptTextArea,
      SPINNER_FRAMES,
-@@ -88,9 +89,11 @@ class EMHarnessApp(App[None]):
+@@ -79,18 +80,25 @@ class EMHarnessApp(App[None]):
+         color: #e2e8f0;
      }
+     #status-bar {
+-        dock: top;
+         height: 1;
+         background: #0f172a;
+         color: #f8fafc;
+         padding: 0 2;
+         text-style: bold;
+     }
++    #action-bar {
++        height: 4;
++        background: #0c1424;
++        border-bottom: solid #1e293b;
++        padding: 0 1;
++        align-vertical: middle;
++    }
      #model-context-bar {
-         dock: top;
+-        dock: top;
 -        height: 2;
 +        height: auto;
 +        min-height: 2;
@@ -1054,7 +1070,22 @@ index 4b0c957..e554653 100644
          padding: 0 2;
      }
      #model-context-bar.ctx-warn {
-@@ -233,7 +236,6 @@ class EMHarnessApp(App[None]):
+@@ -102,14 +110,6 @@ class EMHarnessApp(App[None]):
+         color: #fda4af;
+         text-style: bold;
+     }
+-    #action-bar {
+-        dock: top;
+-        height: 3;
+-        background: #0c1424;
+-        border-bottom: solid #1e293b;
+-        padding: 0 1;
+-        align-vertical: middle;
+-    }
+     #action-bar Button {
+         margin-right: 1;
+         min-width: 8;
+@@ -233,7 +233,6 @@ class EMHarnessApp(App[None]):
      def compose(self) -> ComposeResult:
          with Vertical():
              yield Static(self._format_status_bar(), id="status-bar", markup=False)
@@ -1062,7 +1093,7 @@ index 4b0c957..e554653 100644
              with Horizontal(id="action-bar"):
                  yield Button("F2 Settings", id="btn-settings")
                  yield Button("F3 Secrets", id="btn-secrets")
-@@ -253,6 +255,7 @@ class EMHarnessApp(App[None]):
+@@ -253,6 +252,7 @@ class EMHarnessApp(App[None]):
                  yield Button("Think", id="btn-thinking")
                  yield Button("Git", id="btn-git")
                  yield Button("Unload", id="btn-unload")
@@ -1070,7 +1101,7 @@ index 4b0c957..e554653 100644
              yield Static("", id="thinking-banner")
              yield ChatScroll(id="chat-scroll")
              with Horizontal(id="composer-bar"):
-@@ -383,6 +386,12 @@ class EMHarnessApp(App[None]):
+@@ -383,6 +383,12 @@ class EMHarnessApp(App[None]):
          try:
              compact_btn = self.query_one("#btn-compact", Button)
              compact_btn.disabled = self._busy or self._compacting
@@ -1083,7 +1114,7 @@ index 4b0c957..e554653 100644
          except NoMatches:
              pass
  
-@@ -445,7 +454,10 @@ class EMHarnessApp(App[None]):
+@@ -445,7 +451,10 @@ class EMHarnessApp(App[None]):
  
      def _append_loaded_mcp_notices(self) -> None:
          """Display loaded MCP servers and their discovered tool lists in the chat timeline."""
@@ -1095,7 +1126,7 @@ index 4b0c957..e554653 100644
              is_err = "failed to load" in line
              self._append_notice(line, level="error" if is_err else "tool")
  
-@@ -464,20 +476,7 @@ class EMHarnessApp(App[None]):
+@@ -464,20 +473,7 @@ class EMHarnessApp(App[None]):
              )
  
      def on_mount(self) -> None:
@@ -1117,7 +1148,7 @@ index 4b0c957..e554653 100644
          if self.active_session_id:
              self._load_chat_session(self.active_session_id)
          if self.mode_manager._enabled_mcp_servers(self.mode_manager.active_mode):
-@@ -511,17 +510,26 @@ class EMHarnessApp(App[None]):
+@@ -511,17 +507,26 @@ class EMHarnessApp(App[None]):
          return ("█" * filled) + ("░" * (width - filled))
  
      def _format_model_context_bar(self, *, extra_output_tokens: int = 0) -> str:
@@ -1147,7 +1178,7 @@ index 4b0c957..e554653 100644
              f"Context Window Used: {usage_str}  [{meter}]"
          )
  
-@@ -546,10 +554,22 @@ class EMHarnessApp(App[None]):
+@@ -546,10 +551,22 @@ class EMHarnessApp(App[None]):
      def _format_status_bar(self) -> str:
          mode = self.mode_manager.active_mode.metadata.name
          mcp_count = self.mode_manager.mcp_manager.active_count
@@ -1172,7 +1203,7 @@ index 4b0c957..e554653 100644
          used, window, is_est = self._current_chat_context()
          ctx_short = format_chat_context_usage(used, window, estimated=is_est)
          active_prof = self.settings.get_active_provider()
-@@ -749,8 +769,8 @@ class EMHarnessApp(App[None]):
+@@ -749,8 +766,8 @@ class EMHarnessApp(App[None]):
          self._set_thinking_banner(True, phase="Compacting conversation")
          try:
              await self._run_compaction(auto=False)
@@ -1183,7 +1214,7 @@ index 4b0c957..e554653 100644
          finally:
              self._compacting = False
              self._set_thinking_banner(False)
-@@ -1060,26 +1080,53 @@ class EMHarnessApp(App[None]):
+@@ -1060,26 +1077,53 @@ class EMHarnessApp(App[None]):
                  self._pending_approval_modal = None
  
      async def _run_compaction(self, *, auto: bool) -> None:
@@ -1249,7 +1280,7 @@ index 4b0c957..e554653 100644
          self.mode_manager.conversation = new_messages
          if self.active_session_id and self.mode_manager.active_mode.metadata.name != "customization":
              self.history_store.rewrite_session(
-@@ -1091,11 +1138,17 @@ class EMHarnessApp(App[None]):
+@@ -1091,11 +1135,17 @@ class EMHarnessApp(App[None]):
              mode_manager=self.mode_manager, messages=self.mode_manager.conversation
          )
          kind = "auto-compacted" if auto else "compacted"
@@ -1271,7 +1302,7 @@ index 4b0c957..e554653 100644
          self._refresh_status_bar()
  
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index 2d6a909..774ae14 100644
+index 2d6a909..b891174 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
 @@ -39,6 +39,7 @@ from em_harness.tui.widgets import (
@@ -1598,7 +1629,7 @@ index 2d6a909..774ae14 100644
  
          return widgets
  
-@@ -1419,6 +1564,13 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -1419,6 +1564,14 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
                  if not is_on:
                      disabled_tools.append(tool_name)
  
@@ -1608,11 +1639,12 @@ index 2d6a909..774ae14 100644
 +                    disabled_tools.append(mcp_tool_name)
 +            except NoMatches:
 +                continue
++        disabled_tools = list(dict.fromkeys(disabled_tools))
 +
          disabled_skills: list[str] = []
          for sw_id, skill_name in self._skill_switch_map.items():
              try:
-@@ -1462,6 +1614,16 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -1462,6 +1615,36 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
          else:
              self.dismiss(None)
  
@@ -1625,11 +1657,31 @@ index 2d6a909..774ae14 100644
 +                    self.query_one(f"#{child_sw_id}", Switch).disabled = not bool(event.value)
 +                except NoMatches:
 +                    continue
++        elif sw_id in self._mcp_tool_switch_map:
++            tname = self._mcp_tool_switch_map[sw_id]
++            for other_id, (other_name, _src) in self._tool_switch_map.items():
++                if other_name == tname:
++                    try:
++                        other_sw = self.query_one(f"#{other_id}", Switch)
++                        if bool(other_sw.value) != bool(event.value):
++                            other_sw.value = bool(event.value)
++                    except NoMatches:
++                        continue
++        elif sw_id in self._tool_switch_map:
++            tname, _src = self._tool_switch_map[sw_id]
++            for other_id, other_name in self._mcp_tool_switch_map.items():
++                if other_name == tname:
++                    try:
++                        other_sw = self.query_one(f"#{other_id}", Switch)
++                        if bool(other_sw.value) != bool(event.value):
++                            other_sw.value = bool(event.value)
++                    except NoMatches:
++                        continue
 +
      async def on_button_pressed(self, event: Button.Pressed) -> None:
          bid = event.button.id or ""
          if bid == "close":
-@@ -1586,24 +1748,41 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -1586,24 +1769,41 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
  
          if bid == "btn-add-skill" and self._mode_manager is not None:
              skill_name = self.query_one("#new-skill-name", Input).value.strip()
@@ -1674,7 +1726,7 @@ index 2d6a909..774ae14 100644
                  )
              except Exception as exc:
                  self._set_status(f"Error adding skill: {exc}")
-@@ -1637,54 +1816,6 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -1637,54 +1837,6 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
                  self._set_status(f"Error saving MCP JSON: {exc}")
              return
  
@@ -2560,7 +2612,7 @@ index c04fb77..65b997a 100644
  
  def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
 diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
-index 2d57840..2d80819 100644
+index 2d57840..14eb58f 100644
 --- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
 +++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
 @@ -1,10 +1,10 @@
@@ -2595,7 +2647,7 @@ index 2d57840..2d80819 100644
      assert parse_mcp_cli_args("-y @modelcontextprotocol/server-memory") == [
          "-y",
          "@modelcontextprotocol/server-memory",
-@@ -317,13 +317,24 @@ async def test_tui_modes_panel_adds_mcp_shows_tool_list_and_exposes_to_new_chat(
+@@ -317,14 +317,33 @@ async def test_tui_modes_panel_adds_mcp_shows_tool_list_and_exposes_to_new_chat(
          await pilot.pause()
          assert isinstance(app.screen, ModePickerModal)
  
@@ -2622,11 +2674,21 @@ index 2d57840..2d80819 100644
 +        save_mcp_btn.scroll_visible(animate=False)
          await pilot.pause()
 -        await pilot.click("#btn-add-mcp")
+-        await pilot.pause(0.2)
 +        await pilot.click("#btn-save-mcp-json")
-         await pilot.pause(0.2)
++        await _wait_until(
++            lambda: bool(app.mode_manager.get_mode_inventory("base").mcp_servers)
++            and any(
++                t[0] == "read_graph" and t[1] == "mcp:mem"
++                for t in app.mode_manager.get_mode_inventory("base").tools
++            ),
++            pilot,
++            timeout=5.0,
++        )
  
          # Modes modal status & inventory immediately display discovered MCP tools
-@@ -563,10 +574,10 @@ async def test_copy_paste_works_on_all_text_inputs_across_tui(
+         inv = app.mode_manager.get_mode_inventory("base")
+@@ -563,10 +582,10 @@ async def test_copy_paste_works_on_all_text_inputs_across_tui(
          for ta in app.screen.query(TextArea):
              assert isinstance(ta, ClipboardTextArea)
  
@@ -2642,10 +2704,10 @@ index 2d57840..2d80819 100644
          prompt_ta.load_text("")
 diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
 new file mode 100644
-index 0000000..e86d3f1
+index 0000000..89b84a3
 --- /dev/null
 +++ b/tests/test_v019_mcp_tools_skills_header_compact.py
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,470 @@
 +"""Comprehensive tests for EM Harness v0.1.9:
 +- MCP JSON-only config (no server/command/args inputs) + per-tool ON/OFF toggles under loaded MCP servers
 +- Copy text from all message boxes (User, Thinking, Assistant, SystemNotice, ToolActivity, CompactionActivity)
@@ -2749,11 +2811,26 @@ index 0000000..e86d3f1
 +
 +
 +class _SlowCompactProvider(LLMProvider):
-+    """Simulates a short async compaction LLM call so tests can observe the live animation."""
++    """Simulates a gated async compaction LLM call so tests can observe the live animation."""
 +
-+    def __init__(self, delay: float = 0.25) -> None:
++    def __init__(self, delay: float = 0.05) -> None:
++        super().__init__(base_url="https://mock.local", model="gpt-4o", api_key="test-key")
 +        self.delay = delay
 +        self.calls = 0
++        self.entered = asyncio.Event()
++        self.release = asyncio.Event()
++
++    def build_request(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++    ) -> tuple[str, dict[str, str], dict[str, Any]]:
++        return self.base_url, {}, {}
++
++    def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        return LLMResponse(content="", model=self.model)
 +
 +    async def complete(
 +        self,
@@ -2763,8 +2840,11 @@ index 0000000..e86d3f1
 +        tools: list[ToolDefinition] | None = None,
 +    ) -> LLMResponse:
 +        self.calls += 1
-+        await asyncio.sleep(self.delay)
-+        return LLMResponse(content="- Compacted summary of earlier turns.")
++        self.entered.set()
++        await self.release.wait()
++        if self.delay > 0:
++            await asyncio.sleep(self.delay)
++        return LLMResponse(content="- Compacted summary of earlier turns.", model=self.model)
 +
 +
 +async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
@@ -2825,7 +2905,12 @@ index 0000000..e86d3f1
 +        save_json_btn.scroll_visible(animate=False)
 +        await pilot.pause()
 +        await pilot.click("#btn-save-mcp-json")
-+        await pilot.pause(0.25)
++        await _wait_until(
++            lambda: "alpha_tool" in app.screen._mcp_tool_switch_map.values()
++            and "beta_tool" in app.screen._mcp_tool_switch_map.values(),
++            pilot,
++            timeout=5.0,
++        )
 +
 +        # Discovered tools appear with individual ON/OFF switches under the loaded MCP server
 +        tool_switches = app.screen._mcp_tool_switch_map
@@ -2836,8 +2921,13 @@ index 0000000..e86d3f1
 +        for sw_id, tname in tool_switches.items():
 +            if tname == "beta_tool":
 +                app.screen.query_one(f"#{sw_id}", Switch).value = False
++        await pilot.pause()
 +        await pilot.click("#btn-save-mode")
-+        await pilot.pause(0.2)
++        await _wait_until(
++            lambda: "beta_tool" not in {t.name for t in app.mode_manager.get_available_tools()},
++            pilot,
++            timeout=5.0,
++        )
 +
 +        available_names = {t.name for t in app.mode_manager.get_available_tools()}
 +        assert "alpha_tool" in available_names
@@ -3015,6 +3105,15 @@ index 0000000..e86d3f1
 +        assert top_children_ids.index("action-bar") < top_children_ids.index("model-context-bar")
 +        assert top_children_ids.index("model-context-bar") < top_children_ids.index("chat-scroll")
 +
++        # Verify zero vertical overlap between status bar, options bar, chat header, and chat scroll
++        status_bar = app.query_one("#status-bar")
++        action_bar = app.query_one("#action-bar")
++        header_bar = app.query_one("#model-context-bar")
++        chat_scroll = app.query_one("#chat-scroll")
++        assert status_bar.region.bottom <= action_bar.region.y
++        assert action_bar.region.bottom <= header_bar.region.y
++        assert header_bar.region.bottom <= chat_scroll.region.y
++
 +        # Chat header contains provider, model id, mode, AND tokens/context size X% filled underneath
 +        header_lines = app._format_model_context_bar().splitlines()
 +        assert len(header_lines) == 2
@@ -3038,7 +3137,7 @@ index 0000000..e86d3f1
 +    workspace = tmp_path / "ws"
 +    workspace.mkdir()
 +
-+    slow_provider = _SlowCompactProvider(delay=0.25)
++    slow_provider = _SlowCompactProvider(delay=0.05)
 +    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
 +    app._create_llm_provider = lambda: slow_provider  # type: ignore[method-assign]
 +
@@ -3054,10 +3153,11 @@ index 0000000..e86d3f1
 +
 +        await pilot.click("#btn-compact")
 +        await _wait_until(
-+            lambda: bool(list(app.query(CompactionActivityBox)))
++            lambda: slow_provider.entered.is_set()
++            and bool(list(app.query(CompactionActivityBox)))
 +            and list(app.query(CompactionActivityBox))[0].is_animating,
 +            pilot,
-+            timeout=2.0,
++            timeout=5.0,
 +        )
 +
 +        # While compacting: CompactionActivityBox is animating AND Compact button indicates progress
@@ -3066,7 +3166,8 @@ index 0000000..e86d3f1
 +        assert str(app.query_one("#btn-compact", Button).label) == "Compacting..."
 +        assert "Compacting" in compact_box.notice_text
 +
-+        # Wait for compaction to finish cleanly
++        # Release the compaction provider and wait for compaction to finish cleanly
++        slow_provider.release.set()
 +        await _wait_until(lambda: not app._compacting, pilot, timeout=5.0)
 +        await pilot.pause()
 +
