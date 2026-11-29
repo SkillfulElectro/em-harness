@@ -1,0 +1,3079 @@
+diff --git a/README.md b/README.md
+index 6ed853b..0daf8b4 100644
+--- a/README.md
++++ b/README.md
+@@ -96,7 +96,7 @@ Drop unified diff `.patch` files into `patches/` (for example `patches/0001-my-f
+ ## Releasing via GitHub Actions
+ 
+ Trigger **.github/workflows/release.yml** via `workflow_dispatch` with:
+-- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.8`)
++- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.9`)
+ - `prerelease`: `false` or `true`
+ 
+ The pipeline applies all `patches/*.patch` files in sorted order, runs the full test suite, builds single-file executables for Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`), bundles `monty` / `monty.exe`, runs `--version` smoke tests, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
+@@ -130,3 +130,11 @@ Clipboard access depends on terminal support for bracketed paste or a local
+ clipboard utility (such as `wl-paste`/`wl-copy` or `xclip`); terminals may
+ intercept shortcuts before the app receives them. Token counts marked `~` are
+ estimates, not exact billing figures.
++
++### v0.1.9 Highlights
++
++- **MCP JSON-only editor & per-tool toggles**: Edit MCP servers directly in the `mcpServers` JSON panel under **F4 Modes**. Once loaded, every discovered MCP tool is listed under its server with an individual ON/OFF switch.
++- **Copy from every message box**: User, Thinking, Assistant, System Notice, Tool Activity, and Compaction boxes all provide one-click **Copy**, a **Select** raw-text view (for partial selection), and `Ctrl+C` / `y` keyboard copy.
++- **Agent Skills (`SKILL.md`) best practices**: Full YAML frontmatter parsing/validation (`name`, trigger-oriented `description`, `license`, `compatibility`, `metadata`, `allowed-tools`), automatic frontmatter scaffolding, `<skill-name>/SKILL.md` directory support (`references/`, `scripts/`, `assets/`), and **Progressive Disclosure** with the on-demand `read_skill` tool.
++- **Dedicated chat header**: Provider, model ID, active mode, stream/approval state, and `tokens/context_size (X% filled)` live in a dedicated chat header directly beneath the top action buttons instead of inside chat messages.
++- **Live compaction animation**: Pressing **Compact** (or `/compact`) renders an animated progress card with live spinner, progress bar, phase updates (analyzing, summarizing, applying), and token savings.
+diff --git a/pyproject.toml b/pyproject.toml
+index 5c73198..c274277 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.1.8"
++version = "0.1.9"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index 3f9876b..cbb50be 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.1.8"
++__version__ = "0.1.9"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/llm/context.py b/src/em_harness/llm/context.py
+index 7c6e3e0..d22442d 100644
+--- a/src/em_harness/llm/context.py
++++ b/src/em_harness/llm/context.py
+@@ -364,6 +364,7 @@ class ContextCompactor:
+         vault: SecretVault | None = None,
+         force: bool = False,
+         tools: Sequence[ToolDefinition] | None = None,
++        on_progress: Callable[[str, str], None] | None = None,
+     ) -> tuple[list[Message], CompactionResult]:
+         """Summarize older turns into a single compacted recap while keeping recent turns intact.
+ 
+@@ -371,7 +372,15 @@ class ContextCompactor:
+         message-count guard (``keep_recent_messages``) is removed so any non-empty conversation
+         can be compacted immediately.
+         """
++        def _emit(phase: str, detail: str) -> None:
++            if on_progress is not None:
++                try:
++                    on_progress(phase, detail)
++                except Exception:
++                    pass
++
+         tokens_before, _ = compute_chat_context_tokens(system_prompt, messages, tools=tools)
++        _emit("analyzing", f"Scanning {len(messages)} message(s) ({tokens_before:,} tokens)...")
+         if not messages or (not force and len(messages) <= self.keep_recent_messages):
+             return messages, CompactionResult(
+                 compacted=False,
+@@ -389,6 +398,10 @@ class ContextCompactor:
+             older = list(messages)
+             recent = []
+ 
++        _emit(
++            "summarizing",
++            f"Summarizing {len(older)} earlier turn(s) (keeping {len(recent)} recent)...",
++        )
+         transcript_lines: list[str] = []
+         for m in older:
+             if m.content.strip():
+@@ -425,6 +438,7 @@ class ContextCompactor:
+             ] or ["- Compacted earlier conversation turns."]
+             summary_text = "Key earlier points:\n" + "\n".join(excerpt_lines)
+ 
++        _emit("applying", "Rebuilding compacted context and recalculating token usage...")
+         if vault is not None:
+             summary_text = vault.redact(summary_text)
+         summary_text = sanitize_terminal_text(summary_text)
+diff --git a/src/em_harness/mcp/manager.py b/src/em_harness/mcp/manager.py
+index d2b0fd0..d32eecc 100644
+--- a/src/em_harness/mcp/manager.py
++++ b/src/em_harness/mcp/manager.py
+@@ -142,8 +142,11 @@ class MCPServerManager:
+     def has_tool(self, exposed_tool_name: str) -> bool:
+         return self.get_tool_server(exposed_tool_name) is not None
+ 
+-    def format_loaded_servers_summary(self) -> list[str]:
++    def format_loaded_servers_summary(
++        self, *, disabled_tools: set[str] | None = None
++    ) -> list[str]:
+         """Return human-readable summary lines showing each loaded MCP server and its tools."""
++        disabled = set(disabled_tools or set())
+         lines: list[str] = []
+         for srv_name in sorted(self._server_statuses.keys()):
+             st = self._server_statuses[srv_name]
+@@ -154,10 +157,21 @@ class MCPServerManager:
+                 continue
+             names = [sanitize_terminal_text(n) for n in st.tool_names]
+             if names:
+-                joined = ", ".join(names)
+-                lines.append(
+-                    f"[mcp:{safe_srv}] loaded {len(names)} tool(s): {joined}"
++                disabled_for_srv = [
++                    n for n in names if n in disabled or f"{srv_name}__{n}" in disabled
++                ]
++                joined = ", ".join(
++                    f"{n} [off]" if n in disabled_for_srv else n for n in names
+                 )
++                if disabled_for_srv:
++                    enabled_count = len(names) - len(disabled_for_srv)
++                    lines.append(
++                        f"[mcp:{safe_srv}] loaded {enabled_count}/{len(names)} tool(s) enabled: {joined}"
++                    )
++                else:
++                    lines.append(
++                        f"[mcp:{safe_srv}] loaded {len(names)} tool(s): {joined}"
++                    )
+             elif st.error:
+                 err_txt = sanitize_terminal_text(self.vault.redact(st.error))
+                 lines.append(
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index 7ac9d2c..0534d93 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -23,7 +23,13 @@ from em_harness.modes.models import (
+     ModeUserOverride,
+     ToolManifest,
+ )
+-from em_harness.modes.skill_loader import resolve_skill_input
++from em_harness.modes.skill_loader import (
++    discover_skill_resources,
++    ensure_skill_frontmatter,
++    extract_skill_spec,
++    resolve_skill_input,
++    should_auto_activate_skill,
++)
+ from em_harness.security.approval import ApprovalPolicy, ToolSafetyInfo, requires_user_approval
+ from em_harness.security.policy import IMMUTABLE_MODES, ImmutabilityError, SecurityPolicy
+ from em_harness.security.sanitizer import sanitize_terminal_text
+@@ -430,11 +436,18 @@ class ModeManager:
+ 
+         # Active MCP server tools (when inspecting the currently active mode)
+         is_inspecting_active = name == self.active_mode.metadata.name
++        mcp_server_tools: dict[str, list[tuple[str, str, bool]]] = {}
+         if is_inspecting_active and name != "customization":
+             for mcp_td in self.mcp_manager.get_tool_definitions(reserved_tool_names=seen_tools):
+                 srv_owner = self.mcp_manager.get_tool_server(mcp_td.name) or "mcp"
+-                tool_items.append(
+-                    (mcp_td.name, f"mcp:{srv_owner}", mcp_td.name not in disabled_tools)
++                is_tool_on = mcp_td.name not in disabled_tools
++                tool_items.append((mcp_td.name, f"mcp:{srv_owner}", is_tool_on))
++                prefix = f"[MCP:{srv_owner}]"
++                clean_desc = mcp_td.description
++                if clean_desc.startswith(prefix):
++                    clean_desc = clean_desc[len(prefix) :].strip()
++                mcp_server_tools.setdefault(srv_owner, []).append(
++                    (mcp_td.name, clean_desc, is_tool_on)
+                 )
+                 seen_tools.add(mcp_td.name)
+ 
+@@ -462,6 +475,7 @@ class ModeManager:
+             tools=tool_items,
+             skills=skill_items,
+             mcp_servers=mcp_items,
++            mcp_server_tools=mcp_server_tools,
+         )
+ 
+     def create_mode(
+@@ -568,8 +582,15 @@ class ModeManager:
+             self.active_mode = updated
+         return updated
+ 
+-    def add_mode_skill(self, mode_name: str, skill_name: str, content: str) -> None:
+-        """Add or update a markdown skill for a mode from the Modes tab."""
++    def add_mode_skill(
++        self,
++        mode_name: str,
++        skill_name: str,
++        content: str,
++        *,
++        description: str = "",
++    ) -> None:
++        """Add or update an Agent Skills (`SKILL.md`) compliant skill for a mode."""
+         clean_skill = skill_name.strip()
+         if clean_skill.endswith(".md"):
+             clean_skill = clean_skill[:-3]
+@@ -581,19 +602,29 @@ class ModeManager:
+         if not clean_body:
+             raise ValueError("Skill content cannot be empty.")
+ 
++        standardized = ensure_skill_frontmatter(
++            clean_skill,
++            clean_body,
++            description=description,
++        )
++
+         name = mode_name.strip().lower()
+         if name in IMMUTABLE_MODES:
+             overrides = self._load_builtin_overrides()
+             ov = overrides.get(name, ModeUserOverride())
+-            ov.skills[clean_skill] = clean_body
++            ov.skills[clean_skill] = standardized
+             ov.disabled_skills = [s for s in ov.disabled_skills if s != clean_skill]
+             overrides[name] = ov
+             self._save_builtin_overrides(overrides)
+         else:
+             safe_name = self.policy.validate_target_mode_name(name)
+-            skills_dir = self.harness_home / "modes" / safe_name / "skills"
+-            skills_dir.mkdir(parents=True, exist_ok=True)
+-            (skills_dir / f"{clean_skill}.md").write_text(clean_body + "\n", encoding="utf-8")
++            skills_root = self.harness_home / "modes" / safe_name / "skills"
++            skill_dir = skills_root / clean_skill
++            skill_dir.mkdir(parents=True, exist_ok=True)
++            (skill_dir / "SKILL.md").write_text(standardized + "\n", encoding="utf-8")
++            legacy_flat = skills_root / f"{clean_skill}.md"
++            if legacy_flat.is_file():
++                legacy_flat.unlink()
+ 
+         self.git_store.commit_all(f"mode: add skill '{clean_skill}' to '{name}'")
+         if self.active_mode.metadata.name == name:
+@@ -605,6 +636,7 @@ class ModeManager:
+         skill_name: str,
+         source_or_content: str,
+         *,
++        description: str = "",
+         transport: Any | None = None,
+     ) -> tuple[str, str]:
+         """Resolve a skill from an HTTP(S) URL, local directory/file path, or inline Markdown and save it.
+@@ -614,12 +646,13 @@ class ModeManager:
+         resolved_name, resolved_body, source_kind = await resolve_skill_input(
+             skill_name=skill_name,
+             source_or_content=source_or_content,
++            description=description,
+             workspace=self.workspace,
+             vault=self.vault,
+             policy=self.policy,
+             transport=transport,
+         )
+-        self.add_mode_skill(mode_name, resolved_name, resolved_body)
++        self.add_mode_skill(mode_name, resolved_name, resolved_body, description=description)
+         return resolved_name, source_kind
+ 
+     def delete_mode_skill(self, mode_name: str, skill_name: str) -> bool:
+@@ -865,19 +898,109 @@ class ModeManager:
+         gc.collect()
+         return next_bundle
+ 
+-    def compose_system_prompt(self) -> str:
+-        """Assemble active mode system prompt plus enabled skill markdown docs."""
+-        sections = [self.active_mode.system_prompt]
++    def _enabled_skill_specs(self) -> list[tuple[str, Any]]:
+         disabled_skills = set(self.active_mode.metadata.disabled_skills)
+-        enabled_skills = [
+-            (skill_name, skill_body)
+-            for skill_name, skill_body in self.active_mode.skills.items()
+-            if skill_name not in disabled_skills
+-        ]
+-        if enabled_skills:
+-            sections.append("## Mode Skills")
+-            for skill_name, skill_body in enabled_skills:
+-                sections.append(f"### Skill: {skill_name}\n{skill_body}")
++        mode_name = self.active_mode.metadata.name
++        specs: list[tuple[str, Any]] = []
++        for skill_name, skill_body in sorted(self.active_mode.skills.items()):
++            if skill_name in disabled_skills:
++                continue
++            bundled: dict[str, list[str]] = {}
++            if mode_name not in IMMUTABLE_MODES:
++                skill_dir = self.harness_home / "modes" / mode_name / "skills" / skill_name
++                if skill_dir.is_dir():
++                    bundled = discover_skill_resources(skill_dir, policy=self.policy)
++            spec = extract_skill_spec(skill_name, skill_body, bundled_resources=bundled)
++            specs.append((skill_name, spec))
++        return specs
++
++    def _latest_user_query(self) -> str:
++        for msg in reversed(self.conversation):
++            if msg.role == "user" and msg.content.strip():
++                return msg.content.strip()
++        return ""
++
++    def read_mode_skill_content(self, skill_name: str, *, reference_path: str = "") -> dict[str, Any]:
++        """Load a skill's full SKILL.md body or a bundled reference file on demand (Progressive Disclosure)."""
++        disabled_skills = set(self.active_mode.metadata.disabled_skills)
++        lookup = skill_name.strip()
++        matched_key: str | None = None
++        for key in self.active_mode.skills:
++            if key in disabled_skills:
++                continue
++            if key == lookup or key.lower() == lookup.lower():
++                matched_key = key
++                break
++        if matched_key is None:
++            raise KeyError(f"Skill {skill_name!r} is not enabled in mode {self.active_mode.metadata.name!r}.")
++
++        mode_name = self.active_mode.metadata.name
++        if reference_path.strip():
++            rel = reference_path.strip().replace("\\", "/").lstrip("/")
++            if mode_name in IMMUTABLE_MODES:
++                raise FileNotFoundError(
++                    f"Bundled file {rel!r} is only available for directory-backed custom mode skills."
++                )
++            skill_dir = (self.harness_home / "modes" / mode_name / "skills" / matched_key).resolve()
++            target = (skill_dir / rel).resolve()
++            try:
++                target.relative_to(skill_dir)
++            except ValueError as exc:
++                raise PermissionError("Skill reference path cannot escape the skill directory.") from exc
++            self.policy.assert_path_not_protected(target)
++            if not target.is_file():
++                raise FileNotFoundError(f"Skill reference not found: {rel}")
++            raw_ref = target.read_bytes()[:262144].decode("utf-8", errors="replace")
++            return {
++                "skill": matched_key,
++                "reference": rel,
++                "content": sanitize_terminal_text(self.vault.redact(raw_ref)),
++            }
++
++        raw = self.active_mode.skills[matched_key]
++        spec = extract_skill_spec(matched_key, raw)
++        return {
++            "skill": matched_key,
++            "name": spec.name,
++            "description": spec.description,
++            "line_count": spec.line_count,
++            "content": sanitize_terminal_text(self.vault.redact(raw)),
++        }
++
++    def compose_system_prompt(self, *, user_query: str | None = None) -> str:
++        """Assemble active mode system prompt using Agent Skills Progressive Disclosure.
++
++        1. Discovery: always lists enabled skills with compact name + trigger description.
++        2. Activation: includes concise skills inline and activates large skills when triggered
++           by the user query or on demand via the `read_skill` tool.
++        """
++        sections = [self.active_mode.system_prompt]
++        enabled_specs = self._enabled_skill_specs()
++        if enabled_specs:
++            query = user_query if user_query is not None else self._latest_user_query()
++            catalog_lines = [
++                "## Available Skills (Agent Skills Catalog)",
++                "Use `read_skill` to load full instructions or bundled reference files on demand when a skill matches the user's task.",
++            ]
++            activated_sections: list[str] = []
++            for skill_name, spec in enabled_specs:
++                res_parts = [
++                    f"{bucket}/ ({len(files)})"
++                    for bucket, files in sorted(spec.bundled_resources.items())
++                ]
++                res_suffix = f" [resources: {', '.join(res_parts)}]" if res_parts else ""
++                is_activated = (not spec.is_large) or should_auto_activate_skill(spec, query)
++                state_tag = "loaded" if is_activated else "on-demand: call read_skill"
++                catalog_lines.append(
++                    f"- **{skill_name}** ({spec.line_count} lines, {state_tag}): {spec.description}{res_suffix}"
++                )
++                if is_activated:
++                    activated_sections.append(f"### Skill: {skill_name}\n{self.active_mode.skills[skill_name]}")
++
++            sections.append("\n".join(catalog_lines))
++            if activated_sections:
++                sections.append("## Mode Skills")
++                sections.extend(activated_sections)
+         return "\n\n".join(sections)
+ 
+     def get_available_tools(self) -> list[ToolDefinition]:
+@@ -936,6 +1059,32 @@ class ModeManager:
+                     if tname in builtin_defs:
+                         _append_if_enabled(builtin_defs[tname])
+ 
++        # Agent Skills Progressive Disclosure tool (exposed whenever this mode has enabled skills)
++        if self._enabled_skill_specs():
++            _append_if_enabled(
++                ToolDefinition(
++                    name="read_skill",
++                    description=(
++                        "Load full SKILL.md instructions or a bundled reference/script/asset file "
++                        "for an enabled Agent Skill on demand."
++                    ),
++                    input_schema={
++                        "type": "object",
++                        "properties": {
++                            "name": {
++                                "type": "string",
++                                "description": "Skill name from the Available Skills catalog",
++                            },
++                            "reference": {
++                                "type": "string",
++                                "description": "Optional relative path inside references/, scripts/, or assets/",
++                            },
++                        },
++                        "required": ["name"],
++                    },
++                )
++            )
++
+         # Discovered tools from active MCP servers configured for this mode
+         if self._enabled_mcp_servers(self.active_mode):
+             for mcp_td in self.mcp_manager.get_tool_definitions(reserved_tool_names=seen_names):
+@@ -1024,6 +1173,12 @@ class ModeManager:
+         if name in self.active_mode.metadata.disabled_tools:
+             raise PermissionError(f"Tool {name!r} is disabled in mode {active_name!r}.")
+ 
++        if active_name != "customization" and name == "read_skill":
++            return self.read_mode_skill_content(
++                str(args.get("name", "")),
++                reference_path=str(args.get("reference", "")),
++            )
++
+         # Built-in filesystem / async tools (agent mode or explicitly enabled in custom/base mode)
+         if self._is_builtin_tool_allowed_in_active_mode(name):
+             if name in {"shell", "fetch", "markitdown"}:
+@@ -1137,6 +1292,12 @@ class ModeManager:
+         if call.name != "request_mode_switch" and call.name in self.active_mode.metadata.disabled_tools:
+             raise PermissionError(f"Tool {call.name!r} is disabled in mode {active_name!r}.")
+ 
++        if active_name != "customization" and call.name == "read_skill":
++            return self.read_mode_skill_content(
++                str(args.get("name", "")),
++                reference_path=str(args.get("reference", "")),
++            )
++
+         if self._is_builtin_tool_allowed_in_active_mode(call.name):
+             if call.name == "shell":
+                 return await run_shell_tool(
+diff --git a/src/em_harness/modes/models.py b/src/em_harness/modes/models.py
+index cfa7357..4d6e42a 100644
+--- a/src/em_harness/modes/models.py
++++ b/src/em_harness/modes/models.py
+@@ -75,3 +75,6 @@ class ModeResourceInventory:
+     mcp_servers: list[tuple[str, str, bool, list[str]]] = field(
+         default_factory=list
+     )  # (server_name, summary, enabled, discovered_tool_names)
++    mcp_server_tools: dict[str, list[tuple[str, str, bool]]] = field(
++        default_factory=dict
++    )  # server_name -> [(exposed_tool_name, description, enabled)]
+diff --git a/src/em_harness/modes/skill_loader.py b/src/em_harness/modes/skill_loader.py
+index 91f49e6..2cc1bf3 100644
+--- a/src/em_harness/modes/skill_loader.py
++++ b/src/em_harness/modes/skill_loader.py
+@@ -1,7 +1,15 @@
+-"""Skill resolution from inline Markdown, local skill directories/files, or HTTP(S) URLs."""
++"""Agent Skills (`SKILL.md`) resolution, validation, scaffolding, and progressive disclosure.
++
++Implements the Agent Skills open standard (agentskills.io):
++- Standard directory layout: `<skill-name>/SKILL.md` with optional `references/`, `scripts/`, `assets/`
++- Validated YAML frontmatter (`name`, `description`, `license`, `compatibility`, `metadata`, `allowed-tools`)
++- Progressive disclosure: discovery catalog (~100 tokens/skill) -> activation -> on-demand resource loading
++- Lean `SKILL.md` body advisory (<= 500 lines recommended)
++"""
+ 
+ from __future__ import annotations
+ 
++from dataclasses import dataclass, field
+ import os
+ from pathlib import Path, PurePosixPath
+ import re
+@@ -18,8 +26,64 @@ from em_harness.security.secrets import SecretVault
+ 
+ MAX_SKILL_BYTES = 2 * 1024 * 1024  # 2 MiB per skill document
+ MAX_SKILL_DIR_FILES = 24
++MAX_RECOMMENDED_SKILL_LINES = 500
++MAX_SKILL_DESCRIPTION_CHARS = 1024
++MAX_SKILL_COMPATIBILITY_CHARS = 500
++PROGRESSIVE_INLINE_MAX_CHARS = 4000
++PROGRESSIVE_INLINE_MAX_LINES = 120
++
+ _SKILL_NAME_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
++_KEBAB_CLEAN_RE = re.compile(r"[^a-z0-9-]+")
++_AGENT_SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+ _FRONTMATTER_NAME_RE = re.compile(r"(?m)^name\s*:\s*['\"]?([a-zA-Z0-9._ -]+)['\"]?\s*$")
++_WORD_RE = re.compile(r"[a-z0-9]{4,}")
++
++_STOP_WORDS: frozenset[str] = frozenset(
++    {
++        "when",
++        "with",
++        "from",
++        "that",
++        "this",
++        "these",
++        "those",
++        "your",
++        "into",
++        "about",
++        "should",
++        "would",
++        "could",
++        "using",
++        "used",
++        "uses",
++        "user",
++        "users",
++        "asks",
++        "asked",
++        "only",
++        "also",
++        "more",
++        "most",
++        "such",
++        "than",
++        "then",
++        "them",
++        "they",
++        "their",
++        "have",
++        "will",
++        "skill",
++        "skills",
++        "agent",
++        "mode",
++        "file",
++        "files",
++        "help",
++        "task",
++        "tasks",
++        "general",
++    }
++)
+ 
+ _PREFERRED_SKILL_FILENAMES: tuple[str, ...] = (
+     "SKILL.md",
+@@ -30,6 +94,42 @@ _PREFERRED_SKILL_FILENAMES: tuple[str, ...] = (
+     "instructions.md",
+ )
+ 
++_STANDARD_RESOURCE_DIRS: tuple[str, ...] = ("references", "scripts", "assets")
++
++
++@dataclass(slots=True)
++class SkillSpec:
++    """Parsed Agent Skills (`SKILL.md`) specification and metadata."""
++
++    name: str
++    description: str
++    body: str
++    line_count: int
++    license: str = ""
++    compatibility: str = ""
++    allowed_tools: list[str] = field(default_factory=list)
++    metadata: dict[str, str] = field(default_factory=dict)
++    has_frontmatter: bool = False
++    bundled_resources: dict[str, list[str]] = field(default_factory=dict)
++    warnings: list[str] = field(default_factory=list)
++
++    @property
++    def is_large(self) -> bool:
++        return len(self.body) > PROGRESSIVE_INLINE_MAX_CHARS or self.line_count > PROGRESSIVE_INLINE_MAX_LINES
++
++
++def normalize_agent_skill_name(raw_name: str, fallback: str = "skill") -> str:
++    """Normalize a skill identifier to Agent Skills standard kebab-case (1-64 lowercase chars)."""
++    cleaned = raw_name.strip().lower()
++    if cleaned.endswith((".md", ".markdown", ".txt")):
++        cleaned = cleaned.rsplit(".", 1)[0]
++    cleaned = cleaned.replace("_", "-").replace(".", "-").replace(" ", "-")
++    cleaned = _KEBAB_CLEAN_RE.sub("-", cleaned)
++    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
++    if not cleaned:
++        cleaned = fallback.lower()
++    return cleaned[:64].strip("-") or "skill"
++
+ 
+ def sanitize_skill_name(raw_name: str, fallback: str = "skill") -> str:
+     """Sanitize a derived or user-provided skill name into a valid resource identifier."""
+@@ -37,6 +137,7 @@ def sanitize_skill_name(raw_name: str, fallback: str = "skill") -> str:
+     if cleaned.lower().endswith((".md", ".markdown", ".txt")):
+         cleaned = cleaned.rsplit(".", 1)[0]
+     cleaned = _SKILL_NAME_CLEAN_RE.sub("-", cleaned).strip(".-_")
++    cleaned = re.sub(r"-{2,}", "-", cleaned)
+     if not cleaned:
+         cleaned = fallback
+     if not cleaned[0].isalnum():
+@@ -44,7 +145,96 @@ def sanitize_skill_name(raw_name: str, fallback: str = "skill") -> str:
+     return cleaned[:64]
+ 
+ 
++def _unquote_yaml_scalar(raw: str) -> str:
++    val = raw.strip()
++    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
++        inner = val[1:-1]
++        if val[0] == '"':
++            inner = inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
++        return inner.strip()
++    return val
++
++
++def parse_skill_frontmatter(markdown_text: str) -> tuple[dict[str, Any], str, bool]:
++    """Parse YAML frontmatter block (`--- ... ---`) from a SKILL.md document.
++
++    Returns ``(frontmatter_dict, body_markdown, had_frontmatter)``.
++    """
++    text = markdown_text.lstrip("\ufeff")
++    stripped = text.lstrip()
++    if not stripped.startswith("---"):
++        return {}, text.strip(), False
++
++    lines = stripped.splitlines()
++    if not lines or lines[0].strip() != "---":
++        return {}, text.strip(), False
++
++    end_idx = -1
++    for i in range(1, len(lines)):
++        if lines[i].strip() == "---":
++            end_idx = i
++            break
++    if end_idx == -1:
++        return {}, text.strip(), False
++
++    fm_lines = lines[1:end_idx]
++    body = "\n".join(lines[end_idx + 1 :]).strip()
++    data: dict[str, Any] = {}
++
++    idx = 0
++    while idx < len(fm_lines):
++        raw_line = fm_lines[idx]
++        idx += 1
++        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
++            continue
++        if raw_line.startswith((" ", "\t")):
++            continue
++        if ":" not in raw_line:
++            continue
++        key, rest = raw_line.split(":", 1)
++        key = key.strip().lower()
++        val = rest.strip()
++
++        if val in {">", ">-", "|", "|-"}:
++            block_lines: list[str] = []
++            while idx < len(fm_lines):
++                nxt = fm_lines[idx]
++                if nxt.startswith((" ", "\t")):
++                    block_lines.append(nxt.strip())
++                    idx += 1
++                elif not nxt.strip():
++                    block_lines.append("")
++                    idx += 1
++                else:
++                    break
++            joiner = "\n" if val.startswith("|") else " "
++            data[key] = joiner.join(line for line in block_lines if line or val.startswith("|")).strip()
++        elif not val:
++            # Nested key-value mapping (e.g. metadata: author/version)
++            nested: dict[str, str] = {}
++            while idx < len(fm_lines):
++                nxt = fm_lines[idx]
++                if nxt.startswith((" ", "\t")) and ":" in nxt:
++                    nk, nv = nxt.strip().split(":", 1)
++                    nested[nk.strip()] = _unquote_yaml_scalar(nv)
++                    idx += 1
++                elif not nxt.strip():
++                    idx += 1
++                else:
++                    break
++            data[key] = nested if nested else ""
++        else:
++            data[key] = _unquote_yaml_scalar(val)
++
++    return data, body, True
++
++
+ def _extract_frontmatter_skill_name(markdown_text: str) -> str | None:
++    fm, _body, had_fm = parse_skill_frontmatter(markdown_text)
++    if had_fm and isinstance(fm.get("name"), str) and fm["name"].strip():
++        candidate = sanitize_skill_name(fm["name"], fallback="")
++        if candidate:
++            return candidate
+     stripped = markdown_text.lstrip()
+     if not stripped.startswith("---"):
+         return None
+@@ -59,6 +249,209 @@ def _extract_frontmatter_skill_name(markdown_text: str) -> str | None:
+     return None
+ 
+ 
++def _derive_description_from_body(skill_name: str, body: str) -> str:
++    """Derive a concise trigger-friendly description when a skill lacks frontmatter description."""
++    for raw_line in body.splitlines():
++        line = raw_line.strip().lstrip("#").strip()
++        if not line or line.startswith(("```", "---")):
++            continue
++        if len(line) > 220:
++            line = line[:217].rstrip() + "..."
++        return f"Specialized guidance for {skill_name}: {line}"
++    return f"Reusable instructions and workflow for {skill_name}."
++
++
++def _yaml_quote(value: str) -> str:
++    clean = " ".join(value.replace("\r", " ").splitlines()).strip()
++    escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
++    return f'"{escaped}"'
++
++
++def ensure_skill_frontmatter(
++    skill_name: str,
++    markdown_text: str,
++    *,
++    description: str = "",
++    license_name: str = "",
++    compatibility: str = "",
++    allowed_tools: str = "",
++) -> str:
++    """Ensure a skill document has valid Agent Skills (`SKILL.md`) YAML frontmatter.
++
++    Preserves existing frontmatter & body intact; scaffolds compliant YAML frontmatter
++    if missing, or fills in ``description`` when supplied and absent.
++    """
++    clean_text = markdown_text.strip()
++    fm, body, had_fm = parse_skill_frontmatter(clean_text)
++    std_name = normalize_agent_skill_name(skill_name)
++
++    if had_fm:
++        has_name = isinstance(fm.get("name"), str) and bool(fm["name"].strip())
++        has_desc = isinstance(fm.get("description"), str) and bool(fm["description"].strip())
++        if has_name and (has_desc or not description.strip()):
++            return clean_text
++
++        effective_name = str(fm.get("name") or std_name).strip() or std_name
++        effective_desc = (
++            str(fm.get("description") or "").strip()
++            or description.strip()
++            or _derive_description_from_body(effective_name, body)
++        )
++        effective_desc = effective_desc[:MAX_SKILL_DESCRIPTION_CHARS]
++        header_lines = [
++            "---",
++            f"name: {effective_name}",
++            f"description: {_yaml_quote(effective_desc)}",
++        ]
++        for opt_key, opt_override in (
++            ("license", license_name),
++            ("compatibility", compatibility),
++            ("allowed-tools", allowed_tools),
++        ):
++            opt_val = str(fm.get(opt_key) or opt_override or "").strip()
++            if opt_val:
++                if opt_key == "compatibility":
++                    opt_val = opt_val[:MAX_SKILL_COMPATIBILITY_CHARS]
++                header_lines.append(f"{opt_key}: {_yaml_quote(opt_val)}")
++        if isinstance(fm.get("metadata"), dict) and fm["metadata"]:
++            header_lines.append("metadata:")
++            for mk, mv in fm["metadata"].items():
++                header_lines.append(f"  {mk}: {_yaml_quote(str(mv))}")
++        header_lines.append("---")
++        return "\n".join(header_lines) + "\n\n" + body
++
++    effective_desc = (
++        description.strip() or _derive_description_from_body(std_name, clean_text)
++    )[:MAX_SKILL_DESCRIPTION_CHARS]
++    header_lines = [
++        "---",
++        f"name: {std_name}",
++        f"description: {_yaml_quote(effective_desc)}",
++    ]
++    if license_name.strip():
++        header_lines.append(f"license: {_yaml_quote(license_name.strip())}")
++    if compatibility.strip():
++        header_lines.append(
++            f"compatibility: {_yaml_quote(compatibility.strip()[:MAX_SKILL_COMPATIBILITY_CHARS])}"
++        )
++    if allowed_tools.strip():
++        header_lines.append(f"allowed-tools: {_yaml_quote(allowed_tools.strip())}")
++    header_lines.append("---")
++    return "\n".join(header_lines) + "\n\n" + clean_text
++
++
++def validate_skill_spec(spec: SkillSpec) -> list[str]:
++    """Validate a parsed SkillSpec against Agent Skills (`agentskills.io`) best practices."""
++    warnings: list[str] = []
++    if not _AGENT_SKILL_NAME_RE.fullmatch(spec.name) or len(spec.name) > 64:
++        warnings.append(
++            f"Skill name '{spec.name}' should be 1-64 lowercase kebab-case chars (a-z, 0-9, '-')."
++        )
++    if not spec.description.strip():
++        warnings.append("Missing frontmatter 'description' explaining what the skill does and when to use it.")
++    elif len(spec.description) > MAX_SKILL_DESCRIPTION_CHARS:
++        warnings.append(
++            f"Description exceeds {MAX_SKILL_DESCRIPTION_CHARS} chars ({len(spec.description)})."
++        )
++    if spec.compatibility and len(spec.compatibility) > MAX_SKILL_COMPATIBILITY_CHARS:
++        warnings.append(
++            f"Compatibility field exceeds {MAX_SKILL_COMPATIBILITY_CHARS} chars."
++        )
++    if spec.line_count > MAX_RECOMMENDED_SKILL_LINES:
++        warnings.append(
++            f"SKILL.md body is {spec.line_count} lines (recommended <= {MAX_RECOMMENDED_SKILL_LINES}; "
++            "move deep reference material into references/)."
++        )
++    return warnings
++
++
++def extract_skill_spec(
++    skill_name: str,
++    markdown_text: str,
++    *,
++    bundled_resources: dict[str, list[str]] | None = None,
++) -> SkillSpec:
++    """Parse a stored skill Markdown string into a structured, validated ``SkillSpec``."""
++    fm, body, had_fm = parse_skill_frontmatter(markdown_text)
++    raw_name = str(fm.get("name") or skill_name).strip() or skill_name
++    desc = str(fm.get("description") or "").strip()
++    if not desc:
++        desc = _derive_description_from_body(raw_name, body)
++    raw_allowed = str(fm.get("allowed-tools") or "").strip()
++    allowed_list = [tok for tok in raw_allowed.split() if tok] if raw_allowed else []
++    meta_dict = fm.get("metadata") if isinstance(fm.get("metadata"), dict) else {}
++    line_count = len(body.splitlines()) if body else 0
++
++    spec = SkillSpec(
++        name=raw_name,
++        description=desc,
++        body=body,
++        line_count=line_count,
++        license=str(fm.get("license") or "").strip(),
++        compatibility=str(fm.get("compatibility") or "").strip(),
++        allowed_tools=allowed_list,
++        metadata={str(k): str(v) for k, v in meta_dict.items()},
++        has_frontmatter=had_fm,
++        bundled_resources=dict(bundled_resources or {}),
++    )
++    spec.warnings = validate_skill_spec(spec)
++    return spec
++
++
++def should_auto_activate_skill(spec: SkillSpec, user_query: str) -> bool:
++    """Return True if ``user_query`` explicitly references or strongly triggers ``spec``."""
++    query = user_query.strip().lower()
++    if not query:
++        return False
++    norm_name = normalize_agent_skill_name(spec.name)
++    # Explicit activation via /skill-name, @skill-name, or exact skill-name mention
++    if f"/{norm_name}" in query or f"@{norm_name}" in query or norm_name in query:
++        return True
++    name_words = [w for w in norm_name.split("-") if len(w) >= 4 and w not in _STOP_WORDS]
++    if name_words and all(w in query for w in name_words):
++        return True
++    query_tokens = set(_WORD_RE.findall(query)) - _STOP_WORDS
++    desc_tokens = set(_WORD_RE.findall(spec.description.lower())) - _STOP_WORDS
++    if not query_tokens or not desc_tokens:
++        return False
++    overlap = query_tokens & desc_tokens
++    return len(overlap) >= 2
++
++
++def discover_skill_resources(
++    skill_dir: Path,
++    *,
++    policy: SecurityPolicy | None = None,
++) -> dict[str, list[str]]:
++    """Discover optional Agent Skills bundled resources (`references/`, `scripts/`, `assets/`)."""
++    real_dir = Path(os.path.realpath(skill_dir))
++    found: dict[str, list[str]] = {}
++    for folder in _STANDARD_RESOURCE_DIRS:
++        sub = real_dir / folder
++        if not sub.is_dir():
++            continue
++        entries: list[str] = []
++        for child in sorted(sub.rglob("*")):
++            if not child.is_file():
++                continue
++            resolved_child = Path(os.path.realpath(child))
++            try:
++                rel = resolved_child.relative_to(real_dir).as_posix()
++            except ValueError:
++                continue
++            if policy is not None:
++                try:
++                    policy.assert_path_not_protected(resolved_child)
++                except Exception:
++                    continue
++            entries.append(rel)
++            if len(entries) >= MAX_SKILL_DIR_FILES:
++                break
++        if entries:
++            found[folder] = entries
++    return found
++
++
+ def normalize_github_skill_url(url: str) -> tuple[str, str | None]:
+     """Convert GitHub blob/tree skill URLs into raw Markdown URLs where applicable.
+ 
+@@ -144,7 +537,6 @@ def looks_like_filesystem_path(
+             continue
+ 
+     if has_explicit_path_prefix:
+-        target = p if p.is_absolute() else (workspace / p)
+         raise FileNotFoundError(f"Skill path does not exist: {stripped}")
+ 
+     return None
+@@ -200,6 +592,8 @@ def load_skill_from_directory(
+     sections: list[str] = [primary_raw]
+     total_bytes = len(primary_raw.encode("utf-8"))
+ 
++    # Include compact sibling markdown references while keeping large references/ trees discoverable
++    resources = discover_skill_resources(real_dir, policy=policy)
+     for extra in md_files:
+         if extra == primary_file:
+             continue
+@@ -213,6 +607,12 @@ def load_skill_from_directory(
+         sections.append(f"#### Reference: `{rel_label}`\n\n{extra_text}")
+         total_bytes += len(raw_bytes)
+ 
++    if resources:
++        res_lines = ["#### Bundled Resources"]
++        for bucket, rel_paths in sorted(resources.items()):
++            res_lines.append(f"- `{bucket}/`: " + ", ".join(f"`{p}`" for p in rel_paths))
++        sections.append("\n".join(res_lines))
++
+     combined = "\n\n".join(s for s in sections if s).strip()
+     if not combined:
+         raise ValueError(f"Skill directory '{real_dir}' contains only empty Markdown files.")
+@@ -336,6 +736,7 @@ async def resolve_skill_input(
+     *,
+     skill_name: str,
+     source_or_content: str,
++    description: str = "",
+     workspace: Path,
+     vault: SecretVault,
+     policy: SecurityPolicy | None = None,
+@@ -343,14 +744,17 @@ async def resolve_skill_input(
+ ) -> tuple[str, str, str]:
+     """Resolve a skill from an HTTP(S) URL, local skill directory/file path, or inline Markdown.
+ 
+-    Allows supplying the URL or directory path in EITHER ``source_or_content`` OR ``skill_name``
+-    (when ``source_or_content`` is left blank) so adding skills in the TUI is effortless.
++    Enforces Agent Skills (`SKILL.md`) best practices:
++    - Auto-derives kebab-case skill name from YAML frontmatter, directory name, or URL path
++    - Scaffolds valid YAML frontmatter (`name` + trigger `description`) if missing
++    - Redacts secrets and strips terminal escape sequences
+ 
+     Returns ``(resolved_skill_name, sanitized_markdown_body, source_kind)`` where
+     ``source_kind`` is ``'url'``, ``'directory'``, ``'file'``, or ``'inline'``.
+     """
+     raw_name = skill_name.strip()
+     raw_source = source_or_content.strip()
++    raw_desc = description.strip()
+ 
+     # Convenience: if user pasted a URL or path into the first box and left the second blank
+     if not raw_source and raw_name:
+@@ -362,7 +766,7 @@ async def resolve_skill_input(
+ 
+     if not raw_source:
+         raise ValueError(
+-            "Provide skill Markdown instructions, an http(s):// URL, or a path to a skill directory/file."
++            "Provide SKILL.md Markdown instructions, an http(s):// URL, or a path to a skill directory/file."
+         )
+ 
+     lowered = raw_source.lower()
+@@ -380,11 +784,17 @@ async def resolve_skill_input(
+                 source_kind = "file"
+         else:
+             if not raw_name:
+-                raise ValueError(
+-                    "Enter a skill name when providing inline Markdown instructions "
+-                    "(or enter a valid http(s):// URL or existing skill directory path)."
+-                )
+-            derived_name = sanitize_skill_name(raw_name)
++                # Allow frontmatter-only inline SKILL.md to supply its own name!
++                fm_name = _extract_frontmatter_skill_name(raw_source)
++                if fm_name:
++                    derived_name = fm_name
++                else:
++                    raise ValueError(
++                        "Enter a kebab-case skill name (or include YAML frontmatter `name:`) when "
++                        "providing inline Markdown instructions."
++                    )
++            else:
++                derived_name = sanitize_skill_name(raw_name)
+             body = raw_source
+             source_kind = "inline"
+ 
+@@ -392,4 +802,6 @@ async def resolve_skill_input(
+     clean_body = sanitize_terminal_text(vault.redact(body)).strip()
+     if not clean_body:
+         raise ValueError("Resolved skill content cannot be empty.")
+-    return final_name, clean_body, source_kind
++    clean_desc = sanitize_terminal_text(vault.redact(raw_desc)).strip() if raw_desc else ""
++    standardized_body = ensure_skill_frontmatter(final_name, clean_body, description=clean_desc)
++    return final_name, standardized_body, source_kind
+diff --git a/src/em_harness/security/approval.py b/src/em_harness/security/approval.py
+index 6ef16ab..d3b04dc 100644
+--- a/src/em_harness/security/approval.py
++++ b/src/em_harness/security/approval.py
+@@ -403,6 +403,9 @@ def classify_tool_call(
+             reason=f"MCP tool execution on server '{mcp_server}'",
+         )
+ 
++    if tool_name == "read_skill":
++        return ToolSafetyInfo(risk="safe", is_safe=True, reason="Read-only Agent Skill lookup")
++
+     if tool_name in SAFE_FILESYSTEM_TOOLS:
+         return ToolSafetyInfo(risk="safe", is_safe=True, reason="Read-only filesystem operation")
+ 
+diff --git a/src/em_harness/tui/__init__.py b/src/em_harness/tui/__init__.py
+index 8d371db..1eb9eff 100644
+--- a/src/em_harness/tui/__init__.py
++++ b/src/em_harness/tui/__init__.py
+@@ -6,6 +6,8 @@ from em_harness.tui.widgets import (
+     ChatScroll,
+     ClipboardInput,
+     ClipboardTextArea,
++    CompactionActivityBox,
++    copy_text_to_clipboard,
+     MarkdownMessageBox,
+     SPINNER_FRAMES,
+     SystemNoticeBox,
+@@ -19,6 +21,8 @@ __all__ = [
+     "ChatScroll",
+     "ClipboardInput",
+     "ClipboardTextArea",
++    "CompactionActivityBox",
++    "copy_text_to_clipboard",
+     "EMHarnessApp",
+     "MarkdownMessageBox",
+     "SPINNER_FRAMES",
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index 4b0c957..e554653 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -42,6 +42,7 @@ from em_harness.security.secrets import SecretVault
+ from em_harness.tui.widgets import (
+     AssistantResponseBox,
+     ChatScroll,
++    CompactionActivityBox,
+     NoticeLevel,
+     PromptTextArea,
+     SPINNER_FRAMES,
+@@ -88,9 +89,11 @@ class EMHarnessApp(App[None]):
+     }
+     #model-context-bar {
+         dock: top;
+-        height: 2;
++        height: auto;
++        min-height: 2;
+         background: #131d33;
+         color: #7dd3fc;
++        border-bottom: solid #1e293b;
+         padding: 0 2;
+     }
+     #model-context-bar.ctx-warn {
+@@ -233,7 +236,6 @@ class EMHarnessApp(App[None]):
+     def compose(self) -> ComposeResult:
+         with Vertical():
+             yield Static(self._format_status_bar(), id="status-bar", markup=False)
+-            yield Static(self._format_model_context_bar(), id="model-context-bar", markup=False)
+             with Horizontal(id="action-bar"):
+                 yield Button("F2 Settings", id="btn-settings")
+                 yield Button("F3 Secrets", id="btn-secrets")
+@@ -253,6 +255,7 @@ class EMHarnessApp(App[None]):
+                 yield Button("Think", id="btn-thinking")
+                 yield Button("Git", id="btn-git")
+                 yield Button("Unload", id="btn-unload")
++            yield Static(self._format_model_context_bar(), id="model-context-bar", markup=False)
+             yield Static("", id="thinking-banner")
+             yield ChatScroll(id="chat-scroll")
+             with Horizontal(id="composer-bar"):
+@@ -383,6 +386,12 @@ class EMHarnessApp(App[None]):
+         try:
+             compact_btn = self.query_one("#btn-compact", Button)
+             compact_btn.disabled = self._busy or self._compacting
++            if self._compacting:
++                compact_btn.label = "Compacting..."
++                compact_btn.variant = "warning"
++            else:
++                compact_btn.label = "Compact"
++                compact_btn.variant = "default"
+         except NoMatches:
+             pass
+ 
+@@ -445,7 +454,10 @@ class EMHarnessApp(App[None]):
+ 
+     def _append_loaded_mcp_notices(self) -> None:
+         """Display loaded MCP servers and their discovered tool lists in the chat timeline."""
+-        for line in self.mode_manager.mcp_manager.format_loaded_servers_summary():
++        disabled_tools = set(self.mode_manager.active_mode.metadata.disabled_tools)
++        for line in self.mode_manager.mcp_manager.format_loaded_servers_summary(
++            disabled_tools=disabled_tools
++        ):
+             is_err = "failed to load" in line
+             self._append_notice(line, level="error" if is_err else "tool")
+ 
+@@ -464,20 +476,7 @@ class EMHarnessApp(App[None]):
+             )
+ 
+     def on_mount(self) -> None:
+-        stream_label = "on" if self.settings.llm.stream_enabled else "off"
+-        approval_label = APPROVAL_POLICY_LABELS[self.settings.approval_policy]
+-        active_prof = self.settings.get_active_provider()
+-        self._append_notice(
+-            f"EM Harness v{__version__} ready | Mode: {self.mode_manager.active_mode.metadata.name} "
+-            f"| Provider: {sanitize_terminal_text(active_prof.name)} [{self.settings.llm.provider}:{self.settings.llm.model}] "
+-            f"| Stream: {stream_label} | Approval: {approval_label}",
+-            level="info",
+-        )
+-        self._append_notice(
+-            f"Workspace: {self.workspace} | Keys: F2 Settings, F3 Secrets, F4 Modes, F5 Chats, "
+-            "F7 Stream, F8 Approval, Esc Stop, PgUp/PgDn Scroll",
+-            level="info",
+-        )
++        self._refresh_status_bar()
+         if self.active_session_id:
+             self._load_chat_session(self.active_session_id)
+         if self.mode_manager._enabled_mcp_servers(self.mode_manager.active_mode):
+@@ -511,17 +510,26 @@ class EMHarnessApp(App[None]):
+         return ("█" * filled) + ("░" * (width - filled))
+ 
+     def _format_model_context_bar(self, *, extra_output_tokens: int = 0) -> str:
+-        """Format the model ID & whole-chat context window usage directly below the top bar."""
++        """Format the chat header directly below the options buttons (provider/model/mode + tokens/context % filled)."""
+         used, window, is_estimated = self._current_chat_context(
+             extra_output_tokens=extra_output_tokens
+         )
+-        usage_str = format_chat_context_usage(used, window, estimated=is_estimated)
++        prefix = "~" if is_estimated else ""
++        if window is not None and window > 0:
++            pct = min(100, int((used / window) * 100))
++            usage_str = f"{prefix}{used:,}/{window:,} ({pct}% filled)"
++        else:
++            usage_str = f"{prefix}{used:,}/unknown"
+         meter = self._context_meter(used, window)
+         active_prof = self.settings.get_active_provider()
+         model_id = sanitize_terminal_text(self.settings.llm.model)
+         provider_name = sanitize_terminal_text(active_prof.name)
++        mode_name = sanitize_terminal_text(self.mode_manager.active_mode.metadata.name)
++        stream_label = "on" if self.settings.llm.stream_enabled else "off"
++        approval_short = APPROVAL_POLICY_SHORT_LABELS[self.settings.approval_policy]
+         return (
+-            f"Model: {self.settings.llm.provider}:{model_id} ({provider_name})\n"
++            f"{provider_name}: {model_id} [{self.settings.llm.provider}] · Mode: {mode_name} "
++            f"· Stream: {stream_label} · Approval: {approval_short}\n"
+             f"Context Window Used: {usage_str}  [{meter}]"
+         )
+ 
+@@ -546,10 +554,22 @@ class EMHarnessApp(App[None]):
+     def _format_status_bar(self) -> str:
+         mode = self.mode_manager.active_mode.metadata.name
+         mcp_count = self.mode_manager.mcp_manager.active_count
+-        mcp_tools_count = sum(
++        disabled_tools = set(self.mode_manager.active_mode.metadata.disabled_tools)
++        total_mcp_tools = sum(
+             len(tools) for tools in self.mode_manager.mcp_manager.server_tools.values()
+         )
+-        mcp_label = f"MCP: {mcp_count} ({mcp_tools_count}t)" if mcp_count > 0 else "MCP: 0"
++        enabled_mcp_tools = sum(
++            1
++            for srv_name, tools in self.mode_manager.mcp_manager.server_tools.items()
++            for td in tools
++            if td.name not in disabled_tools and f"{srv_name}__{td.name}" not in disabled_tools
++        )
++        if mcp_count <= 0:
++            mcp_label = "MCP: 0"
++        elif enabled_mcp_tools == total_mcp_tools:
++            mcp_label = f"MCP: {mcp_count} ({total_mcp_tools}t)"
++        else:
++            mcp_label = f"MCP: {mcp_count} ({enabled_mcp_tools}/{total_mcp_tools}t)"
+         used, window, is_est = self._current_chat_context()
+         ctx_short = format_chat_context_usage(used, window, estimated=is_est)
+         active_prof = self.settings.get_active_provider()
+@@ -749,8 +769,8 @@ class EMHarnessApp(App[None]):
+         self._set_thinking_banner(True, phase="Compacting conversation")
+         try:
+             await self._run_compaction(auto=False)
+-        except Exception as exc:
+-            self._append_notice(f"[compact] Failed: {sanitize_terminal_text(self.vault.redact(str(exc)))}", level="error")
++        except Exception:
++            pass
+         finally:
+             self._compacting = False
+             self._set_thinking_banner(False)
+@@ -1060,26 +1080,53 @@ class EMHarnessApp(App[None]):
+                 self._pending_approval_modal = None
+ 
+     async def _run_compaction(self, *, auto: bool) -> None:
++        activity_box = CompactionActivityBox(auto=auto)
++        self._append_chat_widget(activity_box, force_scroll=True)
++        self._set_banner_phase("Compacting · Analyzing conversation")
++        # Yield once so the animated compaction card mounts and renders immediately
++        await asyncio.sleep(0)
++
++        def _on_compact_progress(phase: str, detail: str) -> None:
++            activity_box.set_phase(phase, detail)
++            phase_title = {
++                "analyzing": "Compacting · Analyzing history",
++                "summarizing": "Compacting · Summarizing earlier turns",
++                "applying": "Compacting · Applying summary & freeing RAM",
++            }.get(phase, "Compacting conversation")
++            self._set_banner_phase(phase_title)
++
+         provider = None
+         try:
+             provider = self._create_llm_provider()
+         except Exception:
+             provider = None
+-        new_messages, result = await self.compactor.compact(
+-            provider=provider,
+-            system_prompt=self.mode_manager.compose_system_prompt(),
+-            messages=self.mode_manager.conversation,
+-            vault=self.vault,
+-            force=not auto,
+-            tools=self.mode_manager.get_available_tools(),
+-        )
++
++        try:
++            new_messages, result = await self.compactor.compact(
++                provider=provider,
++                system_prompt=self.mode_manager.compose_system_prompt(),
++                messages=self.mode_manager.conversation,
++                vault=self.vault,
++                force=not auto,
++                tools=self.mode_manager.get_available_tools(),
++                on_progress=_on_compact_progress,
++            )
++        except Exception as exc:
++            err_msg = sanitize_terminal_text(self.vault.redact(str(exc)))
++            activity_box.mark_failed(f"[compact] Failed: {err_msg}")
++            raise
++
+         if not result.compacted:
+             if not auto:
+-                self._append_notice(
+-                    "[compact] No conversation messages to compact yet.",
+-                    level="info",
+-                )
++                activity_box.mark_noop("[compact] No conversation messages to compact yet.")
++            elif activity_box.is_mounted:
++                try:
++                    await activity_box.remove()
++                except Exception:
++                    pass
+             return
++
++        activity_box.set_phase("applying", "Rewriting session history & unloading unused RAM...")
+         self.mode_manager.conversation = new_messages
+         if self.active_session_id and self.mode_manager.active_mode.metadata.name != "customization":
+             self.history_store.rewrite_session(
+@@ -1091,11 +1138,17 @@ class EMHarnessApp(App[None]):
+             mode_manager=self.mode_manager, messages=self.mode_manager.conversation
+         )
+         kind = "auto-compacted" if auto else "compacted"
+-        self._append_notice(
++        saved = max(0, result.tokens_before - result.tokens_after)
++        saved_pct = (
++            int(round((saved / result.tokens_before) * 100))
++            if result.tokens_before > 0 and saved > 0
++            else 0
++        )
++        saved_part = f"-{saved_pct}% saved, " if saved_pct > 0 else ""
++        activity_box.mark_complete(
+             f"[{kind}] Summarized {result.messages_compacted} earlier turn(s) "
+             f"({result.tokens_before:,} -> {result.tokens_after:,} tokens, "
+-            f"kept {result.messages_preserved} recent turn(s)).",
+-            level="info",
++            f"{saved_part}kept {result.messages_preserved} recent turn(s))."
+         )
+         self._refresh_status_bar()
+ 
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index 2d6a909..774ae14 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -39,6 +39,7 @@ from em_harness.tui.widgets import (
+ )
+ from em_harness.history.store import ChatHistoryStore
+ from em_harness.modes.models import MCPServerConfig, ModeMetadata, ModeResourceInventory
++from em_harness.modes.skill_loader import extract_skill_spec
+ from em_harness.security.approval import (
+     APPROVAL_POLICY_DESCRIPTIONS,
+     APPROVAL_POLICY_LABELS,
+@@ -994,6 +995,28 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+         margin-left: 1;
+         color: #e2e8f0;
+     }
++    .mcp-tool-row {
++        height: auto;
++        align-vertical: middle;
++        margin-left: 4;
++        margin-bottom: 0;
++        padding: 0 0;
++    }
++    .mcp-tool-label {
++        width: 1fr;
++        margin-left: 1;
++        color: #cbd5e1;
++    }
++    .skill-add-row {
++        height: auto;
++        margin-top: 0;
++        margin-bottom: 1;
++        align-vertical: middle;
++    }
++    .skill-add-row Input {
++        width: 1fr;
++        margin-right: 1;
++    }
+     .mini-btn {
+         min-width: 8;
+         margin-left: 1;
+@@ -1057,6 +1080,8 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+         self._mcp_switch_map: dict[str, str] = {}
+         self._skill_delete_map: dict[str, str] = {}
+         self._mcp_delete_map: dict[str, str] = {}
++        self._mcp_tool_switch_map: dict[str, str] = {}
++        self._mcp_server_tool_switches: dict[str, list[str]] = {}
+ 
+     def _refresh_modes_cache(self) -> None:
+         if self._mode_manager is not None:
+@@ -1161,6 +1186,8 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+         self._mcp_switch_map.clear()
+         self._skill_delete_map.clear()
+         self._mcp_delete_map.clear()
++        self._mcp_tool_switch_map.clear()
++        self._mcp_server_tool_switches.clear()
+ 
+         inv = self._get_inventory(self._selected_mode)
+         if inv is None:
+@@ -1194,12 +1221,18 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+             TextArea(inv.system_prompt, id="mode-prompt-input"),
+         ]
+ 
+-        # Tools toggle section
+-        widgets.append(Static(f"Tools ({len(inv.tools)} available — toggle ON/OFF):", classes="section-heading"))
+-        if not inv.tools:
+-            widgets.append(Static("No tools registered for this mode.", classes="mode-submeta"))
++        # Tools toggle section (built-in & custom tools; MCP server tools are listed under each MCP server)
++        non_mcp_tools = [t for t in inv.tools if not t[1].startswith("mcp:")]
++        widgets.append(
++            Static(
++                f"Tools ({len(non_mcp_tools)} built-in/custom — toggle ON/OFF):",
++                classes="section-heading",
++            )
++        )
++        if not non_mcp_tools:
++            widgets.append(Static("No built-in or custom tools registered for this mode.", classes="mode-submeta"))
+         else:
+-            for idx, (tool_name, source_tag, is_enabled) in enumerate(inv.tools):
++            for idx, (tool_name, source_tag, is_enabled) in enumerate(non_mcp_tools):
+                 sw_id = f"tool-sw--{idx}"
+                 self._tool_switch_map[sw_id] = (tool_name, source_tag)
+                 widgets.append(
+@@ -1214,8 +1247,18 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                     )
+                 )
+ 
+-        # Skills toggle + add section
+-        widgets.append(Static(f"Skills ({len(inv.skills)} configured — toggle ON/OFF):", classes="section-heading"))
++        # Skills toggle + Agent Skills (SKILL.md) add section
++        bundle = (
++            self._mode_manager.load_mode(self._selected_mode)
++            if self._mode_manager is not None
++            else None
++        )
++        widgets.append(
++            Static(
++                f"Skills ({len(inv.skills)} configured — Agent Skills SKILL.md standard):",
++                classes="section-heading",
++            )
++        )
+         if not inv.skills:
+             widgets.append(Static("No skills added yet for this mode.", classes="mode-submeta"))
+         else:
+@@ -1224,47 +1267,100 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 del_id = f"del-skill--{idx}"
+                 self._skill_switch_map[sw_id] = skill_name
+                 self._skill_delete_map[del_id] = skill_name
++                skill_detail = sanitize_terminal_text(skill_name)
++                if bundle is not None and skill_name in bundle.skills:
++                    spec = extract_skill_spec(skill_name, bundle.skills[skill_name])
++                    desc_preview = sanitize_terminal_text(spec.description)
++                    if len(desc_preview) > 58:
++                        desc_preview = desc_preview[:55].rstrip() + "..."
++                    line_note = (
++                        f"{spec.line_count}L (>500 rec)"
++                        if spec.line_count > 500
++                        else f"{spec.line_count}L"
++                    )
++                    skill_detail = f"{sanitize_terminal_text(skill_name)}  [{line_note}] — {desc_preview}"
+                 widgets.append(
+                     Horizontal(
+                         Switch(value=is_enabled, id=sw_id),
+-                        Static(sanitize_terminal_text(skill_name), classes="toggle-label", markup=False),
++                        Static(skill_detail, classes="toggle-label", markup=False),
+                         Button("Del", id=del_id, variant="error", classes="mini-btn"),
+                         classes="toggle-row",
+                     )
+                 )
+         if self._mode_manager is not None:
++            widgets.append(
++                Static(
++                    "Best practices: kebab-case name, trigger-focused description (what & when to use), "
++                    "SKILL.md <=500 lines, progressive disclosure via read_skill.",
++                    classes="mode-submeta",
++                    markup=False,
++                )
++            )
+             widgets.append(
+                 Horizontal(
+                     Input(
+-                        placeholder="Skill name (optional for URL/dir)",
++                        placeholder="Skill name (kebab-case, optional for URL/dir)",
+                         id="new-skill-name",
+                     ),
+                     Input(
+-                        placeholder="Markdown text, http(s):// URL, or skill dir/file path",
++                        placeholder="Description: what it does & when to use it (optional if in SKILL.md)",
++                        id="new-skill-desc",
++                    ),
++                    classes="inline-add-row",
++                )
++            )
++            widgets.append(
++                Horizontal(
++                    Input(
++                        placeholder="SKILL.md Markdown, GitHub/http(s):// URL, or local skill dir/file path",
+                         id="new-skill-body",
+                     ),
+                     Button("+ Add Skill", id="btn-add-skill", variant="default"),
+-                    classes="inline-add-row",
++                    classes="skill-add-row",
+                 )
+             )
+ 
+-        # JSON is editable as a complete server set. The per-server form remains
+-        # available for users who prefer it.
+-        if self._mode_manager is not None:
+-            bundle = self._mode_manager.load_mode(self._selected_mode)
+-            entries = {name: cfg.model_dump(mode="json", exclude_defaults=True, exclude_none=True)
+-                       for name, cfg in bundle.mcp_servers.items()}
+-            widgets.append(Static("Edit MCP servers as JSON (save replaces this mode's server list):", classes="section-heading"))
+-            widgets.append(TextArea(json.dumps({"mcpServers": entries}, indent=2, ensure_ascii=False), id="mcp-json-input"))
+-            widgets.append(Static('Example: {"mcpServers": {"memory": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"]}}}', markup=False, classes="mode-submeta"))
++        # MCP servers JSON configuration (single source of truth)
++        if self._mode_manager is not None and bundle is not None:
++            entries = {
++                name: cfg.model_dump(mode="json", exclude_defaults=True, exclude_none=True)
++                for name, cfg in bundle.mcp_servers.items()
++            }
++            widgets.append(
++                Static(
++                    "MCP Servers Configuration (mcpServers.json — save replaces this mode's server list):",
++                    classes="section-heading",
++                )
++            )
++            widgets.append(
++                TextArea(
++                    json.dumps({"mcpServers": entries}, indent=2, ensure_ascii=False),
++                    id="mcp-json-input",
++                )
++            )
++            widgets.append(
++                Static(
++                    'Example: {"mcpServers": {"memory": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"]}}}',
++                    markup=False,
++                    classes="mode-submeta",
++                )
++            )
+             widgets.append(Button("Save MCP JSON", id="btn-save-mcp-json"))
+ 
+-        # MCP servers toggle + add section
++        # Loaded MCP servers & per-tool ON/OFF toggles
+         widgets.append(
+-            Static(f"MCP Servers ({len(inv.mcp_servers)} configured — toggle ON/OFF):", classes="section-heading")
++            Static(
++                f"MCP Servers & Tools ({len(inv.mcp_servers)} configured — toggle servers & individual tools ON/OFF):",
++                classes="section-heading",
++            )
+         )
+         if not inv.mcp_servers:
+-            widgets.append(Static("No MCP servers configured for this mode.", classes="mode-submeta"))
++            widgets.append(
++                Static(
++                    "No MCP servers configured. Add entries to mcpServers JSON above and click Save MCP JSON.",
++                    classes="mode-submeta",
++                )
++            )
+         else:
+             for idx, mcp_entry in enumerate(inv.mcp_servers):
+                 if len(mcp_entry) >= 4:
+@@ -1276,21 +1372,23 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 del_id = f"del-mcp--{idx}"
+                 self._mcp_switch_map[sw_id] = srv_name
+                 self._mcp_delete_map[del_id] = srv_name
+-                tools_note = (
+-                    f"  · {len(srv_tools)} tool(s): {', '.join(srv_tools)}"
+-                    if srv_tools
++                server_tool_entries = inv.mcp_server_tools.get(srv_name, [])
++                tool_count = len(server_tool_entries) or len(srv_tools)
++                enabled_tool_count = (
++                    sum(1 for _tn, _td, ton in server_tool_entries if ton)
++                    if server_tool_entries
++                    else tool_count
++                )
++                tools_badge = (
++                    f"  · {enabled_tool_count}/{tool_count} tool(s) ON"
++                    if tool_count > 0
+                     else ""
+                 )
+-                if self._mode_manager is not None and self._selected_mode == self._active_name:
+-                    status = self._mode_manager.mcp_manager.server_statuses.get(srv_name)
+-                    if status and status.error:
+-                        error = self._mode_manager.vault.redact(status.error)
+-                        widgets.append(Static(f"{sanitize_terminal_text(srv_name)}: {sanitize_terminal_text(error)}", classes="mode-submeta", markup=False))
+                 widgets.append(
+                     Horizontal(
+                         Switch(value=is_enabled, id=sw_id),
+                         Static(
+-                            f"{sanitize_terminal_text(srv_name)}  [{sanitize_terminal_text(summary[:44])}]{sanitize_terminal_text(tools_note)}",
++                            f"{sanitize_terminal_text(srv_name)}  [{sanitize_terminal_text(summary[:44])}]{sanitize_terminal_text(tools_badge)}",
+                             classes="toggle-label",
+                             markup=False,
+                         ),
+@@ -1298,16 +1396,63 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                         classes="toggle-row",
+                     )
+                 )
+-        if self._mode_manager is not None:
+-            widgets.append(
+-                Horizontal(
+-                    Input(placeholder="Server name (e.g. mem)", id="new-mcp-name"),
+-                    Input(placeholder="Command (e.g. npx) or http(s):// URL", id="new-mcp-cmd"),
+-                    Input(placeholder="Args (e.g. -y @modelcontextprotocol/server-memory)", id="new-mcp-args"),
+-                    Button("+ Add MCP", id="btn-add-mcp", variant="default"),
+-                    classes="inline-add-row",
+-                )
+-            )
++                if self._mode_manager is not None and self._selected_mode == self._active_name:
++                    status = self._mode_manager.mcp_manager.server_statuses.get(srv_name)
++                    if status and status.error:
++                        error = self._mode_manager.vault.redact(status.error)
++                        widgets.append(
++                            Static(
++                                f"  └ Error: {sanitize_terminal_text(error)}",
++                                classes="mode-submeta",
++                                markup=False,
++                            )
++                        )
++                if server_tool_entries:
++                    tool_sw_ids: list[str] = []
++                    for tidx, (t_name, t_desc, t_enabled) in enumerate(server_tool_entries):
++                        tsw_id = f"mcp-tool-sw--{idx}--{tidx}"
++                        self._mcp_tool_switch_map[tsw_id] = t_name
++                        tool_sw_ids.append(tsw_id)
++                        short_desc = sanitize_terminal_text(t_desc)
++                        if len(short_desc) > 54:
++                            short_desc = short_desc[:51].rstrip() + "..."
++                        desc_part = f" — {short_desc}" if short_desc else ""
++                        widgets.append(
++                            Horizontal(
++                                Switch(value=t_enabled, id=tsw_id, disabled=not is_enabled),
++                                Static(
++                                    f"└ {sanitize_terminal_text(t_name)}{desc_part}",
++                                    classes="mcp-tool-label",
++                                    markup=False,
++                                ),
++                                classes="mcp-tool-row",
++                            )
++                        )
++                    self._mcp_server_tool_switches[srv_name] = tool_sw_ids
++                elif not is_enabled:
++                    widgets.append(
++                        Static(
++                            "  └ Server disabled — toggle ON and save to load tools.",
++                            classes="mode-submeta",
++                            markup=False,
++                        )
++                    )
++                elif self._selected_mode != self._active_name:
++                    widgets.append(
++                        Static(
++                            "  └ Switch to this mode to load server and toggle its tools.",
++                            classes="mode-submeta",
++                            markup=False,
++                        )
++                    )
++                else:
++                    widgets.append(
++                        Static(
++                            "  └ No tools discovered from this server.",
++                            classes="mode-submeta",
++                            markup=False,
++                        )
++                    )
+ 
+         return widgets
+ 
+@@ -1419,6 +1564,13 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 if not is_on:
+                     disabled_tools.append(tool_name)
+ 
++        for sw_id, mcp_tool_name in self._mcp_tool_switch_map.items():
++            try:
++                if not bool(self.query_one(f"#{sw_id}", Switch).value):
++                    disabled_tools.append(mcp_tool_name)
++            except NoMatches:
++                continue
++
+         disabled_skills: list[str] = []
+         for sw_id, skill_name in self._skill_switch_map.items():
+             try:
+@@ -1462,6 +1614,16 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+         else:
+             self.dismiss(None)
+ 
++    def on_switch_changed(self, event: Switch.Changed) -> None:
++        sw_id = event.switch.id or ""
++        if sw_id in self._mcp_switch_map:
++            srv_name = self._mcp_switch_map[sw_id]
++            for child_sw_id in self._mcp_server_tool_switches.get(srv_name, []):
++                try:
++                    self.query_one(f"#{child_sw_id}", Switch).disabled = not bool(event.value)
++                except NoMatches:
++                    continue
++
+     async def on_button_pressed(self, event: Button.Pressed) -> None:
+         bid = event.button.id or ""
+         if bid == "close":
+@@ -1586,24 +1748,41 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+ 
+         if bid == "btn-add-skill" and self._mode_manager is not None:
+             skill_name = self.query_one("#new-skill-name", Input).value.strip()
++            skill_desc = ""
++            try:
++                skill_desc = self.query_one("#new-skill-desc", Input).value.strip()
++            except NoMatches:
++                skill_desc = ""
+             skill_body = self.query_one("#new-skill-body", Input).value.strip()
+             try:
+-                self._set_status("Resolving skill...")
++                self._set_status("Resolving & validating SKILL.md...")
+                 if hasattr(self._mode_manager, "add_mode_skill_from_input"):
+                     saved_name, source_kind = await self._mode_manager.add_mode_skill_from_input(
+                         self._selected_mode,
+                         skill_name,
+                         skill_body,
++                        description=skill_desc,
+                     )
+                 else:
+-                    self._mode_manager.add_mode_skill(self._selected_mode, skill_name, skill_body)
++                    self._mode_manager.add_mode_skill(
++                        self._selected_mode, skill_name, skill_body, description=skill_desc
++                    )
+                     saved_name, source_kind = skill_name, "inline"
+                 self._changed = True
+                 if self._selected_mode == self._active_name:
+                     self._active_mode_modified = True
++                advisory = ""
++                try:
++                    updated_bundle = self._mode_manager.load_mode(self._selected_mode)
++                    if saved_name in updated_bundle.skills:
++                        spec = extract_skill_spec(saved_name, updated_bundle.skills[saved_name])
++                        if spec.warnings:
++                            advisory = f" Note: {spec.warnings[0]}"
++                except Exception:
++                    advisory = ""
+                 await self._rebuild_panes()
+                 self._set_status(
+-                    f"Added skill '{saved_name}' ({source_kind}) to '{self._selected_mode}'."
++                    f"Added skill '{saved_name}' ({source_kind}) to '{self._selected_mode}'.{advisory}"
+                 )
+             except Exception as exc:
+                 self._set_status(f"Error adding skill: {exc}")
+@@ -1637,54 +1816,6 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 self._set_status(f"Error saving MCP JSON: {exc}")
+             return
+ 
+-        if bid == "btn-add-mcp" and self._mode_manager is not None:
+-            srv_name = self.query_one("#new-mcp-name", Input).value.strip()
+-            cmd_or_url = self.query_one("#new-mcp-cmd", Input).value.strip()
+-            raw_args = self.query_one("#new-mcp-args", Input).value.strip()
+-            try:
+-                if not cmd_or_url:
+-                    raise ValueError("Enter a command (e.g. npx) or http(s):// URL for the MCP server.")
+-                if cmd_or_url.lower().startswith(("http://", "https://")):
+-                    if raw_args:
+-                        from em_harness.mcp.client import parse_mcp_cli_args
+-
+-                        tokens = parse_mcp_cli_args(raw_args)
+-                        if tokens and not tokens[0].startswith("-"):
+-                            cfg = MCPServerConfig(transport="stdio", command=tokens[0], args=tokens[1:])
+-                        else:
+-                            raise ValueError(
+-                                "HTTP MCP servers do not take CLI args. For stdio MCP servers, put the "
+-                                "executable (e.g. 'npx') in Command and flags in Args."
+-                            )
+-                    else:
+-                        cfg = MCPServerConfig(transport="http", url=cmd_or_url)
+-                else:
+-                    from em_harness.mcp.client import parse_mcp_cli_args
+-
+-                    cmd_parts = parse_mcp_cli_args(cmd_or_url) if " " in cmd_or_url else [cmd_or_url]
+-                    args_list = cmd_parts[1:] + (parse_mcp_cli_args(raw_args) if raw_args else [])
+-                    cfg = MCPServerConfig(transport="stdio", command=cmd_parts[0], args=args_list)
+-                self._mode_manager.add_mode_mcp_server(self._selected_mode, srv_name, cfg)
+-                self._changed = True
+-                status_msg = f"Added MCP server '{srv_name}' to '{self._selected_mode}'."
+-                if self._selected_mode == self._active_name:
+-                    self._active_mode_modified = True
+-                    self._set_status(f"Starting MCP server '{srv_name}' and discovering tools...")
+-                    await self._mode_manager.reload_active_mode()
+-                    st = self._mode_manager.mcp_manager.server_statuses.get(srv_name)
+-                    if st is not None and st.active and st.tool_names:
+-                        status_msg = (
+-                            f"Loaded MCP '{srv_name}' ({len(st.tool_names)} tool(s): "
+-                            f"{', '.join(st.tool_names)})."
+-                        )
+-                    elif st is not None and not st.active and st.error:
+-                        status_msg = f"Added MCP '{srv_name}' (startup error: {st.error})"
+-                await self._rebuild_panes()
+-                self._set_status(status_msg)
+-            except Exception as exc:
+-                self._set_status(f"Error adding MCP server: {exc}")
+-            return
+-
+         if bid in self._mcp_delete_map and self._mode_manager is not None:
+             srv_name = self._mcp_delete_map[bid]
+             try:
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index fe1ce5b..8b36120 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -14,15 +14,34 @@ from textual import events
+ from textual.actions import SkipAction
+ from textual.app import ComposeResult
+ from textual.binding import Binding
+-from textual.containers import Vertical, VerticalScroll
++from textual.containers import Horizontal, Vertical, VerticalScroll
+ from textual.message import Message as TextualMessage
+-from textual.widgets import Input, Static, TextArea
++from textual.widgets import Button, Input, Static, TextArea
+ 
+ from em_harness.security.sanitizer import sanitize_terminal_text
+ 
+ NoticeLevel = Literal["info", "tool", "success", "warning", "error"]
+ 
+ 
++def copy_text_to_clipboard(widget: Any, text: str) -> bool:
++    """Copy ``text`` to both the OS clipboard and Textual's terminal clipboard (OSC 52)."""
++    if not text:
++        return False
++    wrote_os = False
++    try:
++        wrote_os = write_system_clipboard(text)
++    except Exception:
++        wrote_os = False
++    app = getattr(widget, "app", None)
++    if app is not None:
++        try:
++            app.copy_to_clipboard(text)
++            return True
++        except Exception:
++            pass
++    return wrote_os
++
++
+ def build_markdown_renderable(
+     text: str,
+     *,
+@@ -103,7 +122,14 @@ class ChatScroll(VerticalScroll):
+ 
+ 
+ class MarkdownMessageBox(Vertical):
+-    """Base bordered Markdown message box supporting instant and throttled live streaming."""
++    """Base bordered Markdown message box supporting live streaming and one-click/keyboard copy."""
++
++    can_focus = True
++
++    BINDINGS = [
++        Binding("ctrl+c,super+c,ctrl+insert", "copy_message", "Copy", show=False),
++        Binding("y", "copy_message", "Copy", show=False),
++    ]
+ 
+     DEFAULT_CSS = """
+     MarkdownMessageBox {
+@@ -113,12 +139,52 @@ class MarkdownMessageBox(Vertical):
+         border-title-align: left;
+         border-subtitle-align: right;
+     }
++    MarkdownMessageBox:focus {
++        border-subtitle-style: bold;
++    }
++    MarkdownMessageBox .msg-toolbar {
++        height: auto;
++        width: 100%;
++        align-horizontal: right;
++        margin-bottom: 0;
++        padding: 0;
++    }
++    MarkdownMessageBox .msg-copy-btn,
++    MarkdownMessageBox .msg-select-btn {
++        height: 1;
++        min-height: 1;
++        min-width: 7;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        background: #1e293b;
++        color: #cbd5e1;
++    }
++    MarkdownMessageBox .msg-copy-btn:hover,
++    MarkdownMessageBox .msg-select-btn:hover {
++        background: #334155;
++        color: #f8fafc;
++    }
++    MarkdownMessageBox .msg-copy-btn.copied {
++        background: #166534;
++        color: #dcfce7;
++    }
+     MarkdownMessageBox .msg-body {
+         height: auto;
+         width: 100%;
+         padding: 0;
+         background: transparent;
+     }
++    MarkdownMessageBox .msg-raw-view {
++        height: auto;
++        min-height: 3;
++        max-height: 14;
++        width: 100%;
++        margin-top: 1;
++        border: round #334155;
++        background: #0b1120;
++        color: #e2e8f0;
++    }
+     MarkdownMessageBox .msg-stats {
+         height: auto;
+         width: 100%;
+@@ -158,6 +224,10 @@ class MarkdownMessageBox(Vertical):
+         self._pending_render = False
+         self._body_widget: Static | None = None
+         self._stats_widget: Static | None = None
++        self._copy_btn: Button | None = None
++        self._select_btn: Button | None = None
++        self._raw_view: ClipboardTextArea | None = None
++        self._raw_view_open = False
+         self.border_title = self._format_title()
+         if subtitle:
+             self.border_subtitle = sanitize_terminal_text(subtitle)
+@@ -167,6 +237,11 @@ class MarkdownMessageBox(Vertical):
+         """Current sanitized Markdown source rendered inside this box."""
+         return self._raw_text
+ 
++    @property
++    def copyable_text(self) -> str:
++        """Plain/Markdown text copied when the user clicks Copy or presses Ctrl+C."""
++        return self._raw_text
++
+     @property
+     def stats_text(self) -> str:
+         """Current sanitized telemetry footer rendered beneath this message."""
+@@ -176,12 +251,21 @@ class MarkdownMessageBox(Vertical):
+     def is_streaming(self) -> bool:
+         return self._streaming
+ 
++    @property
++    def is_select_view_open(self) -> bool:
++        return self._raw_view_open
++
+     def _format_title(self) -> str:
+         if self._streaming:
+             return f" {self._base_title} · streaming... "
+         return f" {self._base_title} "
+ 
+     def compose(self) -> ComposeResult:
++        with Horizontal(classes="msg-toolbar"):
++            self._select_btn = Button("Select", classes="msg-select-btn")
++            self._copy_btn = Button("Copy", classes="msg-copy-btn")
++            yield self._select_btn
++            yield self._copy_btn
+         self._body_widget = Static(
+             build_markdown_renderable(self._raw_text, placeholder=self._placeholder),
+             classes="msg-body",
+@@ -198,6 +282,65 @@ class MarkdownMessageBox(Vertical):
+     def on_mount(self) -> None:
+         self._render_now()
+ 
++    def _flash_copied(self) -> None:
++        if self._copy_btn is None or not self._copy_btn.is_mounted:
++            return
++        self._copy_btn.label = "Copied ✓"
++        self._copy_btn.add_class("copied")
++
++        def _restore() -> None:
++            if self._copy_btn is not None and self._copy_btn.is_mounted:
++                self._copy_btn.label = "Copy"
++                self._copy_btn.remove_class("copied")
++
++        try:
++            self.set_timer(1.5, _restore)
++        except Exception:
++            pass
++
++    def action_copy_message(self) -> bool:
++        """Copy this message box's full text to OS and terminal clipboards."""
++        copied = copy_text_to_clipboard(self, self.copyable_text)
++        if copied:
++            self._flash_copied()
++        return copied
++
++    async def toggle_select_view(self) -> bool:
++        """Toggle an inline read-only selectable TextArea for partial text copying."""
++        if self._raw_view_open:
++            self._raw_view_open = False
++            if self._raw_view is not None and self._raw_view.is_mounted:
++                await self._raw_view.remove()
++            self._raw_view = None
++            if self._select_btn is not None and self._select_btn.is_mounted:
++                self._select_btn.label = "Select"
++            return False
++
++        self._raw_view_open = True
++        ta = ClipboardTextArea(self._raw_text, read_only=True, classes="msg-raw-view")
++        self._raw_view = ta
++        if self._stats_widget is not None and self._stats_widget.is_mounted:
++            await self.mount(ta, before=self._stats_widget)
++        else:
++            await self.mount(ta)
++        if self._select_btn is not None and self._select_btn.is_mounted:
++            self._select_btn.label = "Hide"
++        try:
++            ta.focus()
++        except Exception:
++            pass
++        return True
++
++    async def on_button_pressed(self, event: Button.Pressed) -> None:
++        if event.button is self._copy_btn or event.button.has_class("msg-copy-btn"):
++            event.stop()
++            self.action_copy_message()
++            return
++        if event.button is self._select_btn or event.button.has_class("msg-select-btn"):
++            event.stop()
++            await self.toggle_select_view()
++            return
++
+     def _render_now(self) -> None:
+         self._pending_render = False
+         self._last_render_at = time.monotonic()
+@@ -205,6 +348,11 @@ class MarkdownMessageBox(Vertical):
+             self._body_widget.update(
+                 build_markdown_renderable(self._raw_text, placeholder=self._placeholder)
+             )
++            if self._raw_view is not None and self._raw_view.is_mounted:
++                try:
++                    self._raw_view.load_text(self._raw_text)
++                except Exception:
++                    pass
+             parent = self.parent
+             if isinstance(parent, ChatScroll):
+                 parent.schedule_follow_scroll()
+@@ -361,9 +509,10 @@ class AssistantResponseBox(MarkdownMessageBox):
+         stats: str = "",
+         **kwargs: Any,
+     ) -> None:
++        self._mode_name = sanitize_terminal_text(mode_name)
+         super().__init__(
+             text,
+-            title=f"Assistant ({mode_name})",
++            title="Assistant",
+             subtitle=subtitle,
+             stats=stats,
+             placeholder="_Generating response..._",
+@@ -372,18 +521,26 @@ class AssistantResponseBox(MarkdownMessageBox):
+         )
+ 
+ 
+-class SystemNoticeBox(Static):
+-    """Compact sanitized status/tool notice rendered cleanly between message boxes."""
++class SystemNoticeBox(Horizontal):
++    """Compact sanitized status/tool notice rendered cleanly between message boxes with Copy support."""
++
++    can_focus = True
++
++    BINDINGS = [
++        Binding("ctrl+c,super+c,ctrl+insert", "copy_message", "Copy", show=False),
++        Binding("y", "copy_message", "Copy", show=False),
++    ]
+ 
+     DEFAULT_CSS = """
+     SystemNoticeBox {
+         height: auto;
+-        padding: 0 2;
++        padding: 0 1 0 2;
+         margin: 0 2 1 0;
+         color: #94a3b8;
+         background: #0e1628;
+         border: none;
+         border-left: heavy #334155;
++        align-vertical: middle;
+     }
+     SystemNoticeBox.notice-info {
+         color: #93c5fd;
+@@ -410,6 +567,29 @@ class SystemNoticeBox(Static):
+         background: #220f14;
+         border-left: heavy #ef4444;
+     }
++    SystemNoticeBox .notice-body {
++        width: 1fr;
++        height: auto;
++        background: transparent;
++    }
++    SystemNoticeBox .notice-copy-btn {
++        height: 1;
++        min-height: 1;
++        min-width: 7;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        background: #1e293b;
++        color: #cbd5e1;
++    }
++    SystemNoticeBox .notice-copy-btn:hover {
++        background: #334155;
++        color: #f8fafc;
++    }
++    SystemNoticeBox .notice-copy-btn.copied {
++        background: #166534;
++        color: #dcfce7;
++    }
+     """
+ 
+     def __init__(
+@@ -420,25 +600,253 @@ class SystemNoticeBox(Static):
+         **kwargs: Any,
+     ) -> None:
+         safe = sanitize_terminal_text(message)
+-        super().__init__(safe, markup=False, classes=f"notice-{level}", **kwargs)
++        extra_classes = kwargs.pop("classes", "")
++        combined_classes = f"notice-{level} {extra_classes}".strip()
++        super().__init__(classes=combined_classes, **kwargs)
+         self.notice_text = safe
+         self.notice_level = level
++        self._body_widget: Static | None = None
++        self._copy_btn: Button | None = None
++
++    @property
++    def copyable_text(self) -> str:
++        return self.notice_text
++
++    def compose(self) -> ComposeResult:
++        self._body_widget = Static(self.notice_text, markup=False, classes="notice-body")
++        self._copy_btn = Button("Copy", classes="notice-copy-btn")
++        yield self._body_widget
++        yield self._copy_btn
++
++    def update_notice(self, message: str, *, level: NoticeLevel | None = None) -> None:
++        safe = sanitize_terminal_text(message)
++        self.notice_text = safe
++        if level is not None and level != self.notice_level:
++            self.remove_class(f"notice-{self.notice_level}")
++            self.notice_level = level
++            self.add_class(f"notice-{level}")
++        if self._body_widget is not None and self._body_widget.is_mounted:
++            self._body_widget.update(safe)
++
++    def _flash_copied(self) -> None:
++        if self._copy_btn is None or not self._copy_btn.is_mounted:
++            return
++        self._copy_btn.label = "Copied ✓"
++        self._copy_btn.add_class("copied")
++
++        def _restore() -> None:
++            if self._copy_btn is not None and self._copy_btn.is_mounted:
++                self._copy_btn.label = "Copy"
++                self._copy_btn.remove_class("copied")
++
++        try:
++            self.set_timer(1.5, _restore)
++        except Exception:
++            pass
++
++    def action_copy_message(self) -> bool:
++        copied = copy_text_to_clipboard(self, self.copyable_text)
++        if copied:
++            self._flash_copied()
++        return copied
++
++    def on_button_pressed(self, event: Button.Pressed) -> None:
++        if event.button is self._copy_btn or event.button.has_class("notice-copy-btn"):
++            event.stop()
++            self.action_copy_message()
+ 
+ 
+ SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+ 
+ 
+-class ToolActivityBox(Static):
+-    """Lightweight animated indicator shown while the model prepares or runs tool calls."""
++class CompactionActivityBox(SystemNoticeBox):
++    """Animated in-chat compaction indicator showing live spinner, progress bar, and phases."""
++
++    DEFAULT_CSS = """
++    CompactionActivityBox {
++        height: auto;
++        padding: 0 1 0 2;
++        margin: 0 2 1 0;
++        color: #bae6fd;
++        background: #0c1d33;
++        border: round #38bdf8;
++        align-vertical: middle;
++    }
++    CompactionActivityBox.compact-done {
++        color: #86efac;
++        background: #0b1f16;
++        border: solid #166534;
++    }
++    CompactionActivityBox.compact-error {
++        color: #fca5a5;
++        background: #220f14;
++        border: solid #b91c1c;
++    }
++    """
++
++    _PHASE_PROGRESS: dict[str, tuple[int, str]] = {
++        "analyzing": (25, "Analyzing conversation history"),
++        "summarizing": (60, "Summarizing earlier turns"),
++        "applying": (90, "Applying compacted context & freeing RAM"),
++        "done": (100, "Compaction complete"),
++        "noop": (100, "No messages to compact"),
++        "error": (100, "Compaction failed"),
++    }
++
++    def __init__(
++        self,
++        *,
++        auto: bool = False,
++        tick_interval: float = 0.10,
++        **kwargs: Any,
++    ) -> None:
++        self._auto = auto
++        self._phase: str = "analyzing"
++        self._detail: str = "Scanning conversation turns..."
++        self._step_history: list[str] = ["analyzing"]
++        self._started_at: float = time.monotonic()
++        self._tick_interval: float = max(0.05, tick_interval)
++        self._frame_idx: int = 0
++        self._timer: Any | None = None
++        self._final_message: str = ""
++        super().__init__(self._render_line(), level="info", **kwargs)
++
++    @property
++    def phase(self) -> str:
++        return self._phase
++
++    @property
++    def step_history(self) -> list[str]:
++        return list(self._step_history)
++
++    @property
++    def is_animating(self) -> bool:
++        return self._timer is not None and self._phase in ("analyzing", "summarizing", "applying")
++
++    def _animated_bar(self, width: int = 12) -> str:
++        pct, _ = self._PHASE_PROGRESS.get(self._phase, (50, "Compacting"))
++        if self._phase in ("done", "noop"):
++            return "█" * width
++        if self._phase == "error":
++            return "✕" * width
++        base_fill = max(1, min(width - 1, int(round((pct / 100.0) * width))))
++        pulse_pos = self._frame_idx % width
++        chars: list[str] = []
++        for idx in range(width):
++            if idx < base_fill:
++                chars.append("▓" if idx == pulse_pos else "█")
++            elif idx == pulse_pos:
++                chars.append("▒")
++            else:
++                chars.append("░")
++        return "".join(chars)
++
++    def _render_line(self) -> str:
++        if self._phase in ("done", "noop", "error") and self._final_message:
++            return self._final_message
++        elapsed = max(0.0, time.monotonic() - self._started_at)
++        frame = SPINNER_FRAMES[self._frame_idx % len(SPINNER_FRAMES)]
++        pct, default_label = self._PHASE_PROGRESS.get(self._phase, (50, "Compacting context"))
++        bar = self._animated_bar()
++        prefix = "Auto-compacting" if self._auto else "Compacting"
++        detail = self._detail or default_label
++        return f"{frame} {prefix} [{bar}] {pct}% · {detail} ({elapsed:.1f}s)"
++
++    def on_mount(self) -> None:
++        if self._phase in ("analyzing", "summarizing", "applying"):
++            self._start_timer(force=True)
++        self.update_notice(self._render_line())
++
++    def on_unmount(self) -> None:
++        self._stop_timer()
++
++    def _start_timer(self, *, force: bool = False) -> None:
++        if self._timer is not None:
++            return
++        if not (force or self.is_mounted or self.is_running):
++            return
++        try:
++            self._timer = self.set_interval(self._tick_interval, self._advance_frame)
++        except Exception:
++            self._timer = None
++
++    def _stop_timer(self) -> None:
++        if self._timer is not None:
++            self._timer.stop()
++            self._timer = None
++
++    def _advance_frame(self) -> None:
++        if self._phase not in ("analyzing", "summarizing", "applying"):
++            self._stop_timer()
++            return
++        self._frame_idx = (self._frame_idx + 1) % len(SPINNER_FRAMES)
++        if self.is_mounted or self.is_running:
++            try:
++                self.update_notice(self._render_line())
++            except Exception:
++                pass
++
++    def set_phase(self, phase: str, detail: str = "") -> None:
++        clean_phase = sanitize_terminal_text(phase).strip().lower() or "summarizing"
++        self._phase = clean_phase
++        if clean_phase not in self._step_history:
++            self._step_history.append(clean_phase)
++        if detail:
++            self._detail = sanitize_terminal_text(detail).strip()
++        if clean_phase in ("analyzing", "summarizing", "applying"):
++            self._start_timer(force=True)
++        self.update_notice(self._render_line())
++
++    def mark_complete(self, summary: str) -> None:
++        self._stop_timer()
++        self._phase = "done"
++        if "done" not in self._step_history:
++            self._step_history.append("done")
++        elapsed = max(0.0, time.monotonic() - self._started_at)
++        self._final_message = f"✓ {sanitize_terminal_text(summary)} ({elapsed:.1f}s)"
++        self.remove_class("compact-error")
++        self.add_class("compact-done")
++        self.update_notice(self._final_message, level="success")
++
++    def mark_noop(self, message: str) -> None:
++        self._stop_timer()
++        self._phase = "noop"
++        if "noop" not in self._step_history:
++            self._step_history.append("noop")
++        self._final_message = sanitize_terminal_text(message)
++        self.remove_class("compact-done", "compact-error")
++        self.update_notice(self._final_message, level="info")
++
++    def mark_failed(self, error_message: str) -> None:
++        self._stop_timer()
++        self._phase = "error"
++        if "error" not in self._step_history:
++            self._step_history.append("error")
++        self._final_message = f"✗ {sanitize_terminal_text(error_message)}"
++        self.remove_class("compact-done")
++        self.add_class("compact-error")
++        self.update_notice(self._final_message, level="error")
++
++
++class ToolActivityBox(Horizontal):
++    """Lightweight animated indicator shown while the model prepares or runs tool calls (copyable)."""
++
++    can_focus = True
++
++    BINDINGS = [
++        Binding("ctrl+c,super+c,ctrl+insert", "copy_message", "Copy", show=False),
++        Binding("y", "copy_message", "Copy", show=False),
++    ]
+ 
+     DEFAULT_CSS = """
+     ToolActivityBox {
+         height: auto;
+-        padding: 0 2;
++        padding: 0 1 0 2;
+         margin: 0 2 1 0;
+         color: #fde68a;
+         background: #1c1917;
+         border: round #d97706;
++        align-vertical: middle;
+     }
+     ToolActivityBox.phase-running {
+         color: #bae6fd;
+@@ -455,6 +863,29 @@ class ToolActivityBox(Static):
+         background: #0b1f16;
+         border: solid #166534;
+     }
++    ToolActivityBox .activity-body {
++        width: 1fr;
++        height: auto;
++        background: transparent;
++    }
++    ToolActivityBox .activity-copy-btn {
++        height: 1;
++        min-height: 1;
++        min-width: 7;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        background: #1e293b;
++        color: #cbd5e1;
++    }
++    ToolActivityBox .activity-copy-btn:hover {
++        background: #334155;
++        color: #f8fafc;
++    }
++    ToolActivityBox .activity-copy-btn.copied {
++        background: #166534;
++        color: #dcfce7;
++    }
+     """
+ 
+     def __init__(
+@@ -475,7 +906,9 @@ class ToolActivityBox(Static):
+         self._frame_idx: int = 0
+         self._timer: Any | None = None
+         self._final_message: str = ""
+-        super().__init__(self._render_line(), markup=False, **kwargs)
++        self._body_widget: Static | None = None
++        self._copy_btn: Button | None = None
++        super().__init__(**kwargs)
+         self._sync_phase_classes()
+ 
+     @property
+@@ -494,6 +927,47 @@ class ToolActivityBox(Static):
+     def arg_chars(self) -> int:
+         return self._arg_chars
+ 
++    @property
++    def copyable_text(self) -> str:
++        return self._render_line()
++
++    def compose(self) -> ComposeResult:
++        self._body_widget = Static(self._render_line(), markup=False, classes="activity-body")
++        self._copy_btn = Button("Copy", classes="activity-copy-btn")
++        yield self._body_widget
++        yield self._copy_btn
++
++    def _update_body(self, text: str) -> None:
++        if self._body_widget is not None and self._body_widget.is_mounted:
++            self._body_widget.update(text)
++
++    def _flash_copied(self) -> None:
++        if self._copy_btn is None or not self._copy_btn.is_mounted:
++            return
++        self._copy_btn.label = "Copied ✓"
++        self._copy_btn.add_class("copied")
++
++        def _restore() -> None:
++            if self._copy_btn is not None and self._copy_btn.is_mounted:
++                self._copy_btn.label = "Copy"
++                self._copy_btn.remove_class("copied")
++
++        try:
++            self.set_timer(1.5, _restore)
++        except Exception:
++            pass
++
++    def action_copy_message(self) -> bool:
++        copied = copy_text_to_clipboard(self, self.copyable_text)
++        if copied:
++            self._flash_copied()
++        return copied
++
++    def on_button_pressed(self, event: Button.Pressed) -> None:
++        if event.button is self._copy_btn or event.button.has_class("activity-copy-btn"):
++            event.stop()
++            self.action_copy_message()
++
+     def _sync_phase_classes(self) -> None:
+         self.remove_class("phase-running", "phase-approval", "phase-done")
+         if self._phase == "running":
+@@ -522,7 +996,7 @@ class ToolActivityBox(Static):
+     def on_mount(self) -> None:
+         if self._phase in ("generating", "running"):
+             self._start_timer(force=True)
+-        self.update(self._render_line())
++        self._update_body(self._render_line())
+ 
+     def on_unmount(self) -> None:
+         self._stop_timer()
+@@ -549,7 +1023,7 @@ class ToolActivityBox(Static):
+         self._frame_idx = (self._frame_idx + 1) % len(SPINNER_FRAMES)
+         if self.is_mounted or self.is_running:
+             try:
+-                self.update(self._render_line())
++                self._update_body(self._render_line())
+             except Exception:
+                 pass
+ 
+@@ -564,7 +1038,7 @@ class ToolActivityBox(Static):
+         self._sync_phase_classes()
+         if self.is_mounted or self.is_running:
+             self._start_timer(force=True)
+-            self.update(self._render_line())
++            self._update_body(self._render_line())
+ 
+     def set_awaiting_approval(self, tool_name: str) -> None:
+         clean_name = sanitize_terminal_text(tool_name).strip()
+@@ -574,7 +1048,7 @@ class ToolActivityBox(Static):
+         self._stop_timer()
+         self._sync_phase_classes()
+         if self.is_mounted or self.is_running:
+-            self.update(self._render_line())
++            self._update_body(self._render_line())
+ 
+     def set_running_tool(self, tool_name: str) -> None:
+         clean_name = sanitize_terminal_text(tool_name).strip()
+@@ -585,7 +1059,7 @@ class ToolActivityBox(Static):
+         self._sync_phase_classes()
+         if self.is_mounted or self.is_running:
+             self._start_timer(force=True)
+-            self.update(self._render_line())
++            self._update_body(self._render_line())
+ 
+     def mark_complete(self, summary: str | None = None) -> None:
+         """Stop animation cleanly and display a compact final status line."""
+@@ -600,7 +1074,7 @@ class ToolActivityBox(Static):
+             self._final_message = f"✓ Prepared {noun}: {names} ({elapsed:.1f}s)"
+         self._sync_phase_classes()
+         if self.is_mounted or self.is_running:
+-            self.update(self._final_message)
++            self._update_body(self._final_message)
+ 
+ 
+ def read_system_clipboard(timeout_seconds: float = 0.5) -> str:
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index b31dcf7..eaece0b 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.8"
++    assert __version__ == "0.1.9"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.8"' in pyproject_text
++    assert 'version = "0.1.9"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.1.8" in app._format_status_bar()
++        assert "v0.1.9" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index d4a221c..12e5187 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.1.8"
++    assert __version__ == "0.1.9"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.1.8"' in pyproject_text
++    assert 'version = "0.1.9"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index 2281fa2..7a55963 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.8"
++    assert __version__ == "0.1.9"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.8"' in pyproject_text
++    assert 'version = "0.1.9"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index d8b68bb..e4bcba7 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.8"
++    assert __version__ == "0.1.9"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.8"' in pyproject_text
++    assert 'version = "0.1.9"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index edd7e24..59ed308 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.1.8"
++    assert __version__ == "0.1.9"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.8"' in pyproject_text
++    assert 'version = "0.1.9"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -368,7 +368,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.1.8" in ver_proc.stdout
++    assert "0.1.9" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index c04fb77..65b997a 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.1.8"
++    assert __version__ == "0.1.9"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.8"' in pyproject_text
++    assert 'version = "0.1.9"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index 2d57840..2d80819 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -1,10 +1,10 @@
+-"""Comprehensive tests for EM Harness v0.1.8:
++"""Comprehensive tests for EM Harness v0.1.9:
+ - MCP stdio & HTTP tool discovery (`initialize` + `tools/list`) and tool execution (`tools/call`)
+ - Displaying loaded MCP servers and their discovered tool lists in chat notices and Modes panel
+ - Universal copy/cut/paste (`ClipboardInput` & `ClipboardTextArea`) across all text inputs in TUI
+ - Adding mode skills from HTTP(S) URLs (including GitHub tree/blob links), local skill directories, or inline Markdown
+ - Top bar & model context bar showing context window usage (`CTX:` + `Context Window Used:`)
+-- Release version bumped to v0.1.8
++- Release version bumped to v0.1.9
+ """
+ 
+ from __future__ import annotations
+@@ -214,15 +214,15 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.1.8"
++    assert __version__ == "0.1.9"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.8"' in pyproject_text
++    assert 'version = "0.1.9"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+-    assert "v0.1.8" in readme_text
++    assert "v0.1.9" in readme_text
+     assert parse_mcp_cli_args("-y @modelcontextprotocol/server-memory") == [
+         "-y",
+         "@modelcontextprotocol/server-memory",
+@@ -317,13 +317,24 @@ async def test_tui_modes_panel_adds_mcp_shows_tool_list_and_exposes_to_new_chat(
+         await pilot.pause()
+         assert isinstance(app.screen, ModePickerModal)
+ 
+-        app.screen.query_one("#new-mcp-name", Input).value = "mem"
+-        app.screen.query_one("#new-mcp-cmd", Input).value = sys.executable
+-        app.screen.query_one("#new-mcp-args", Input).value = f'-u "{server_script}"'
+-        add_mcp_btn = app.screen.query_one("#btn-add-mcp", Button)
+-        add_mcp_btn.scroll_visible(animate=False)
++        mcp_json_ta = app.screen.query_one("#mcp-json-input", ClipboardTextArea)
++        mcp_json_ta.load_text(
++            json.dumps(
++                {
++                    "mcpServers": {
++                        "mem": {
++                            "command": sys.executable,
++                            "args": ["-u", str(server_script)],
++                        }
++                    }
++                },
++                indent=2,
++            )
++        )
++        save_mcp_btn = app.screen.query_one("#btn-save-mcp-json", Button)
++        save_mcp_btn.scroll_visible(animate=False)
+         await pilot.pause()
+-        await pilot.click("#btn-add-mcp")
++        await pilot.click("#btn-save-mcp-json")
+         await pilot.pause(0.2)
+ 
+         # Modes modal status & inventory immediately display discovered MCP tools
+@@ -563,10 +574,10 @@ async def test_copy_paste_works_on_all_text_inputs_across_tui(
+         for ta in app.screen.query(TextArea):
+             assert isinstance(ta, ClipboardTextArea)
+ 
+-        mcp_args_inp = app.screen.query_one("#new-mcp-args", ClipboardInput)
+-        mcp_args_inp.post_message(events.Paste("-y\n@modelcontextprotocol/server-memory"))
++        skill_body_inp = app.screen.query_one("#new-skill-body", ClipboardInput)
++        skill_body_inp.post_message(events.Paste("-y\n@modelcontextprotocol/server-memory"))
+         await pilot.pause()
+-        assert mcp_args_inp.value == "-y @modelcontextprotocol/server-memory"
++        assert skill_body_inp.value == "-y @modelcontextprotocol/server-memory"
+ 
+         prompt_ta = app.screen.query_one("#mode-prompt-input", ClipboardTextArea)
+         prompt_ta.load_text("")
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+new file mode 100644
+index 0000000..e86d3f1
+--- /dev/null
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -0,0 +1,431 @@
++"""Comprehensive tests for EM Harness v0.1.9:
++- MCP JSON-only config (no server/command/args inputs) + per-tool ON/OFF toggles under loaded MCP servers
++- Copy text from all message boxes (User, Thinking, Assistant, SystemNotice, ToolActivity, CompactionActivity)
++- Agent Skills (SKILL.md) best practices: YAML frontmatter validation/scaffolding, <skill>/SKILL.md layout,
++  progressive disclosure catalog, auto-activation, and read_skill on-demand tool
++- Chat header below options action-bar showing provider/model/mode + tokens/context % filled, without
++  provider/model/mode metadata inside chat messages
++- Live animated CompactionActivityBox + Compact button progress state during compaction
++- Release version bumped to v0.1.9
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++from pathlib import Path
++import sys
++from typing import Any
++
++import pytest
++from textual.widgets import Button, Input, Static, Switch
++
++from em_harness import __version__
++from em_harness.llm.base import LLMProvider, LLMResponse, Message, ToolCall, ToolDefinition
++from em_harness.modes.manager import ModeManager
++from em_harness.modes.skill_loader import (
++    ensure_skill_frontmatter,
++    extract_skill_spec,
++    parse_skill_frontmatter,
++    should_auto_activate_skill,
++)
++from em_harness.security.secrets import SecretVault
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.modals import ModePickerModal
++from em_harness.tui.widgets import (
++    AssistantResponseBox,
++    ClipboardTextArea,
++    CompactionActivityBox,
++    PromptTextArea,
++    SystemNoticeBox,
++    ThinkingMessageBox,
++    ToolActivityBox,
++    UserMessageBox,
++)
++from em_harness.versioning.git_store import DulwichConfigStore
++
++
++_MOCK_MCP_SERVER = """
++import json, sys
++
++for raw in sys.stdin:
++    line = raw.strip()
++    if not line:
++        continue
++    msg = json.loads(line)
++    req_id = msg.get("id")
++    method = msg.get("method")
++    if method == "initialize":
++        resp = {
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "result": {
++                "protocolVersion": "2024-11-05",
++                "capabilities": {"tools": {}},
++                "serverInfo": {"name": "mock-mcp", "version": "1.0.0"},
++            },
++        }
++        sys.stdout.write(json.dumps(resp) + "\n")
++        sys.stdout.flush()
++    elif method == "tools/list":
++        resp = {
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "result": {
++                "tools": [
++                    {
++                        "name": "alpha_tool",
++                        "description": "Run alpha operation",
++                        "inputSchema": {"type": "object", "properties": {}},
++                    },
++                    {
++                        "name": "beta_tool",
++                        "description": "Run beta operation",
++                        "inputSchema": {"type": "object", "properties": {}},
++                    },
++                ]
++            },
++        }
++        sys.stdout.write(json.dumps(resp) + "\n")
++        sys.stdout.flush()
++    elif method == "tools/call":
++        tname = (msg.get("params") or {}).get("name", "")
++        resp = {
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "result": {"content": [{"type": "text", "text": f"called:{tname}"}]},
++        }
++        sys.stdout.write(json.dumps(resp) + "\n")
++        sys.stdout.flush()
++"""
++
++
++class _SlowCompactProvider(LLMProvider):
++    """Simulates a short async compaction LLM call so tests can observe the live animation."""
++
++    def __init__(self, delay: float = 0.25) -> None:
++        self.delay = delay
++        self.calls = 0
++
++    async def complete(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++    ) -> LLMResponse:
++        self.calls += 1
++        await asyncio.sleep(self.delay)
++        return LLMResponse(content="- Compacted summary of earlier turns.")
++
++
++async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
++    loop = asyncio.get_running_loop()
++    deadline = loop.time() + timeout
++    while loop.time() < deadline:
++        if predicate():
++            return
++        await pilot.pause(0.03)
++    assert predicate(), "Timed out waiting for condition"
++
++
++def test_v019_version_bump() -> None:
++    root = Path(__file__).resolve().parent.parent
++    assert __version__ == "0.1.9"
++    assert 'version = "0.1.9"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert "v0.1.9" in (root / "README.md").read_text(encoding="utf-8")
++
++
++@pytest.mark.asyncio
++async def test_mcp_json_only_and_per_tool_toggles_in_modes_modal(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++    server_script = tmp_path / "mock_mcp.py"
++    server_script.write_text(_MOCK_MCP_SERVER, encoding="utf-8")
++
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    async with app.run_test(size=(150, 48)) as pilot:
++        await pilot.pause()
++
++        await pilot.click("#btn-modes")
++        await pilot.pause()
++        assert isinstance(app.screen, ModePickerModal)
++
++        # Redundant per-server input boxes (server/command/args) are removed
++        assert len(app.screen.query("#new-mcp-name")) == 0
++        assert len(app.screen.query("#new-mcp-cmd")) == 0
++        assert len(app.screen.query("#new-mcp-args")) == 0
++        assert len(app.screen.query("#btn-add-mcp")) == 0
++
++        # Configure MCP server solely via mcpServers JSON
++        ta = app.screen.query_one("#mcp-json-input", ClipboardTextArea)
++        ta.load_text(
++            json.dumps(
++                {
++                    "mcpServers": {
++                        "demo": {
++                            "command": sys.executable,
++                            "args": ["-u", str(server_script)],
++                        }
++                    }
++                },
++                indent=2,
++            )
++        )
++        save_json_btn = app.screen.query_one("#btn-save-mcp-json", Button)
++        save_json_btn.scroll_visible(animate=False)
++        await pilot.pause()
++        await pilot.click("#btn-save-mcp-json")
++        await pilot.pause(0.25)
++
++        # Discovered tools appear with individual ON/OFF switches under the loaded MCP server
++        tool_switches = app.screen._mcp_tool_switch_map
++        assert "alpha_tool" in tool_switches.values()
++        assert "beta_tool" in tool_switches.values()
++
++        # Turn OFF beta_tool and save mode changes
++        for sw_id, tname in tool_switches.items():
++            if tname == "beta_tool":
++                app.screen.query_one(f"#{sw_id}", Switch).value = False
++        await pilot.click("#btn-save-mode")
++        await pilot.pause(0.2)
++
++        available_names = {t.name for t in app.mode_manager.get_available_tools()}
++        assert "alpha_tool" in available_names
++        assert "beta_tool" not in available_names
++        assert "MCP: 1 (1/2t)" in app._format_status_bar()
++
++        # Executing disabled MCP tool is blocked by mode policy
++        with pytest.raises(PermissionError, match="disabled"):
++            await app.mode_manager.execute_tool_call_async(
++                ToolCall(id="tc1", name="beta_tool", arguments={})
++            )
++
++        # Executing enabled MCP tool succeeds
++        res = await app.mode_manager.execute_tool_call_async(
++            ToolCall(id="tc2", name="alpha_tool", arguments={})
++        )
++        assert "called:alpha_tool" in str(res.get("content", ""))
++
++        await pilot.click("#close")
++        await pilot.pause()
++        await app.mode_manager.mcp_manager.shutdown_all()
++
++
++@pytest.mark.asyncio
++async def test_copy_text_works_on_all_message_boxes(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    os_clip = {"text": ""}
++    monkeypatch.setattr(
++        "em_harness.tui.widgets.write_system_clipboard",
++        lambda text, timeout_seconds=0.5: os_clip.__setitem__("text", text) or True,
++    )
++
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++
++        user_box = app._append_user_box("Hello user copy test")
++        think_box = app._append_thinking_box("Chain of thought trace", streaming=False)
++        asst_box = app._append_assistant_box("Final assistant answer", streaming=False)
++        notice_box = SystemNoticeBox("[notice] Tool finished cleanly", level="success")
++        app._append_chat_widget(notice_box)
++        tool_box = ToolActivityBox(phase="done", tool_name="read_file")
++        tool_box.mark_complete("✓ Ran read_file cleanly")
++        app._append_chat_widget(tool_box)
++        compact_box = CompactionActivityBox(auto=False)
++        compact_box.mark_complete("[compacted] 4 turns -> 1 summary")
++        app._append_chat_widget(compact_box)
++        await pilot.pause()
++
++        # 1. Copy button on every message box copies exact text to OS & Textual clipboard
++        for box, expected in (
++            (user_box, "Hello user copy test"),
++            (think_box, "Chain of thought trace"),
++            (asst_box, "Final assistant answer"),
++            (notice_box, "[notice] Tool finished cleanly"),
++            (tool_box, "✓ Ran read_file cleanly"),
++            (compact_box, "[compacted] 4 turns -> 1 summary"),
++        ):
++            assert box.action_copy_message() is True
++            assert expected in os_clip["text"]
++            assert expected in app.clipboard
++
++        # 2. Select view toggles a read-only ClipboardTextArea for partial selection copy
++        opened = await asst_box.toggle_select_view()
++        await pilot.pause()
++        assert opened is True
++        assert asst_box.is_select_view_open is True
++        raw_ta = asst_box.query_one(".msg-raw-view", ClipboardTextArea)
++        assert raw_ta.read_only is True
++        assert raw_ta.text == "Final assistant answer"
++        closed = await asst_box.toggle_select_view()
++        assert closed is False
++
++
++@pytest.mark.asyncio
++async def test_agent_skills_standard_validation_and_progressive_disclosure(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    # Frontmatter scaffolding & validation
++    scaffolded = ensure_skill_frontmatter(
++        "commit-helper",
++        "Write clear conventional commit messages.",
++        description="Generates Conventional Commits from git diff. Use when writing commits.",
++    )
++    fm, body, had_fm = parse_skill_frontmatter(scaffolded)
++    assert had_fm is True
++    assert fm["name"] == "commit-helper"
++    assert "Conventional Commits" in fm["description"]
++    assert "Write clear conventional commit messages." in body
++
++    # Large skill triggers 500-line advisory & progressive disclosure
++    long_lines = "\n".join(f"- Guideline item {i}: verify kubernetes helm deployment manifest." for i in range(520))
++    long_skill_md = (
++        "---\n"
++        "name: helm-deploy\n"
++        "description: Audits Helm charts and Kubernetes deployments. Use when deploying charts.\n"
++        "license: Apache-2.0\n"
++        "compatibility: Requires helm and kubectl\n"
++        "---\n\n"
++        + long_lines
++    )
++    spec = extract_skill_spec("helm-deploy", long_skill_md)
++    assert spec.is_large is True
++    assert any("500" in w for w in spec.warnings)
++    assert should_auto_activate_skill(spec, "Please audit our helm charts deployment") is True
++    assert should_auto_activate_skill(spec, "Tell me a joke about cats") is False
++
++    # ModeManager stores custom skills in standard <skill>/SKILL.md layout & applies progressive disclosure
++    vault = SecretVault()
++    git_store = DulwichConfigStore(harness_home)
++    manager = ModeManager(
++        harness_home=harness_home,
++        workspace=workspace,
++        vault=vault,
++        git_store=git_store,
++    )
++    manager.create_mode("devops", description="DevOps helper", system_prompt="You assist with infra.")
++    manager.add_mode_skill("devops", "helm-deploy", long_skill_md)
++    saved_skill_file = harness_home / "modes" / "devops" / "skills" / "helm-deploy" / "SKILL.md"
++    assert saved_skill_file.is_file()
++
++    # Add a bundled reference file inside references/
++    ref_dir = saved_skill_file.parent / "references"
++    ref_dir.mkdir()
++    (ref_dir / "VALUES.md").write_text("# Values Reference\nSet replicaCount >= 2.\n", encoding="utf-8")
++
++    await manager.switch_mode("devops", user_approved=True)
++
++    # Discovery stage: catalog is in system prompt, full 520-line body is NOT dumped until triggered!
++    prompt_idle = manager.compose_system_prompt(user_query="What is 2+2?")
++    assert "Available Skills (Agent Skills Catalog)" in prompt_idle
++    assert "helm-deploy" in prompt_idle
++    assert "Guideline item 500" not in prompt_idle
++
++    # Activation stage: relevant query activates full SKILL.md body
++    prompt_active = manager.compose_system_prompt(user_query="Audit our helm charts deployment")
++    assert "Guideline item 500" in prompt_active
++
++    # Execution stage: read_skill tool is exposed and loads full SKILL.md or bundled references safely
++    tool_names = {t.name for t in manager.get_available_tools()}
++    assert "read_skill" in tool_names
++    res_full = await manager.execute_tool_call_async(
++        ToolCall(id="rs1", name="read_skill", arguments={"name": "helm-deploy"})
++    )
++    assert "Guideline item 500" in res_full["content"]
++    res_ref = await manager.execute_tool_call_async(
++        ToolCall(
++            id="rs2",
++            name="read_skill",
++            arguments={"name": "helm-deploy", "reference": "references/VALUES.md"},
++        )
++    )
++    assert "replicaCount >= 2" in res_ref["content"]
++
++
++@pytest.mark.asyncio
++async def test_chat_header_below_options_bar_and_no_metadata_in_messages(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    async with app.run_test(size=(145, 44)) as pilot:
++        await pilot.pause()
++
++        # Chat header (#model-context-bar) is placed directly BELOW the options bar (#action-bar)
++        top_children_ids = [w.id for w in app.screen.children[0].children if getattr(w, "id", None)]
++        assert top_children_ids.index("action-bar") < top_children_ids.index("model-context-bar")
++        assert top_children_ids.index("model-context-bar") < top_children_ids.index("chat-scroll")
++
++        # Chat header contains provider, model id, mode, AND tokens/context size X% filled underneath
++        header_lines = app._format_model_context_bar().splitlines()
++        assert len(header_lines) == 2
++        assert "gpt-4o" in header_lines[0]
++        assert "Mode: base" in header_lines[0]
++        assert "/128,000" in header_lines[1]
++        assert "% filled" in header_lines[1]
++
++        # Fresh chat has NO startup "Provider: OpenAI [openai:gpt-4o] | Mode: base" notice inside messages
++        notices = [n.notice_text for n in app.query(SystemNoticeBox)]
++        assert not any("Provider:" in n and "Mode:" in n for n in notices)
++
++        # Assistant response box header does not repeat mode/model metadata
++        asst = app._append_assistant_box("Clean response", streaming=False)
++        assert asst.border_title.strip() == "Assistant"
++
++
++@pytest.mark.asyncio
++async def test_compact_button_shows_live_animation_and_phases(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    slow_provider = _SlowCompactProvider(delay=0.25)
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    app._create_llm_provider = lambda: slow_provider  # type: ignore[method-assign]
++
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++
++        app.mode_manager.conversation = [
++            Message(role="user", content="Turn 1 detailed request about architecture."),
++            Message(role="assistant", content="Turn 1 detailed architectural analysis."),
++            Message(role="user", content="Turn 2 follow-up question."),
++            Message(role="assistant", content="Turn 2 answer."),
++        ]
++
++        await pilot.click("#btn-compact")
++        await _wait_until(
++            lambda: bool(list(app.query(CompactionActivityBox)))
++            and list(app.query(CompactionActivityBox))[0].is_animating,
++            pilot,
++            timeout=2.0,
++        )
++
++        # While compacting: CompactionActivityBox is animating AND Compact button indicates progress
++        compact_box = list(app.query(CompactionActivityBox))[0]
++        assert compact_box.is_animating is True
++        assert str(app.query_one("#btn-compact", Button).label) == "Compacting..."
++        assert "Compacting" in compact_box.notice_text
++
++        # Wait for compaction to finish cleanly
++        await _wait_until(lambda: not app._compacting, pilot, timeout=5.0)
++        await pilot.pause()
++
++        assert compact_box.phase == "done"
++        assert compact_box.is_animating is False
++        assert "analyzing" in compact_box.step_history
++        assert "summarizing" in compact_box.step_history
++        assert "done" in compact_box.step_history
++        assert "[compacted]" in compact_box.notice_text
++        assert str(app.query_one("#btn-compact", Button).label) == "Compact"
