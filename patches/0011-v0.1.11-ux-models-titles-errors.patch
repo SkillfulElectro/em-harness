@@ -1,0 +1,2708 @@
+diff --git a/README.md b/README.md
+index 7e3d262..e8736d8 100644
+--- a/README.md
++++ b/README.md
+@@ -96,7 +96,7 @@ Drop unified diff `.patch` files into `patches/` (for example `patches/0001-my-f
+ ## Releasing via GitHub Actions
+ 
+ Trigger **.github/workflows/release.yml** via `workflow_dispatch` with:
+-- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.10`)
++- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.11`)
+ - `prerelease`: `false` or `true`
+ 
+ The pipeline applies all `patches/*.patch` files in sorted order, runs the full test suite, builds single-file executables for Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`), bundles `monty` / `monty.exe`, runs `--version` smoke tests, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
+@@ -131,6 +131,13 @@ clipboard utility (such as `wl-paste`/`wl-copy` or `xclip`); terminals may
+ intercept shortcuts before the app receives them. Token counts marked `~` are
+ estimates, not exact billing figures.
+ 
++### v0.1.11 Highlights
++
++- **Descriptive, readable message action buttons**: Fixed Textual tall button border clipping that rendered blank dark boxes on message cards by introducing `CompactActionButton` (`compact=True` + borderless single-row styling) with clear labels (**Select Text** / **Hide Text**, **Copy Message**, **Copy Notice**, **Copy Activity**) and hover tooltips.
++- **Live API model discovery & metadata**: Added **Fetch Models from API** and **+ Add All Fetched** inside **F2 Settings** to query `/models` on OpenAI-compatible (including OpenRouter, vLLM, LM Studio, Ollama, and llama.cpp `/props` context fallback), Anthropic-compatible, and Gemini-compatible APIs, displaying each model's context window, max output tokens, owner, and description and auto-filling them on selection.
++- **Automatic ChatGPT-style chat naming**: New regular chats automatically receive a clean title on the first message and asynchronously upgrade to a concise LLM-generated title (displayed in the chat header and **F5 Chats**), with `/rename <title>` support while keeping customization mode strictly isolated.
++- **Full API error reporting**: Replaced bare `[error]` notices with structured error extraction (`extract_api_error_detail`, `format_api_error`, `ProviderAPIError`) that displays HTTP status codes, JSON API error messages/types, mid-stream SSE errors, and descriptive timeout/connection reasons instead of empty strings while preserving secret redaction.
++
+ ### v0.1.10 Highlights
+ 
+ - **Sandbox compatibility & hardening**: Updated `MontySandboxRunner` and `resolve_monty_binary()` to support `pydantic-monty` 1.x worker pools and runtime wheel layouts, added 10 MiB host I/O bounds, and enforced symlink confinement on workspace listings.
+diff --git a/pyproject.toml b/pyproject.toml
+index ab4981a..71f1d09 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.1.10"
++version = "0.1.11"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index ab4366a..f2d01ca 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.1.10"
++__version__ = "0.1.11"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/history/store.py b/src/em_harness/history/store.py
+index 3157cab..76ce38d 100644
+--- a/src/em_harness/history/store.py
++++ b/src/em_harness/history/store.py
+@@ -207,6 +207,31 @@ class ChatHistoryStore:
+         ordered = sorted(index.values(), key=lambda m: m.updated_at, reverse=True)
+         return ordered[: max(1, limit)]
+ 
++    def get_session_meta(self, session_id: str) -> ChatSessionMeta | None:
++        """Return metadata for a single session without reading its JSONL transcript."""
++        session_id = self._validate_id(session_id)
++        index = self._load_index()
++        if not index and any(self.sessions_dir.glob("*.jsonl")):
++            index = self._rebuild_index_from_files()
++        return index.get(session_id)
++
++    def update_session_title(self, session_id: str, title: str) -> ChatSessionMeta | None:
++        """Persist a descriptive chat title for an existing session."""
++        session_id = self._validate_id(session_id)
++        cleaned = " ".join(title.strip().splitlines()).strip()
++        cleaned = " ".join(cleaned.split())[:80]
++        if not cleaned:
++            return None
++        index = self._load_index()
++        meta = index.get(session_id)
++        if meta is None:
++            return None
++        meta.title = cleaned
++        meta.updated_at = _utc_now_iso()
++        index[session_id] = meta
++        self._save_index(index)
++        return meta
++
+     def append_message(
+         self,
+         session_id: str,
+diff --git a/src/em_harness/llm/__init__.py b/src/em_harness/llm/__init__.py
+index bc79893..9836899 100644
+--- a/src/em_harness/llm/__init__.py
++++ b/src/em_harness/llm/__init__.py
+@@ -2,13 +2,17 @@
+ 
+ from em_harness.llm.anthropic_compat import AnthropicCompatibleProvider
+ from em_harness.llm.base import (
++    DiscoveredModel,
+     InlineThinkTagStreamParser,
+     LLMProvider,
+     LLMResponse,
+     Message,
++    ProviderAPIError,
+     StreamChunk,
+     ToolCall,
+     ToolDefinition,
++    extract_api_error_detail,
++    format_api_error,
+ )
+ from em_harness.llm.context import (
+     KNOWN_MODEL_CONTEXT_WINDOWS,
+@@ -22,12 +26,24 @@ from em_harness.llm.context import (
+ )
+ from em_harness.llm.factory import create_provider
+ from em_harness.llm.gemini_compat import GeminiCompatibleProvider
++from em_harness.llm.models_api import (
++    fetch_provider_models,
++    format_discovered_model_details,
++    format_discovered_model_option,
++    parse_models_response,
++)
+ from em_harness.llm.openai_compat import OpenAICompatibleProvider
++from em_harness.llm.titling import (
++    clean_generated_title,
++    derive_fallback_title,
++    generate_chat_title,
++)
+ 
+ __all__ = [
+     "AnthropicCompatibleProvider",
+     "CompactionResult",
+     "ContextCompactor",
++    "DiscoveredModel",
+     "GeminiCompatibleProvider",
+     "InlineThinkTagStreamParser",
+     "KNOWN_MODEL_CONTEXT_WINDOWS",
+@@ -35,13 +51,23 @@ __all__ = [
+     "LLMResponse",
+     "Message",
+     "OpenAICompatibleProvider",
++    "ProviderAPIError",
+     "StreamChunk",
+     "ToolCall",
+     "ToolDefinition",
++    "clean_generated_title",
+     "compute_chat_context_tokens",
+     "create_provider",
++    "derive_fallback_title",
+     "estimate_conversation_tokens",
+     "estimate_tokens",
++    "extract_api_error_detail",
++    "fetch_provider_models",
++    "format_api_error",
+     "format_chat_context_usage",
++    "format_discovered_model_details",
++    "format_discovered_model_option",
++    "generate_chat_title",
++    "parse_models_response",
+     "resolve_context_window",
+ ]
+diff --git a/src/em_harness/llm/anthropic_compat.py b/src/em_harness/llm/anthropic_compat.py
+index ab7dd82..af3ce6c 100644
+--- a/src/em_harness/llm/anthropic_compat.py
++++ b/src/em_harness/llm/anthropic_compat.py
+@@ -12,12 +12,14 @@ from em_harness.llm.base import (
+     LLMProvider,
+     LLMResponse,
+     Message,
++    ProviderAPIError,
+     StreamChunk,
+     ToolCall,
+     ToolDefinition,
+     create_http_client,
+     emit_response_chunks,
+     enrich_protocol_error,
++    extract_api_error_detail,
+     parse_json_object_response,
+     raise_for_status_with_detail,
+ )
+@@ -56,6 +58,12 @@ class _AnthropicStreamAccumulator:
+             return
+ 
+         event_type = event.get("type")
++        if event_type == "error" or ("error" in event and event["error"]):
++            detail = extract_api_error_detail(json.dumps(event))
++            raise ProviderAPIError(
++                f"API stream error: {detail or str(event.get('error'))}",
++                raw_detail=detail,
++            )
+         if event_type == "message_start":
+             msg = event.get("message") or {}
+             if isinstance(msg, dict):
+@@ -309,6 +317,12 @@ class AnthropicCompatibleProvider(LLMProvider):
+         return url, headers, payload
+ 
+     def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        if data.get("type") == "error" or ("error" in data and data["error"]):
++            detail = extract_api_error_detail(json.dumps(data))
++            raise ProviderAPIError(
++                f"API error: {detail or str(data.get('error'))}",
++                raw_detail=detail,
++            )
+         text_parts: list[str] = []
+         thinking_parts: list[str] = []
+         parsed_calls: list[ToolCall] = []
+@@ -474,3 +488,9 @@ class AnthropicCompatibleProvider(LLMProvider):
+             return fallback_resp
+ 
+         raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
++
++    async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
++        return await self._request_title_via_complete(
++            system_prompt=system_prompt,
++            user_prompt=user_prompt,
++        )
+diff --git a/src/em_harness/llm/base.py b/src/em_harness/llm/base.py
+index 858c0bd..1a40db3 100644
+--- a/src/em_harness/llm/base.py
++++ b/src/em_harness/llm/base.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ from abc import ABC, abstractmethod
+ from collections.abc import Callable
+ from dataclasses import dataclass, field
++import json
+ import re
+ from typing import Any, Literal
+ from urllib.parse import urlparse
+@@ -154,6 +155,39 @@ class LLMResponse:
+     usage: dict[str, int] = field(default_factory=dict)
+ 
+ 
++@dataclass(slots=True)
++class DiscoveredModel:
++    """Normalized model entry and metadata returned by a provider's /models endpoint."""
++
++    model_id: str
++    display_name: str = ""
++    context_window_tokens: int | None = None
++    max_output_tokens: int | None = None
++    owned_by: str = ""
++    description: str = ""
++    created: int | None = None
++    raw_details: dict[str, Any] = field(default_factory=dict)
++
++
++class ProviderAPIError(RuntimeError):
++    """Structured error returned by an LLM API (HTTP error or mid-stream SSE error event)."""
++
++    def __init__(
++        self,
++        message: str,
++        *,
++        status_code: int | None = None,
++        error_type: str = "",
++        error_code: str = "",
++        raw_detail: str = "",
++    ) -> None:
++        self.status_code = status_code
++        self.error_type = error_type
++        self.error_code = error_code
++        self.raw_detail = raw_detail
++        super().__init__(message)
++
++
+ 
+ def is_loopback_url(url: str) -> bool:
+     """Return True when *url* points to a local loopback host that should bypass system proxies."""
+@@ -196,12 +230,65 @@ def create_http_client(
+     return httpx.AsyncClient(**kwargs)
+ 
+ 
++def extract_api_error_detail(body_text: str) -> str:
++    """Extract a concise, human-readable error message from a JSON or plain-text API error body."""
++    raw = (body_text or "").strip()
++    if not raw:
++        return ""
++    try:
++        parsed = json.loads(raw)
++    except ValueError:
++        return " ".join(raw.split())[:600]
++
++    def _from_dict(obj: dict[str, Any]) -> str:
++        err = obj.get("error")
++        if isinstance(err, dict):
++            msg = str(err.get("message") or err.get("detail") or err.get("reason") or "").strip()
++            etype = str(err.get("type") or err.get("status") or "").strip()
++            ecode = str(err.get("code") or "").strip()
++            meta = ", ".join(p for p in (etype, ecode) if p and p != msg)
++            if msg and meta:
++                return f"{meta}: {msg}"
++            if msg:
++                return msg
++            if meta:
++                return meta
++        elif isinstance(err, str) and err.strip():
++            return err.strip()
++
++        for key in ("message", "detail", "error_description", "reason"):
++            val = obj.get(key)
++            if isinstance(val, str) and val.strip():
++                return val.strip()
++            if isinstance(val, list) and val:
++                parts = [
++                    str(item.get("msg") or item.get("message") or item)
++                    if isinstance(item, dict)
++                    else str(item)
++                    for item in val[:4]
++                ]
++                joined = "; ".join(p.strip() for p in parts if p and p.strip())
++                if joined:
++                    return joined
++        return ""
++
++    extracted = ""
++    if isinstance(parsed, dict):
++        extracted = _from_dict(parsed)
++    elif isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
++        extracted = _from_dict(parsed[0])
++
++    if extracted:
++        return " ".join(extracted.split())[:600]
++    return " ".join(raw.split())[:600]
++
++
+ def raise_for_status_with_detail(
+     response: httpx.Response,
+     *,
+     body_text: str | None = None,
+ ) -> None:
+-    """Raise httpx.HTTPStatusError with a concise excerpt of the response body when available."""
++    """Raise httpx.HTTPStatusError with the parsed API error message when available."""
+     try:
+         response.raise_for_status()
+     except httpx.HTTPStatusError as exc:
+@@ -211,16 +298,100 @@ def raise_for_status_with_detail(
+                 raw_body = response.text
+             except (httpx.HTTPError, UnicodeDecodeError):
+                 raw_body = ""
+-        snippet = " ".join((raw_body or "").split())[:280]
+-        if snippet:
++        detail = extract_api_error_detail(raw_body or "")
++        reason = (getattr(response, "reason_phrase", "") or "").strip()
++        status_hdr = f"HTTP {response.status_code}" + (f" {reason}" if reason else "")
++        req_url = str(exc.request.url) if exc.request is not None else ""
++        if detail:
++            msg = f"{status_hdr}: {detail}" + (f" ({req_url})" if req_url else "")
++            raise httpx.HTTPStatusError(
++                msg,
++                request=exc.request,
++                response=exc.response,
++            ) from exc
++        if req_url:
+             raise httpx.HTTPStatusError(
+-                f"{exc} — {snippet}",
++                f"{status_hdr} from {req_url}",
+                 request=exc.request,
+                 response=exc.response,
+             ) from exc
+         raise
+ 
+ 
++def format_api_error(
++    exc: BaseException,
++    *,
++    provider: str = "",
++    model: str = "",
++    url: str = "",
++) -> str:
++    """Return a non-empty, human-readable diagnostic string for any API or runtime exception."""
++    prefix = ""
++    if provider and model:
++        prefix = f"{provider}:{model} — "
++    elif provider:
++        prefix = f"{provider} — "
++
++    if isinstance(exc, httpx.HTTPStatusError):
++        raw_msg = str(exc).strip()
++        if raw_msg:
++            return f"{prefix}{raw_msg}"
++        resp = getattr(exc, "response", None)
++        code = getattr(resp, "status_code", "error")
++        reason = (getattr(resp, "reason_phrase", "") or "").strip()
++        req = getattr(exc, "request", None)
++        req_url = str(req.url) if req is not None else url
++        suffix = f" ({req_url})" if req_url else ""
++        return f"{prefix}HTTP {code}{' ' + reason if reason else ''}{suffix}"
++
++    if isinstance(exc, httpx.TimeoutException):
++        req = getattr(exc, "request", None)
++        req_url = str(req.url) if req is not None else url
++        detail = str(exc).strip()
++        kind = type(exc).__name__
++        target = f" while contacting {req_url}" if req_url else ""
++        extra = f": {detail}" if detail else ""
++        return (
++            f"{prefix}{kind}{target}{extra}. "
++            "The server took too long to respond (check server health or increase Timeout in F2 Settings)."
++        )
++
++    if isinstance(exc, httpx.ConnectError):
++        req = getattr(exc, "request", None)
++        req_url = str(req.url) if req is not None else url
++        detail = str(exc).strip()
++        cause = str(exc.__cause__).strip() if exc.__cause__ else ""
++        reason = detail or cause or "connection refused or host unreachable"
++        target = f" to {req_url}" if req_url else ""
++        return f"{prefix}ConnectError{target}: {reason}"
++
++    if isinstance(exc, httpx.RequestError):
++        req = getattr(exc, "request", None)
++        req_url = str(req.url) if req is not None else url
++        detail = str(exc).strip() or (str(exc.__cause__).strip() if exc.__cause__ else "")
++        kind = type(exc).__name__
++        target = f" ({req_url})" if req_url else ""
++        if detail:
++            return f"{prefix}{kind}{target}: {detail}"
++        return f"{prefix}{kind}{target}: network request failed"
++
++    if isinstance(exc, TimeoutError):
++        detail = str(exc).strip()
++        return f"{prefix}TimeoutError: {detail or 'request timed out'}"
++
++    detail = str(exc).strip()
++    if detail:
++        if isinstance(exc, ProviderAPIError):
++            return f"{prefix}{detail}"
++        return f"{prefix}{type(exc).__name__}: {detail}" if prefix else detail
++
++    cause = exc.__cause__ or exc.__context__
++    cause_text = str(cause).strip() if cause is not None else ""
++    if cause_text:
++        return f"{prefix}{type(exc).__name__}: {cause_text}"
++    return f"{prefix}{type(exc).__name__}: unexpected error ({repr(exc)})"
++
++
+ def enrich_protocol_error(
+     exc: httpx.RemoteProtocolError,
+     url: str,
+@@ -343,3 +514,42 @@ class LLMProvider(ABC):
+         )
+         emit_response_chunks(response, on_chunk)
+         return response
++
++    async def generate_title(
++        self,
++        *,
++        system_prompt: str,
++        user_prompt: str,
++    ) -> str:
++        """Generate a short chat title using this provider.
++
++        Concrete HTTP adapters override this to issue a lightweight non-streaming
++        completion. Generic/mock base subclasses default to returning an empty string
++        so callers fall back cleanly without disturbing turn-counting mocks.
++        """
++        return ""
++
++    async def _request_title_via_complete(
++        self,
++        *,
++        system_prompt: str,
++        user_prompt: str,
++    ) -> str:
++        """Issue a lightweight non-streaming completion for automatic chat titling."""
++        prev_thinking = self.thinking_enabled
++        prev_max_tokens = self.max_tokens
++        prev_timeout = self.timeout_seconds
++        try:
++            self.thinking_enabled = False
++            self.max_tokens = min(prev_max_tokens, 64) if prev_max_tokens else 64
++            self.timeout_seconds = min(prev_timeout, 15.0)
++            resp = await self.complete(
++                system_prompt=system_prompt,
++                messages=[Message(role="user", content=user_prompt)],
++                tools=None,
++            )
++            return (resp.content or "").strip()
++        finally:
++            self.thinking_enabled = prev_thinking
++            self.max_tokens = prev_max_tokens
++            self.timeout_seconds = prev_timeout
+diff --git a/src/em_harness/llm/gemini_compat.py b/src/em_harness/llm/gemini_compat.py
+index 59d9f47..891b538 100644
+--- a/src/em_harness/llm/gemini_compat.py
++++ b/src/em_harness/llm/gemini_compat.py
+@@ -12,12 +12,14 @@ from em_harness.llm.base import (
+     LLMProvider,
+     LLMResponse,
+     Message,
++    ProviderAPIError,
+     StreamChunk,
+     ToolCall,
+     ToolDefinition,
+     create_http_client,
+     emit_response_chunks,
+     enrich_protocol_error,
++    extract_api_error_detail,
+     parse_json_object_response,
+     raise_for_status_with_detail,
+ )
+@@ -53,6 +55,13 @@ class _GeminiStreamAccumulator:
+         if not isinstance(data, dict):
+             return
+ 
++        if "error" in data and data["error"]:
++            detail = extract_api_error_detail(json.dumps(data))
++            raise ProviderAPIError(
++                f"API stream error: {detail or str(data['error'])}",
++                raw_detail=detail,
++            )
++
+         if data.get("modelVersion"):
+             self._model = str(data["modelVersion"])
+ 
+@@ -226,6 +235,12 @@ class GeminiCompatibleProvider(LLMProvider):
+         return url, headers, payload
+ 
+     def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        if "error" in data and data["error"]:
++            detail = extract_api_error_detail(json.dumps(data))
++            raise ProviderAPIError(
++                f"API error: {detail or str(data['error'])}",
++                raw_detail=detail,
++            )
+         candidates = data.get("candidates") or []
+         if not candidates:
+             return LLMResponse(content="", model=self.model)
+@@ -411,3 +426,9 @@ class GeminiCompatibleProvider(LLMProvider):
+             return fallback_resp
+ 
+         raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
++
++    async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
++        return await self._request_title_via_complete(
++            system_prompt=system_prompt,
++            user_prompt=user_prompt,
++        )
+diff --git a/src/em_harness/llm/models_api.py b/src/em_harness/llm/models_api.py
+new file mode 100644
+index 0000000..0e9390e
+--- /dev/null
++++ b/src/em_harness/llm/models_api.py
+@@ -0,0 +1,348 @@
++"""Live model discovery and metadata parsing across OpenAI, Anthropic, and Gemini APIs."""
++
++from __future__ import annotations
++
++from typing import Any
++from urllib.parse import urlsplit, urlunsplit
++
++import httpx
++
++from em_harness.config import ProviderType
++from em_harness.llm.base import (
++    DiscoveredModel,
++    create_http_client,
++    is_loopback_url,
++    raise_for_status_with_detail,
++)
++from em_harness.llm.context import resolve_context_window
++from em_harness.security.sanitizer import sanitize_terminal_text
++
++ANTHROPIC_VERSION = "2023-06-01"
++
++
++def _as_positive_int(value: Any, *, minimum: int = 1) -> int | None:
++    if isinstance(value, bool):
++        return None
++    if isinstance(value, int):
++        return value if value >= minimum else None
++    if isinstance(value, float):
++        iv = int(value)
++        return iv if iv >= minimum else None
++    if isinstance(value, str):
++        cleaned = value.strip().replace(",", "").replace("_", "")
++        if cleaned.isdigit():
++            iv = int(cleaned)
++            return iv if iv >= minimum else None
++    return None
++
++
++def _extract_first_int(mapping: dict[str, Any], keys: tuple[str, ...], *, minimum: int = 1) -> int | None:
++    for key in keys:
++        if key in mapping:
++            parsed = _as_positive_int(mapping.get(key), minimum=minimum)
++            if parsed is not None:
++                return parsed
++    return None
++
++
++def _parse_openai_model_item(item: dict[str, Any]) -> DiscoveredModel | None:
++    raw_id = item.get("id") or item.get("model") or item.get("name")
++    if not isinstance(raw_id, str) or not raw_id.strip():
++        return None
++    model_id = raw_id.strip()
++
++    display_name = ""
++    for k in ("display_name", "name"):
++        v = item.get(k)
++        if isinstance(v, str) and v.strip() and v.strip() != model_id:
++            display_name = v.strip()
++            break
++
++    owned_by = str(item.get("owned_by") or item.get("organization") or "").strip()
++    description = str(item.get("description") or "").strip()
++    created = _as_positive_int(item.get("created"), minimum=1)
++
++    ctx_keys = (
++        "context_length",
++        "context_window",
++        "context_window_tokens",
++        "max_context_length",
++        "max_model_len",
++        "input_token_limit",
++        "max_input_tokens",
++        "n_ctx",
++        "n_ctx_train",
++    )
++    out_keys = (
++        "max_completion_tokens",
++        "max_output_tokens",
++        "output_token_limit",
++        "max_tokens",
++    )
++
++    ctx_tokens = _extract_first_int(item, ctx_keys, minimum=1024)
++    out_tokens = _extract_first_int(item, out_keys, minimum=64)
++
++    # Check nested metadata dicts commonly returned by OpenRouter, llama.cpp, LM Studio, Ollama proxies
++    for nested_key in ("top_provider", "meta", "metadata", "details", "limits", "architecture"):
++        nested = item.get(nested_key)
++        if isinstance(nested, dict):
++            if ctx_tokens is None:
++                ctx_tokens = _extract_first_int(nested, ctx_keys, minimum=1024)
++            if out_tokens is None:
++                out_tokens = _extract_first_int(nested, out_keys, minimum=64)
++
++    if ctx_tokens is None:
++        ctx_tokens = resolve_context_window(model_id)
++
++    return DiscoveredModel(
++        model_id=model_id,
++        display_name=display_name,
++        context_window_tokens=ctx_tokens,
++        max_output_tokens=out_tokens,
++        owned_by=owned_by,
++        description=description,
++        created=created,
++        raw_details=dict(item),
++    )
++
++
++def _parse_anthropic_model_item(item: dict[str, Any]) -> DiscoveredModel | None:
++    raw_id = item.get("id")
++    if not isinstance(raw_id, str) or not raw_id.strip():
++        return None
++    model_id = raw_id.strip()
++    display_name = str(item.get("display_name") or "").strip()
++    description = str(item.get("description") or "").strip()
++
++    ctx_tokens = _extract_first_int(
++        item,
++        ("max_input_tokens", "context_window", "context_length", "input_token_limit"),
++        minimum=1024,
++    )
++    out_tokens = _extract_first_int(
++        item,
++        ("max_tokens", "max_output_tokens", "output_token_limit"),
++        minimum=64,
++    )
++    if ctx_tokens is None:
++        ctx_tokens = resolve_context_window(model_id)
++
++    return DiscoveredModel(
++        model_id=model_id,
++        display_name=display_name,
++        context_window_tokens=ctx_tokens,
++        max_output_tokens=out_tokens,
++        owned_by="anthropic",
++        description=description,
++        raw_details=dict(item),
++    )
++
++
++def _parse_gemini_model_item(item: dict[str, Any]) -> DiscoveredModel | None:
++    raw_name = item.get("name") or item.get("id")
++    if not isinstance(raw_name, str) or not raw_name.strip():
++        return None
++    model_id = raw_name.strip()
++    if model_id.startswith("models/"):
++        model_id = model_id[len("models/") :]
++    if not model_id:
++        return None
++
++    display_name = str(item.get("displayName") or item.get("display_name") or "").strip()
++    description = str(item.get("description") or "").strip()
++    ctx_tokens = _extract_first_int(
++        item,
++        ("inputTokenLimit", "context_window", "context_length"),
++        minimum=1024,
++    )
++    out_tokens = _extract_first_int(
++        item,
++        ("outputTokenLimit", "maxOutputTokens", "max_output_tokens"),
++        minimum=64,
++    )
++    if ctx_tokens is None:
++        ctx_tokens = resolve_context_window(model_id)
++
++    return DiscoveredModel(
++        model_id=model_id,
++        display_name=display_name,
++        context_window_tokens=ctx_tokens,
++        max_output_tokens=out_tokens,
++        owned_by="google",
++        description=description,
++        raw_details=dict(item),
++    )
++
++
++def parse_models_response(provider: ProviderType, payload: Any) -> list[DiscoveredModel]:
++    """Parse a provider `/models` JSON payload into normalized DiscoveredModel entries."""
++    raw_items: list[dict[str, Any]] = []
++    if isinstance(payload, list):
++        raw_items = [x for x in payload if isinstance(x, dict)]
++    elif isinstance(payload, dict):
++        if provider == "gemini" and isinstance(payload.get("models"), list):
++            raw_items = [x for x in payload["models"] if isinstance(x, dict)]
++        elif isinstance(payload.get("data"), list):
++            raw_items = [x for x in payload["data"] if isinstance(x, dict)]
++        elif isinstance(payload.get("models"), list):
++            raw_items = [x for x in payload["models"] if isinstance(x, dict)]
++
++    parsed: list[DiscoveredModel] = []
++    seen: set[str] = set()
++
++    if provider == "gemini":
++        # Prefer models that explicitly advertise generateContent when supportedGenerationMethods is provided
++        gen_items = [
++            item
++            for item in raw_items
++            if not isinstance(item.get("supportedGenerationMethods"), list)
++            or "generateContent" in item.get("supportedGenerationMethods", [])
++        ]
++        target_items = gen_items if gen_items else raw_items
++        for item in target_items:
++            entry = _parse_gemini_model_item(item)
++            if entry is not None and entry.model_id not in seen:
++                seen.add(entry.model_id)
++                parsed.append(entry)
++    elif provider == "anthropic":
++        for item in raw_items:
++            entry = _parse_anthropic_model_item(item)
++            if entry is not None and entry.model_id not in seen:
++                seen.add(entry.model_id)
++                parsed.append(entry)
++    else:
++        for item in raw_items:
++            entry = _parse_openai_model_item(item)
++            if entry is not None and entry.model_id not in seen:
++                seen.add(entry.model_id)
++                parsed.append(entry)
++
++    return parsed
++
++
++def _origin_url(base_url: str) -> str:
++    parts = urlsplit(base_url)
++    return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
++
++
++async def _try_fetch_llamacpp_props_ctx(
++    client: httpx.AsyncClient,
++    base_url: str,
++    headers: dict[str, str],
++) -> int | None:
++    """Best-effort query of llama.cpp's `/props` endpoint on loopback servers for n_ctx."""
++    origin = _origin_url(base_url)
++    if not origin:
++        return None
++    try:
++        resp = await client.get(f"{origin}/props", headers=headers, timeout=3.0)
++        if resp.status_code != 200:
++            return None
++        data = resp.json()
++        if not isinstance(data, dict):
++            return None
++        gen = data.get("default_generation_settings")
++        if isinstance(gen, dict):
++            n_ctx = _as_positive_int(gen.get("n_ctx"), minimum=1024)
++            if n_ctx is not None:
++                return n_ctx
++        return _as_positive_int(data.get("n_ctx"), minimum=1024)
++    except Exception:
++        return None
++
++
++async def fetch_provider_models(
++    *,
++    provider: ProviderType,
++    base_url: str,
++    api_key: str = "",
++    timeout_seconds: float = 20.0,
++    http_transport: httpx.AsyncBaseTransport | None = None,
++) -> list[DiscoveredModel]:
++    """Fetch available models and their details from an OpenAI, Anthropic, or Gemini server."""
++    clean_base = base_url.strip().rstrip("/")
++    if not (clean_base.startswith("http://") or clean_base.startswith("https://")):
++        raise ValueError("Base URL must start with http:// or https://")
++
++    url = f"{clean_base}/models"
++    headers: dict[str, str] = {"Accept": "application/json"}
++    if provider == "openai":
++        if api_key:
++            headers["Authorization"] = f"Bearer {api_key}"
++    elif provider == "anthropic":
++        headers["anthropic-version"] = ANTHROPIC_VERSION
++        if api_key:
++            headers["x-api-key"] = api_key
++    elif provider == "gemini":
++        if api_key:
++            headers["x-goog-api-key"] = api_key
++    else:
++        raise ValueError(f"Unsupported provider protocol: {provider!r}")
++
++    async with create_http_client(
++        url,
++        timeout_seconds=max(5.0, min(timeout_seconds, 60.0)),
++        transport=http_transport,
++    ) as client:
++        response = await client.get(url, headers=headers)
++        raise_for_status_with_detail(response)
++        try:
++            payload = response.json()
++        except ValueError as exc:
++            snippet = " ".join((response.text or "").split())[:240]
++            detail = f" (body: {snippet})" if snippet else ""
++            raise ValueError(f"Provider /models endpoint returned malformed JSON{detail}") from exc
++
++        models = parse_models_response(provider, payload)
++
++        # For local OpenAI-compatible servers (e.g. llama.cpp), fill missing n_ctx via /props
++        if (
++            provider == "openai"
++            and models
++            and is_loopback_url(clean_base)
++            and any(m.context_window_tokens is None for m in models)
++        ):
++            props_ctx = await _try_fetch_llamacpp_props_ctx(client, clean_base, headers)
++            if props_ctx is not None:
++                for m in models:
++                    if m.context_window_tokens is None:
++                        m.context_window_tokens = props_ctx
++
++    return models
++
++
++def format_discovered_model_option(item: DiscoveredModel) -> str:
++    """Format a single fetched model for a Select dropdown label."""
++    parts: list[str] = []
++    if item.context_window_tokens is not None:
++        parts.append(f"{item.context_window_tokens:,} ctx")
++    if item.max_output_tokens is not None:
++        parts.append(f"{item.max_output_tokens:,} max out")
++    if item.owned_by:
++        parts.append(sanitize_terminal_text(item.owned_by))
++    suffix = f"  ({' · '.join(parts)})" if parts else ""
++    return f"{sanitize_terminal_text(item.model_id)}{suffix}"
++
++
++def format_discovered_model_details(item: DiscoveredModel) -> str:
++    """Format multi-line details summary for a fetched model inside SettingsModal."""
++    lines = [f"Model ID: {sanitize_terminal_text(item.model_id)}"]
++    if item.display_name and item.display_name != item.model_id:
++        lines.append(f"Name: {sanitize_terminal_text(item.display_name)}")
++    meta_parts: list[str] = []
++    if item.context_window_tokens is not None:
++        meta_parts.append(f"Context window: {item.context_window_tokens:,} tokens")
++    else:
++        meta_parts.append("Context window: not reported by API")
++    if item.max_output_tokens is not None:
++        meta_parts.append(f"Max output: {item.max_output_tokens:,} tokens")
++    if item.owned_by:
++        meta_parts.append(f"Owner: {sanitize_terminal_text(item.owned_by)}")
++    lines.append(" · ".join(meta_parts))
++    if item.description:
++        clean_desc = " ".join(sanitize_terminal_text(item.description).split())
++        if len(clean_desc) > 220:
++            clean_desc = clean_desc[:217].rstrip() + "..."
++        lines.append(f"Description: {clean_desc}")
++    return "\n".join(lines)
+diff --git a/src/em_harness/llm/openai_compat.py b/src/em_harness/llm/openai_compat.py
+index 56fd016..1da67fd 100644
+--- a/src/em_harness/llm/openai_compat.py
++++ b/src/em_harness/llm/openai_compat.py
+@@ -13,12 +13,14 @@ from em_harness.llm.base import (
+     LLMProvider,
+     LLMResponse,
+     Message,
++    ProviderAPIError,
+     StreamChunk,
+     ToolCall,
+     ToolDefinition,
+     create_http_client,
+     emit_response_chunks,
+     enrich_protocol_error,
++    extract_api_error_detail,
+     extract_inline_think_tags,
+     parse_json_object_response,
+     raise_for_status_with_detail,
+@@ -73,6 +75,13 @@ class _OpenAIStreamAccumulator:
+         if not isinstance(data, dict):
+             return
+ 
++        if "error" in data and data["error"]:
++            detail = extract_api_error_detail(json.dumps(data))
++            raise ProviderAPIError(
++                f"API stream error: {detail or str(data['error'])}",
++                raw_detail=detail,
++            )
++
+         if data.get("model"):
+             self._model = str(data["model"])
+ 
+@@ -262,6 +271,12 @@ class OpenAICompatibleProvider(LLMProvider):
+         return url, headers, payload
+ 
+     def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        if "error" in data and data["error"]:
++            detail = extract_api_error_detail(json.dumps(data))
++            raise ProviderAPIError(
++                f"API error: {detail or str(data['error'])}",
++                raw_detail=detail,
++            )
+         choices = data.get("choices") or []
+         if not choices:
+             return LLMResponse(content="", model=str(data.get("model", self.model)))
+@@ -455,3 +470,9 @@ class OpenAICompatibleProvider(LLMProvider):
+             return fallback_resp
+ 
+         raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
++
++    async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
++        return await self._request_title_via_complete(
++            system_prompt=system_prompt,
++            user_prompt=user_prompt,
++        )
+diff --git a/src/em_harness/llm/titling.py b/src/em_harness/llm/titling.py
+new file mode 100644
+index 0000000..7dbe026
+--- /dev/null
++++ b/src/em_harness/llm/titling.py
+@@ -0,0 +1,135 @@
++"""Automatic ChatGPT-style chat title generation with fast local fallback."""
++
++from __future__ import annotations
++
++import asyncio
++import re
++
++from em_harness.llm.base import LLMProvider, extract_inline_think_tags
++from em_harness.security.sanitizer import sanitize_terminal_text
++
++TITLE_SYSTEM_PROMPT = (
++    "You create concise, descriptive chat titles like ChatGPT. "
++    "Given the opening message of a conversation, respond with ONLY a short title "
++    "(3 to 6 words, maximum 55 characters). Do not include quotes, markdown, numbering, "
++    "prefixes like 'Title:', or trailing punctuation."
++)
++
++_LEADING_PREFIX_RE = re.compile(
++    r"^(?:title\s*:\s*|chat\s*title\s*:\s*|#+\s*|[-*•]\s*|\d+[.)]\s*)+",
++    re.IGNORECASE,
++)
++_FILLER_LEAD_RE = re.compile(
++    r"^(?:(?:hi|hello|hey)\s*[,!.:-]*\s*)?(?:please\s+|can you\s+|could you\s+|would you\s+|help me\s+)+",
++    re.IGNORECASE,
++)
++
++
++def clean_generated_title(raw: str, *, max_len: int = 60) -> str:
++    """Normalize raw LLM output into a clean single-line chat title."""
++    if not raw:
++        return ""
++    _, remainder = extract_inline_think_tags(raw)
++    text = sanitize_terminal_text(remainder).strip()
++    if not text:
++        return ""
++
++    # Pick the first non-empty line
++    first_line = ""
++    for line in text.splitlines():
++        candidate = line.strip()
++        if candidate:
++            first_line = candidate
++            break
++    if not first_line:
++        return ""
++
++    # Strip common prefixes and wrapping quotes/markdown
++    cleaned = _LEADING_PREFIX_RE.sub("", first_line).strip()
++    cleaned = cleaned.strip("\"'`*_~")
++    cleaned = _LEADING_PREFIX_RE.sub("", cleaned).strip()
++    cleaned = cleaned.strip("\"'`*_~")
++    cleaned = " ".join(cleaned.split())
++    cleaned = cleaned.rstrip(".:;,-")
++
++    if not cleaned:
++        return ""
++    if len(cleaned) <= max_len:
++        return cleaned
++    truncated = cleaned[: max(10, max_len - 3)].rsplit(" ", 1)[0].strip()
++    if not truncated:
++        truncated = cleaned[: max(10, max_len - 3)].strip()
++    return f"{truncated}..."
++
++
++def derive_fallback_title(first_message: str, *, max_len: int = 60) -> str:
++    """Build a readable local chat title when an LLM title call is unavailable or fails."""
++    safe = sanitize_terminal_text(first_message).strip()
++    if not safe:
++        return "New chat"
++
++    first_line = ""
++    for line in safe.splitlines():
++        stripped = line.strip()
++        if stripped:
++            first_line = stripped
++            break
++    if not first_line:
++        return "New chat"
++
++    # Strip code fence ticks and collapse whitespace
++    candidate = first_line.lstrip("#>`*- ").strip()
++    candidate = " ".join(candidate.split())
++    trimmed = _FILLER_LEAD_RE.sub("", candidate).strip()
++    if len(trimmed) >= 4:
++        candidate = trimmed
++
++    if candidate and candidate[0].islower():
++        candidate = candidate[0].upper() + candidate[1:]
++
++    candidate = candidate.rstrip(".!?;:")
++    if not candidate:
++        return "New chat"
++    if len(candidate) <= max_len:
++        return candidate
++    cut = candidate[: max(10, max_len - 3)].rsplit(" ", 1)[0].strip()
++    if not cut:
++        cut = candidate[: max(10, max_len - 3)].strip()
++    return f"{cut}..."
++
++
++async def generate_chat_title(
++    provider: LLMProvider | None,
++    first_user_message: str,
++    first_assistant_reply: str = "",
++    *,
++    timeout_seconds: float = 15.0,
++) -> str:
++    """Generate a concise ChatGPT-style title for a new chat, with safe local fallback."""
++    fallback = derive_fallback_title(first_user_message)
++    if provider is None:
++        return fallback
++
++    user_excerpt = sanitize_terminal_text(first_user_message).strip()[:600]
++    if not user_excerpt:
++        return fallback
++
++    prompt_parts = [f"User message:\n{user_excerpt}"]
++    reply_excerpt = sanitize_terminal_text(first_assistant_reply).strip()[:300]
++    if reply_excerpt:
++        prompt_parts.append(f"Assistant reply snippet:\n{reply_excerpt}")
++    user_prompt = "\n\n".join(prompt_parts)
++
++    try:
++        raw_title = await asyncio.wait_for(
++            provider.generate_title(
++                system_prompt=TITLE_SYSTEM_PROMPT,
++                user_prompt=user_prompt,
++            ),
++            timeout=max(1.0, timeout_seconds),
++        )
++    except Exception:
++        return fallback
++
++    cleaned = clean_generated_title(raw_title)
++    return cleaned or fallback
+diff --git a/src/em_harness/tui/__init__.py b/src/em_harness/tui/__init__.py
+index 1eb9eff..b991546 100644
+--- a/src/em_harness/tui/__init__.py
++++ b/src/em_harness/tui/__init__.py
+@@ -6,6 +6,7 @@ from em_harness.tui.widgets import (
+     ChatScroll,
+     ClipboardInput,
+     ClipboardTextArea,
++    CompactActionButton,
+     CompactionActivityBox,
+     copy_text_to_clipboard,
+     MarkdownMessageBox,
+@@ -21,6 +22,7 @@ __all__ = [
+     "ChatScroll",
+     "ClipboardInput",
+     "ClipboardTextArea",
++    "CompactActionButton",
+     "CompactionActivityBox",
+     "copy_text_to_clipboard",
+     "EMHarnessApp",
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index c2a37d5..710e5b8 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -16,7 +16,12 @@ from textual.widgets import Button, Static, TextArea
+ from em_harness import __version__
+ from em_harness.config import get_harness_home, load_settings, save_settings
+ from em_harness.history.store import ChatHistoryStore
+-from em_harness.llm.base import Message, StreamChunk, ToolCall
++from em_harness.llm.base import Message, StreamChunk, ToolCall, format_api_error
++from em_harness.llm.titling import (
++    clean_generated_title,
++    derive_fallback_title,
++    generate_chat_title,
++)
+ from em_harness.llm.context import (
+     ContextCompactor,
+     build_message_stats,
+@@ -164,6 +169,47 @@ class EMHarnessApp(App[None]):
+         margin-left: 1;
+         min-width: 10;
+     }
++    CompactActionButton,
++    CompactActionButton.-style-default,
++    CompactActionButton.-style-flat,
++    MarkdownMessageBox .msg-select-btn,
++    MarkdownMessageBox .msg-copy-btn,
++    SystemNoticeBox .notice-copy-btn,
++    ToolActivityBox .activity-copy-btn {
++        height: 1;
++        min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 10;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
++        background: #1e293b;
++        color: #e2e8f0;
++        text-style: none;
++    }
++    CompactActionButton:hover,
++    MarkdownMessageBox .msg-select-btn:hover,
++    MarkdownMessageBox .msg-copy-btn:hover,
++    SystemNoticeBox .notice-copy-btn:hover,
++    ToolActivityBox .activity-copy-btn:hover {
++        background: #334155;
++        color: #f8fafc;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++    }
++    CompactActionButton.copied,
++    MarkdownMessageBox .msg-copy-btn.copied,
++    SystemNoticeBox .notice-copy-btn.copied,
++    ToolActivityBox .activity-copy-btn.copied {
++        background: #166534;
++        color: #dcfce7;
++    }
+     """
+ 
+     def __init__(
+@@ -198,10 +244,14 @@ class EMHarnessApp(App[None]):
+             threshold_ratio=self.settings.llm.compaction_threshold
+         )
+         self.active_session_id: str | None = initial_session_id
++        self._active_chat_title: str = ""
++        self._pending_title_session_id: str | None = None
++        self._pending_title_user_text: str = ""
+         self._busy = False
+         self._compacting = False
+         self._mcp_startup_task: asyncio.Task[None] | None = None
+         self._active_turn_task: asyncio.Task[None] | None = None
++        self._title_task: asyncio.Task[None] | None = None
+         self._pending_approval_future: asyncio.Future[bool] | None = None
+         self._pending_approval_call: ToolCall | None = None
+         self._pending_approval_modal: Any | None = None
+@@ -422,6 +472,63 @@ class EMHarnessApp(App[None]):
+         self._persist_message_if_allowed(msg)
+         self._refresh_context_bar()
+ 
++    def _format_error_notice(
++        self,
++        exc: BaseException,
++        *,
++        context: str = "",
++        include_provider: bool = False,
++    ) -> str:
++        """Format an exception into a clear, redacted, non-empty error notice string."""
++        provider_name = self.settings.llm.provider if include_provider else ""
++        model_name = self.settings.llm.model if include_provider else ""
++        base_url = self.settings.llm.base_url if include_provider else ""
++        raw_detail = format_api_error(
++            exc,
++            provider=provider_name,
++            model=model_name,
++            url=base_url,
++        )
++        safe_detail = sanitize_terminal_text(self.vault.redact(raw_detail)).strip()
++        if not safe_detail:
++            safe_detail = f"{type(exc).__name__}: unexpected error"
++        if context:
++            return f"[error] {context}: {safe_detail}"
++        if include_provider:
++            return f"[API error] {safe_detail}"
++        return f"[error] {safe_detail}"
++
++    async def _generate_and_apply_chat_title(
++        self,
++        session_id: str,
++        first_user_message: str,
++        first_assistant_reply: str = "",
++        provider: Any | None = None,
++    ) -> str:
++        """Generate a ChatGPT-style title for a new session and persist it to disk."""
++        title_provider = provider
++        if title_provider is None:
++            try:
++                title_provider = self._create_llm_provider()
++            except Exception:
++                title_provider = None
++        title = await generate_chat_title(
++            title_provider,
++            first_user_message,
++            first_assistant_reply,
++        )
++        if not title:
++            return self._active_chat_title
++        try:
++            updated = self.history_store.update_session_title(session_id, title)
++            final_title = updated.title if updated is not None else title
++        except Exception:
++            final_title = title
++        if self.active_session_id == session_id:
++            self._active_chat_title = final_title
++            self._refresh_context_bar()
++        return final_title
++
+     def _prompt_unknown_context_window(self) -> None:
+         from em_harness.tui.modals import ContextWindowModal
+ 
+@@ -488,6 +595,8 @@ class EMHarnessApp(App[None]):
+             self._active_turn_task.cancel()
+         if self._mcp_startup_task is not None and not self._mcp_startup_task.done():
+             self._mcp_startup_task.cancel()
++        if self._title_task is not None and not self._title_task.done():
++            self._title_task.cancel()
+         try:
+             await self.mode_manager.mcp_manager.shutdown_all()
+         except Exception:
+@@ -530,10 +639,15 @@ class EMHarnessApp(App[None]):
+         mode_name = sanitize_terminal_text(self.mode_manager.active_mode.metadata.name)
+         stream_label = "on" if self.settings.llm.stream_enabled else "off"
+         approval_short = APPROVAL_POLICY_SHORT_LABELS[self.settings.approval_policy]
++        chat_part = (
++            f"  ·  Chat: {sanitize_terminal_text(self._active_chat_title)}"
++            if self._active_chat_title
++            else ""
++        )
+         return (
+             f"{provider_name}: {model_id} [{self.settings.llm.provider}] · Mode: {mode_name} "
+             f"· Stream: {stream_label} · Approval: {approval_short}\n"
+-            f"Context Window Used: {usage_str}  [{meter}]"
++            f"Context Window Used: {usage_str}  [{meter}]{chat_part}"
+         )
+ 
+     def _refresh_context_bar(self, *, extra_output_tokens: int = 0) -> None:
+@@ -844,7 +958,7 @@ class EMHarnessApp(App[None]):
+             if self._current_context_window() is None:
+                 self._prompt_unknown_context_window()
+ 
+-        self.push_screen(SettingsModal(self.settings, self.workspace), callback=_after_save)
++        self.push_screen(SettingsModal(self.settings, self.workspace, vault=self.vault), callback=_after_save)
+ 
+     def action_open_secrets(self) -> None:
+         from em_harness.tui.modals import SecretsModal
+@@ -868,7 +982,7 @@ class EMHarnessApp(App[None]):
+                     self._append_loaded_mcp_notices()
+             except Exception as exc:
+                 self._append_notice(
+-                    f"[error] Failed reloading mode configuration: {sanitize_terminal_text(str(exc))}",
++                    self._format_error_notice(exc, context="Failed reloading mode configuration"),
+                     level="error",
+                 )
+         self._refresh_status_bar()
+@@ -918,10 +1032,14 @@ class EMHarnessApp(App[None]):
+         try:
+             msgs = self.history_store.load_messages(session_id)
+         except Exception as exc:
+-            self._append_notice(f"[error] {sanitize_terminal_text(str(exc))}", level="error")
++            self._append_notice(self._format_error_notice(exc), level="error")
+             return
+ 
+         self.active_session_id = session_id
++        meta = self.history_store.get_session_meta(session_id)
++        self._active_chat_title = meta.title if meta is not None else ""
++        self._pending_title_session_id = None
++        self._pending_title_user_text = ""
+         self.mode_manager.conversation = msgs
+         self._clear_chat_view()
+         self._append_notice(
+@@ -972,13 +1090,16 @@ class EMHarnessApp(App[None]):
+                     self.history_store.delete_session(sid)
+                     if self.active_session_id == sid:
+                         self.active_session_id = None
++                        self._active_chat_title = ""
++                        self._pending_title_session_id = None
++                        self._pending_title_user_text = "" 
+                     self._append_notice(
+                         f"[history] Deleted chat session '{sanitize_terminal_text(sid)}'.",
+                         level="warning",
+                     )
+                 except Exception as exc:
+                     self._append_notice(
+-                        f"[error] {sanitize_terminal_text(self.vault.redact(str(exc)))}",
++                        self._format_error_notice(exc),
+                         level="error",
+                     )
+ 
+@@ -990,6 +1111,9 @@ class EMHarnessApp(App[None]):
+     def _start_new_chat(self) -> None:
+         self.mode_manager.conversation.clear()
+         self.active_session_id = None
++        self._active_chat_title = ""
++        self._pending_title_session_id = None
++        self._pending_title_user_text = "" 
+         self._clear_chat_view()
+         report = self.memory_manager.unload_unused(
+             mode_manager=self.mode_manager, messages=self.mode_manager.conversation
+@@ -1020,8 +1144,7 @@ class EMHarnessApp(App[None]):
+                     )
+                 except Exception as exc:
+                     self._append_notice(
+-                        f"[error] Failed to apply staged changes: "
+-                        f"{sanitize_terminal_text(self.vault.redact(str(exc)))}",
++                        self._format_error_notice(exc, context="Failed to apply staged changes"),
+                         level="error",
+                     )
+             else:
+@@ -1079,7 +1202,7 @@ class EMHarnessApp(App[None]):
+                 self._apply_git_rollback(target_sha)
+             except Exception as exc:
+                 self._append_notice(
+-                    f"[error] {sanitize_terminal_text(self.vault.redact(str(exc)))}",
++                    self._format_error_notice(exc),
+                     level="error",
+                 )
+ 
+@@ -1160,7 +1283,16 @@ class EMHarnessApp(App[None]):
+                 on_progress=_on_compact_progress,
+             )
+         except Exception as exc:
+-            err_msg = sanitize_terminal_text(self.vault.redact(str(exc)))
++            err_msg = sanitize_terminal_text(
++                self.vault.redact(
++                    format_api_error(
++                        exc,
++                        provider=self.settings.llm.provider,
++                        model=self.settings.llm.model,
++                        url=self.settings.llm.base_url,
++                    )
++                )
++            )
+             activity_box.mark_failed(f"[compact] Failed: {err_msg}")
+             raise
+ 
+@@ -1266,8 +1398,18 @@ class EMHarnessApp(App[None]):
+             context_window=self._current_context_window(),
+         )
+         user_msg.stats = user_stats
++        was_new_session = (
++            self.active_session_id is None
++            and self.mode_manager.active_mode.metadata.name != "customization"
++        )
+         self._append_user_box(safe_user_text, stats=format_message_stats(user_stats))
+         self._persist_message_if_allowed(user_msg)
++        if was_new_session and self.active_session_id:
++            initial_title = derive_fallback_title(safe_user_text)
++            self.history_store.update_session_title(self.active_session_id, initial_title)
++            self._active_chat_title = initial_title
++            self._pending_title_session_id = self.active_session_id
++            self._pending_title_user_text = safe_user_text
+         self._refresh_context_bar()
+ 
+         # Spawn generation in a non-blocking asyncio Task so scrolling, Stop button,
+@@ -1631,7 +1773,7 @@ class EMHarnessApp(App[None]):
+             if self.is_running:
+                 try:
+                     self._append_notice(
+-                        f"[error] {sanitize_terminal_text(self.vault.redact(str(exc)))}",
++                        self._format_error_notice(exc, include_provider=True),
+                         level="error",
+                     )
+                 except NoMatches:
+@@ -1646,6 +1788,26 @@ class EMHarnessApp(App[None]):
+             self.memory_manager.prune_old_thinking(self.mode_manager.conversation)
+             self._refresh_status_bar()
+ 
++        if (
++            self._pending_title_session_id
++            and self._pending_title_session_id == self.active_session_id
++            and self.mode_manager.active_mode.metadata.name != "customization"
++        ):
++            title_sid = self._pending_title_session_id
++            title_user_text = self._pending_title_user_text
++            self._pending_title_session_id = None
++            self._pending_title_user_text = ""
++            reply_preview = getattr(turn, "final_text", "") or ""
++            if self._title_task is not None and not self._title_task.done():
++                self._title_task.cancel()
++            self._title_task = asyncio.create_task(
++                self._generate_and_apply_chat_title(
++                    title_sid,
++                    title_user_text,
++                    reply_preview,
++                    provider=provider,
++                )
++            )
+         if turn.usage:
+             reasoning_tok = turn.usage.get("reasoning_tokens")
+             if reasoning_tok:
+@@ -1674,6 +1836,9 @@ class EMHarnessApp(App[None]):
+                 bundle = await self.mode_manager.switch_mode(target_mode, user_approved=True)
+                 if will_wipe:
+                     self.active_session_id = None
++                    self._active_chat_title = ""
++                    self._pending_title_session_id = None
++                    self._pending_title_user_text = "" 
+                     self._clear_chat_view()
+                     self._append_notice(
+                         "[isolated] Conversation history wiped upon entering customization mode.",
+@@ -1689,7 +1854,7 @@ class EMHarnessApp(App[None]):
+                 )
+                 self._refresh_status_bar()
+             except Exception as exc:
+-                self._append_notice(f"[error] {sanitize_terminal_text(str(exc))}", level="error")
++                self._append_notice(self._format_error_notice(exc), level="error")
+ 
+         self.push_screen(
+             ModeSwitchModal(target_mode=target_mode, reason=reason, will_wipe_context=will_wipe),
+@@ -1704,7 +1869,7 @@ class EMHarnessApp(App[None]):
+             self._append_notice(
+                 "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
+                 "/settings | /provider [list|use <id> [model]] | /model [model_id] | /secrets | /modes | /mode <base|agent|customization|...> | "
+-                "/chats | /new | /thinking [on|off|show|hide|low|medium|high] | /compact | "
++                "/chats | /new | /rename <title> | /thinking [on|off|show|hide|low|medium|high] | /compact | "
+                 "/context <tokens> | /review | /history | /rollback <sha> | /unload | /clear | /quit",
+                 level="info",
+             )
+@@ -1796,7 +1961,7 @@ class EMHarnessApp(App[None]):
+                     if self._current_context_window() is None:
+                         self._prompt_unknown_context_window()
+                 except KeyError as exc:
+-                    self._append_notice(f"[error] {sanitize_terminal_text(str(exc))}", level="error")
++                    self._append_notice(self._format_error_notice(exc), level="error")
+                 return
+             self._append_notice(
+                 "[error] Usage: /provider | /provider list | /provider use <profile_id> [model_id]",
+@@ -1835,7 +2000,7 @@ class EMHarnessApp(App[None]):
+                 if ctx_w is None:
+                     self._prompt_unknown_context_window()
+             except KeyError as exc:
+-                self._append_notice(f"[error] {sanitize_terminal_text(str(exc))}", level="error")
++                self._append_notice(self._format_error_notice(exc), level="error")
+         elif cmd in ("/secrets", "/secret"):
+             self.action_open_secrets()
+         elif cmd == "/modes":
+@@ -1844,6 +2009,25 @@ class EMHarnessApp(App[None]):
+             self.action_open_chats()
+         elif cmd == "/new":
+             self._start_new_chat()
++        elif cmd == "/rename":
++            if self.mode_manager.active_mode.metadata.name == "customization":
++                self._append_notice(
++                    "[isolated] Chat naming is disabled in customization mode.",
++                    level="warning",
++                )
++                return
++            raw_title = cmd_line[len(parts[0]) :].strip()
++            new_title = clean_generated_title(raw_title, max_len=80)
++            if not new_title:
++                self._append_notice("[error] Usage: /rename <new chat title>", level="error")
++                return
++            sid = self._ensure_regular_session()
++            if sid:
++                self.history_store.update_session_title(sid, new_title)
++            self._active_chat_title = new_title
++            self._pending_title_session_id = None
++            self._append_notice(f"[chat] Renamed chat to '{new_title}'.", level="success")
++            self._refresh_status_bar()
+         elif cmd == "/thinking":
+             arg = parts[1].lower() if len(parts) >= 2 else "toggle"
+             if arg == "on":
+@@ -1930,7 +2114,7 @@ class EMHarnessApp(App[None]):
+                     self._apply_git_rollback(parts[1])
+                 except Exception as exc:
+                     self._append_notice(
+-                        f"[error] {sanitize_terminal_text(self.vault.redact(str(exc)))}",
++                        self._format_error_notice(exc),
+                         level="error",
+                     )
+         else:
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index 45f1c2f..2fc911f 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import json
+ from pathlib import Path
+ from typing import Any, Literal
+@@ -26,6 +27,12 @@ from em_harness.config import (
+     slugify_provider_id,
+ )
+ from em_harness.llm.context import resolve_context_window
++from em_harness.llm.base import DiscoveredModel, format_api_error
++from em_harness.llm.models_api import (
++    fetch_provider_models,
++    format_discovered_model_details,
++    format_discovered_model_option,
++)
+ from em_harness.tui.approval_format import (
+     format_raw_json_preview,
+     format_tool_approval_markdown,
+@@ -305,6 +312,25 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+         border: solid #1e293b;
+         height: auto;
+     }
++    #set-fetch-status {
++        margin-top: 1;
++        color: #7dd3fc;
++        height: auto;
++    }
++    #set-fetch-status.fetch-error {
++        color: #fca5a5;
++    }
++    #set-fetch-status.fetch-ok {
++        color: #86efac;
++    }
++    #set-fetched-model-details {
++        margin-top: 1;
++        padding: 0 1;
++        color: #cbd5e1;
++        background: #0c172b;
++        border: solid #1e293b;
++        height: auto;
++    }
+     .switch-row {
+         height: auto;
+         margin-top: 1;
+@@ -323,15 +349,25 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+     }
+     """
+ 
+-    def __init__(self, settings: HarnessSettings, workspace: Path) -> None:
++    def __init__(
++        self,
++        settings: HarnessSettings,
++        workspace: Path,
++        *,
++        vault: SecretVault | None = None,
++    ) -> None:
+         super().__init__()
+         self._settings = settings.model_copy(deep=True)
+         self._workspace = workspace
++        self._vault: SecretVault = vault if vault is not None else SecretVault()
+         self._profiles: list[ProviderProfile] = [
+             prof.model_copy(deep=True) for prof in self._settings.providers
+         ]
+         self._selected_profile_id: str = self._settings.get_active_provider().id
+         self._syncing_fields: bool = False
++        self._discovered_models: list[DiscoveredModel] = []
++        self._discovered_by_id: dict[str, DiscoveredModel] = {}
++        self._fetch_models_task: asyncio.Task[None] | None = None
+ 
+     def _current_profile(self) -> ProviderProfile:
+         for prof in self._profiles:
+@@ -420,6 +456,28 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 )
+                 yield Static(self._format_models_summary(prof), id="set-models-summary", markup=False)
+ 
++                with Horizontal(classes="inline-actions"):
++                    yield Button("Fetch Models from API", id="btn-fetch-models", variant="primary")
++                    yield Button(
++                        "+ Add All Fetched",
++                        id="btn-add-all-fetched",
++                        variant="success",
++                        disabled=True,
++                    )
++                yield Static("", id="set-fetch-status", markup=False)
++                yield Static("Discovered Models from Provider API (select to auto-fill ID & details)", classes="field-label")
++                yield Select(
++                    [],
++                    allow_blank=True,
++                    prompt="Click 'Fetch Models from API' to query /models",
++                    id="set-fetched-model-select",
++                )
++                yield Static(
++                    "No API model selected yet. Click 'Fetch Models from API' to load available models and token limits.",
++                    id="set-fetched-model-details",
++                    markup=False,
++                )
++
+                 yield Static("Model ID (edit active or enter a new Model ID to add)", classes="field-label")
+                 yield Input(value=active_entry.model_id, id="set-model")
+                 yield Static("Context Window Size for This Model (tokens, optional)", classes="field-label")
+@@ -662,6 +720,120 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             self.query_one("#set-thinking-budget", Input).value = str(prof.thinking_budget_tokens)
+         finally:
+             self._syncing_fields = False
++        self._reset_discovered_models()
++
++    def _reset_discovered_models(self) -> None:
++        self._discovered_models = []
++        self._discovered_by_id = {}
++        try:
++            sel = self.query_one("#set-fetched-model-select", Select)
++            with sel.prevent(Select.Changed):
++                sel.set_options([])
++                sel.value = Select.BLANK
++            status = self.query_one("#set-fetch-status", Static)
++            status.remove_class("fetch-error", "fetch-ok")
++            status.update("")
++            self.query_one("#set-fetched-model-details", Static).update(
++                "No API model selected yet. Click 'Fetch Models from API' to load available models and token limits."
++            )
++            self.query_one("#btn-add-all-fetched", Button).disabled = True
++        except NoMatches:
++            pass
++
++    def _apply_discovered_model_to_inputs(self, info: DiscoveredModel) -> None:
++        self._syncing_fields = True
++        try:
++            self.query_one("#set-model", Input).value = info.model_id
++            self.query_one("#set-context-window", Input).value = (
++                str(info.context_window_tokens)
++                if info.context_window_tokens is not None
++                else ""
++            )
++            if info.max_output_tokens is not None:
++                self.query_one("#set-max-tokens", Input).value = str(info.max_output_tokens)
++            self.query_one("#set-fetched-model-details", Static).update(
++                format_discovered_model_details(info)
++            )
++            self._refresh_max_tokens_placeholder()
++        finally:
++            self._syncing_fields = False
++
++    async def _fetch_models_from_api(self) -> None:
++        try:
++            status = self.query_one("#set-fetch-status", Static)
++            fetch_btn = self.query_one("#btn-fetch-models", Button)
++        except NoMatches:
++            return
++
++        proto_val = self.query_one("#set-provider", Select).value
++        proto_str = str(proto_val) if proto_val is not Select.BLANK else self._current_profile().provider
++        proto: ProviderType = proto_str if proto_str in ("openai", "anthropic", "gemini") else "openai"  # type: ignore[assignment]
++        base_url = self.query_one("#set-base-url", Input).value.strip()
++        secret_ref = self.query_one("#set-secret-ref", Input).value.strip()
++        try:
++            timeout_s = float(self.query_one("#set-timeout", Input).value.strip() or "20")
++        except ValueError:
++            timeout_s = 20.0
++
++        status.remove_class("fetch-error", "fetch-ok")
++        status.update(f"Fetching model list from {sanitize_terminal_text(base_url)}/models ...")
++        fetch_btn.disabled = True
++        try:
++            api_key = self._vault.resolve_text(secret_ref) if secret_ref else ""
++            models = await fetch_provider_models(
++                provider=proto,
++                base_url=base_url,
++                api_key=api_key,
++                timeout_seconds=min(max(timeout_s, 5.0), 30.0),
++            )
++            if not self.is_mounted:
++                return
++            self._discovered_models = models
++            self._discovered_by_id = {m.model_id: m for m in models}
++            sel = self.query_one("#set-fetched-model-select", Select)
++            if not models:
++                with sel.prevent(Select.Changed):
++                    sel.set_options([])
++                    sel.value = Select.BLANK
++                self.query_one("#btn-add-all-fetched", Button).disabled = True
++                status.add_class("fetch-error")
++                status.update(
++                    f"API returned 0 models from {sanitize_terminal_text(base_url)}/models."
++                )
++                return
++
++            options = [(format_discovered_model_option(m), m.model_id) for m in models]
++            with sel.prevent(Select.Changed):
++                sel.set_options(options)
++                sel.value = models[0].model_id
++            self._apply_discovered_model_to_inputs(models[0])
++            self.query_one("#btn-add-all-fetched", Button).disabled = False
++            status.add_class("fetch-ok")
++            status.update(
++                f"Fetched {len(models)} model(s) from API. Pick a model below or click '+ Add All Fetched'."
++            )
++        except asyncio.CancelledError:
++            return
++        except Exception as exc:
++            if not self.is_mounted:
++                return
++            detail = sanitize_terminal_text(
++                self._vault.redact(
++                    format_api_error(exc, provider=proto, url=f"{base_url.rstrip('/')}/models")
++                )
++            )
++            status.add_class("fetch-error")
++            status.update(f"Failed fetching models: {detail}")
++        finally:
++            if self.is_mounted:
++                try:
++                    self.query_one("#btn-fetch-models", Button).disabled = False
++                except NoMatches:
++                    pass
++
++    def on_unmount(self) -> None:
++        if self._fetch_models_task is not None and not self._fetch_models_task.done():
++            self._fetch_models_task.cancel()
+ 
+     def _new_unique_profile_id(self, base_name: str, server_type: ProviderType) -> str:
+         base = slugify_provider_id(base_name, fallback=f"{server_type}-provider")
+@@ -717,6 +889,11 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 self._refresh_max_tokens_placeholder()
+             finally:
+                 self._syncing_fields = False
++        elif sid == "set-fetched-model-select":
++            chosen = str(event.value)
++            info = self._discovered_by_id.get(chosen)
++            if info is not None:
++                self._apply_discovered_model_to_inputs(info)
+ 
+     def action_cancel_modal(self) -> None:
+         self.dismiss(None)
+@@ -784,6 +961,40 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             self._load_profile_into_inputs(self._profiles[0])
+             return
+ 
++        if bid == "btn-fetch-models":
++            if self._fetch_models_task is not None and not self._fetch_models_task.done():
++                self._fetch_models_task.cancel()
++            self._fetch_models_task = asyncio.create_task(self._fetch_models_from_api())
++            return
++
++        if bid == "btn-add-all-fetched":
++            if not self._discovered_models:
++                err.update("Fetch models from the API first before importing.")
++                return
++            prof = self._current_profile()
++            selected_val = self.query_one("#set-fetched-model-select", Select).value
++            selected_id = str(selected_val) if selected_val is not Select.BLANK else self._discovered_models[0].model_id
++            for info in self._discovered_models:
++                prof.upsert_model(
++                    info.model_id,
++                    context_window_tokens=info.context_window_tokens,
++                    max_tokens=info.max_output_tokens,
++                    activate=(info.model_id == selected_id),
++                )
++            self._syncing_fields = True
++            try:
++                self._refresh_profile_selector()
++                self._refresh_model_selector(prof)
++                status = self.query_one("#set-fetch-status", Static)
++                status.remove_class("fetch-error")
++                status.add_class("fetch-ok")
++                status.update(
++                    f"Added/updated {len(self._discovered_models)} fetched model(s) on '{sanitize_terminal_text(prof.name)}'."
++                )
++            finally:
++                self._syncing_fields = False
++            return
++
+         if bid == "btn-upsert-model":
+             try:
+                 prof = self._current_profile()
+@@ -791,7 +1002,18 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 if not model_id:
+                     raise ValueError("Model ID cannot be empty.")
+                 ctx_override = self._parse_context_window_input()
+-                prof.upsert_model(model_id, context_window_tokens=ctx_override, activate=True)
++                max_out = self._parse_max_tokens_input()
++                discovered = self._discovered_by_id.get(model_id)
++                if ctx_override is None and discovered is not None:
++                    ctx_override = discovered.context_window_tokens
++                if max_out is None and discovered is not None:
++                    max_out = discovered.max_output_tokens
++                prof.upsert_model(
++                    model_id,
++                    context_window_tokens=ctx_override,
++                    max_tokens=max_out,
++                    activate=True,
++                )
+                 self._syncing_fields = True
+                 try:
+                     self._refresh_profile_selector()
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index c115a4e..cc0b979 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ from datetime import datetime
++import inspect
+ import shutil
+ import subprocess
+ import sys
+@@ -121,6 +122,74 @@ class ChatScroll(VerticalScroll):
+             self.auto_follow = True
+ 
+ 
++_BUTTON_SUPPORTS_COMPACT = "compact" in inspect.signature(Button.__init__).parameters
++
++
++class CompactActionButton(Button):
++    """Single-row borderless action button whose label is never clipped by tall Button borders."""
++
++    DEFAULT_CSS = """
++    CompactActionButton {
++        height: 1;
++        min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 8;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
++        background: #1e293b;
++        color: #e2e8f0;
++        text-style: none;
++    }
++    CompactActionButton.-style-default,
++    CompactActionButton.-style-flat {
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        background: #1e293b;
++        color: #e2e8f0;
++    }
++    CompactActionButton:hover {
++        background: #334155;
++        color: #f8fafc;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++    }
++    CompactActionButton:focus {
++        background: #2563eb;
++        color: #ffffff;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        text-style: bold;
++    }
++    CompactActionButton.-active {
++        background: #0f172a;
++        color: #38bdf8;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++    }
++    CompactActionButton.copied {
++        background: #166534;
++        color: #dcfce7;
++    }
++    """
++
++    def __init__(self, label: str, *, tooltip: str = "", **kwargs: Any) -> None:
++        if _BUTTON_SUPPORTS_COMPACT and "compact" not in kwargs:
++            kwargs["compact"] = True
++        super().__init__(label, **kwargs)
++        if tooltip:
++            self.tooltip = tooltip
++
++
+ class MarkdownMessageBox(Vertical):
+     """Base bordered Markdown message box supporting live streaming and one-click/keyboard copy."""
+ 
+@@ -153,12 +222,16 @@ class MarkdownMessageBox(Vertical):
+     MarkdownMessageBox .msg-select-btn {
+         height: 1;
+         min-height: 1;
+-        min-width: 7;
++        max-height: 1;
++        width: auto;
++        min-width: 11;
+         padding: 0 1;
+         margin-left: 1;
+         border: none;
++        border-top: none;
++        border-bottom: none;
+         background: #1e293b;
+-        color: #cbd5e1;
++        color: #e2e8f0;
+     }
+     MarkdownMessageBox .msg-copy-btn:hover,
+     MarkdownMessageBox .msg-select-btn:hover {
+@@ -262,8 +335,16 @@ class MarkdownMessageBox(Vertical):
+ 
+     def compose(self) -> ComposeResult:
+         with Horizontal(classes="msg-toolbar"):
+-            self._select_btn = Button("Select", classes="msg-select-btn")
+-            self._copy_btn = Button("Copy", classes="msg-copy-btn")
++            self._select_btn = CompactActionButton(
++                "Select Text",
++                classes="msg-select-btn",
++                tooltip="Open selectable raw text to highlight and copy a snippet",
++            )
++            self._copy_btn = CompactActionButton(
++                "Copy Message",
++                classes="msg-copy-btn",
++                tooltip="Copy the entire message to clipboard",
++            )
+             yield self._select_btn
+             yield self._copy_btn
+         self._body_widget = Static(
+@@ -290,7 +371,7 @@ class MarkdownMessageBox(Vertical):
+ 
+         def _restore() -> None:
+             if self._copy_btn is not None and self._copy_btn.is_mounted:
+-                self._copy_btn.label = "Copy"
++                self._copy_btn.label = "Copy Message"
+                 self._copy_btn.remove_class("copied")
+ 
+         try:
+@@ -313,7 +394,7 @@ class MarkdownMessageBox(Vertical):
+                 await self._raw_view.remove()
+             self._raw_view = None
+             if self._select_btn is not None and self._select_btn.is_mounted:
+-                self._select_btn.label = "Select"
++                self._select_btn.label = "Select Text"
+             return False
+ 
+         self._raw_view_open = True
+@@ -324,7 +405,7 @@ class MarkdownMessageBox(Vertical):
+         else:
+             await self.mount(ta)
+         if self._select_btn is not None and self._select_btn.is_mounted:
+-            self._select_btn.label = "Hide"
++            self._select_btn.label = "Hide Text"
+         try:
+             ta.focus()
+         except Exception:
+@@ -614,7 +695,11 @@ class SystemNoticeBox(Horizontal):
+ 
+     def compose(self) -> ComposeResult:
+         self._body_widget = Static(self.notice_text, markup=False, classes="notice-body")
+-        self._copy_btn = Button("Copy", classes="notice-copy-btn")
++        self._copy_btn = CompactActionButton(
++            "Copy Notice",
++            classes="notice-copy-btn",
++            tooltip="Copy this notice to clipboard",
++        )
+         yield self._body_widget
+         yield self._copy_btn
+ 
+@@ -636,7 +721,7 @@ class SystemNoticeBox(Horizontal):
+ 
+         def _restore() -> None:
+             if self._copy_btn is not None and self._copy_btn.is_mounted:
+-                self._copy_btn.label = "Copy"
++                self._copy_btn.label = "Copy Notice"
+                 self._copy_btn.remove_class("copied")
+ 
+         try:
+@@ -933,7 +1018,11 @@ class ToolActivityBox(Horizontal):
+ 
+     def compose(self) -> ComposeResult:
+         self._body_widget = Static(self._render_line(), markup=False, classes="activity-body")
+-        self._copy_btn = Button("Copy", classes="activity-copy-btn")
++        self._copy_btn = CompactActionButton(
++            "Copy Activity",
++            classes="activity-copy-btn",
++            tooltip="Copy tool activity status to clipboard",
++        )
+         yield self._body_widget
+         yield self._copy_btn
+ 
+@@ -949,7 +1038,7 @@ class ToolActivityBox(Horizontal):
+ 
+         def _restore() -> None:
+             if self._copy_btn is not None and self._copy_btn.is_mounted:
+-                self._copy_btn.label = "Copy"
++                self._copy_btn.label = "Copy Activity"
+                 self._copy_btn.remove_class("copied")
+ 
+         try:
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index e085f20..2f117dc 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.10"
++    assert __version__ == "0.1.11"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.10"' in pyproject_text
++    assert 'version = "0.1.11"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.1.10" in app._format_status_bar()
++        assert "v0.1.11" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
+index 172e26f..89577a0 100644
+--- a/tests/test_v0110_audit_fixes.py
++++ b/tests/test_v0110_audit_fixes.py
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.1.10"
++    assert __version__ == "0.1.11"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.1.10"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.1.11"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+new file mode 100644
+index 0000000..6728c42
+--- /dev/null
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -0,0 +1,513 @@
++"""Regression and feature tests for EM Harness v0.1.11.
++
++Covers:
++1. Version bump to v0.1.11 (package, pyproject.toml, README highlights).
++2. Descriptive, borderless single-row message action buttons (CompactActionButton).
++3. Live API model discovery & metadata parsing (OpenAI/OpenRouter/llama.cpp, Anthropic, Gemini)
++   plus SettingsModal fetch/select/import integration.
++4. Automatic ChatGPT-style chat naming on the first message (LLM + local fallback),
++   header display, persistence, /rename, and customization-mode isolation.
++5. Detailed API error reporting (HTTP status + JSON error bodies, mid-stream SSE error events,
++   and empty-string httpx Timeout/ConnectError exceptions never rendering bare '[error]').
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++from pathlib import Path
++from typing import Any
++
++import httpx
++import pytest
++from textual.widgets import Button, Input, Select, Static
++
++from em_harness import __version__
++from em_harness.config import load_settings
++from em_harness.history.store import ChatHistoryStore
++from em_harness.llm import (
++    AnthropicCompatibleProvider,
++    DiscoveredModel,
++    GeminiCompatibleProvider,
++    LLMProvider,
++    LLMResponse,
++    Message,
++    OpenAICompatibleProvider,
++    ProviderAPIError,
++    clean_generated_title,
++    derive_fallback_title,
++    extract_api_error_detail,
++    fetch_provider_models,
++    format_api_error,
++    generate_chat_title,
++)
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.modals import ChatHistoryModal, SettingsModal
++from em_harness.tui.widgets import (
++    CompactActionButton,
++    SystemNoticeBox,
++    ToolActivityBox,
++)
++
++
++def test_v0111_version_metadata() -> None:
++    assert __version__ == "0.1.11"
++    repo_root = Path(__file__).resolve().parent.parent
++    assert 'version = "0.1.11"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    readme = (repo_root / "README.md").read_text(encoding="utf-8")
++    assert "### v0.1.11 Highlights" in readme
++    assert "v0.1.11" in readme
++
++
++# ---------------------------------------------------------------------------
++# 1. Descriptive, visible message action buttons
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_message_action_buttons_are_descriptive_and_borderless(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++
++        user_box = app._append_user_box("Check buttons")
++        think_box = app._append_thinking_box("Reasoning step", streaming=False)
++        asst_box = app._append_assistant_box("Done.", streaming=False)
++        notice_box = SystemNoticeBox("[info] Ready", level="info")
++        app._append_chat_widget(notice_box)
++        tool_box = ToolActivityBox(phase="done", tool_name="read_file")
++        tool_box.mark_complete("✓ Finished")
++        app._append_chat_widget(tool_box)
++        await pilot.pause()
++
++        for box in (user_box, think_box, asst_box):
++            sel_btn = box.query_one(".msg-select-btn", Button)
++            copy_btn = box.query_one(".msg-copy-btn", Button)
++            assert isinstance(sel_btn, CompactActionButton)
++            assert isinstance(copy_btn, CompactActionButton)
++            assert str(sel_btn.label) == "Select Text"
++            assert str(copy_btn.label) == "Copy Message"
++            assert sel_btn.region.height == 1
++            assert copy_btn.region.height == 1
++            assert sel_btn.styles.border_top[0] in ("", "none")
++            assert sel_btn.styles.border_bottom[0] in ("", "none")
++            assert copy_btn.styles.border_top[0] in ("", "none")
++            assert copy_btn.styles.border_bottom[0] in ("", "none")
++
++        await asst_box.toggle_select_view()
++        await pilot.pause()
++        assert str(asst_box.query_one(".msg-select-btn", Button).label) == "Hide Text"
++        await asst_box.toggle_select_view()
++        await pilot.pause()
++        assert str(asst_box.query_one(".msg-select-btn", Button).label) == "Select Text"
++
++        notice_btn = notice_box.query_one(".notice-copy-btn", Button)
++        tool_btn = tool_box.query_one(".activity-copy-btn", Button)
++        assert str(notice_btn.label) == "Copy Notice"
++        assert str(tool_btn.label) == "Copy Activity"
++        assert notice_btn.region.height == 1
++        assert tool_btn.region.height == 1
++
++
++# ---------------------------------------------------------------------------
++# 2. Live API model discovery & metadata + SettingsModal UI
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_fetch_provider_models_openai_llamacpp_anthropic_gemini() -> None:
++    # 1. OpenAI-compatible (OpenRouter + llama.cpp meta + /props fallback)
++    def _openai_handler(request: httpx.Request) -> httpx.Response:
++        if request.url.path == "/v1/models":
++            return httpx.Response(
++                200,
++                json={
++                    "data": [
++                        {
++                            "id": "openrouter/claude-sonnet",
++                            "name": "Claude Sonnet",
++                            "owned_by": "anthropic",
++                            "context_length": 200000,
++                            "top_provider": {"max_completion_tokens": 16384},
++                            "description": "Balanced reasoning model",
++                        },
++                        {
++                            "id": "/models/Inkling-2-Mini.gguf",
++                            "owned_by": "llamacpp",
++                        },
++                    ]
++                },
++            )
++        if request.url.path == "/props":
++            return httpx.Response(
++                200,
++                json={"default_generation_settings": {"n_ctx": 131072}},
++            )
++        return httpx.Response(404)
++
++    oa_models = await fetch_provider_models(
++        provider="openai",
++        base_url="http://127.0.0.1:8080/v1",
++        api_key="",
++        http_transport=httpx.MockTransport(_openai_handler),
++    )
++    assert len(oa_models) == 2
++    assert oa_models[0].model_id == "openrouter/claude-sonnet"
++    assert oa_models[0].context_window_tokens == 200000
++    assert oa_models[0].max_output_tokens == 16384
++    assert oa_models[0].owned_by == "anthropic"
++    assert oa_models[1].model_id == "/models/Inkling-2-Mini.gguf"
++    assert oa_models[1].context_window_tokens == 131072
++
++    # 2. Anthropic-compatible
++    def _anthropic_handler(request: httpx.Request) -> httpx.Response:
++        assert request.headers.get("x-api-key") == "sk-ant-test"
++        assert request.headers.get("anthropic-version") == "2023-06-01"
++        return httpx.Response(
++            200,
++            json={
++                "data": [
++                    {
++                        "id": "claude-sonnet-4-20250514",
++                        "display_name": "Claude Sonnet 4",
++                        "max_input_tokens": 200000,
++                        "max_tokens": 64000,
++                    }
++                ]
++            },
++        )
++
++    ant_models = await fetch_provider_models(
++        provider="anthropic",
++        base_url="https://api.anthropic.com/v1",
++        api_key="sk-ant-test",
++        http_transport=httpx.MockTransport(_anthropic_handler),
++    )
++    assert len(ant_models) == 1
++    assert ant_models[0].model_id == "claude-sonnet-4-20250514"
++    assert ant_models[0].display_name == "Claude Sonnet 4"
++    assert ant_models[0].context_window_tokens == 200000
++    assert ant_models[0].max_output_tokens == 64000
++
++    # 3. Gemini-compatible (header auth only, strips models/ prefix, filters generateContent)
++    def _gemini_handler(request: httpx.Request) -> httpx.Response:
++        assert request.headers.get("x-goog-api-key") == "gm-secret"
++        assert "key=" not in str(request.url)
++        return httpx.Response(
++            200,
++            json={
++                "models": [
++                    {
++                        "name": "models/gemini-2.5-pro",
++                        "displayName": "Gemini 2.5 Pro",
++                        "description": "Flagship multimodal reasoning",
++                        "inputTokenLimit": 1048576,
++                        "outputTokenLimit": 65536,
++                        "supportedGenerationMethods": ["generateContent", "countTokens"],
++                    },
++                    {
++                        "name": "models/text-embedding-004",
++                        "displayName": "Embedding",
++                        "inputTokenLimit": 2048,
++                        "supportedGenerationMethods": ["embedContent"],
++                    },
++                ]
++            },
++        )
++
++    gem_models = await fetch_provider_models(
++        provider="gemini",
++        base_url="https://generativelanguage.googleapis.com/v1beta",
++        api_key="gm-secret",
++        http_transport=httpx.MockTransport(_gemini_handler),
++    )
++    assert len(gem_models) == 1
++    assert gem_models[0].model_id == "gemini-2.5-pro"
++    assert gem_models[0].context_window_tokens == 1048576
++    assert gem_models[0].max_output_tokens == 65536
++
++
++@pytest.mark.asyncio
++async def test_settings_modal_fetches_and_imports_models_from_api(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    discovered = [
++        DiscoveredModel(
++            model_id="qwen2.5-coder-32b",
++            display_name="Qwen 2.5 Coder 32B",
++            context_window_tokens=65536,
++            max_output_tokens=8192,
++            owned_by="local",
++            description="Code specialist model",
++        ),
++        DiscoveredModel(
++            model_id="llama-3.3-70b",
++            context_window_tokens=131072,
++            max_output_tokens=4096,
++            owned_by="meta",
++        ),
++    ]
++
++    async def _fake_fetch(**_kwargs: Any) -> list[DiscoveredModel]:
++        return discovered
++
++    monkeypatch.setattr("em_harness.tui.modals.fetch_provider_models", _fake_fetch)
++
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    async with app.run_test(size=(140, 48)) as pilot:
++        await pilot.pause()
++        app.action_open_settings()
++        await pilot.pause()
++        assert isinstance(app.screen, SettingsModal)
++
++        fetch_btn = app.screen.query_one("#btn-fetch-models", Button)
++        fetch_btn.scroll_visible(animate=False)
++        await pilot.click("#btn-fetch-models")
++        if app.screen._fetch_models_task is not None:
++            await app.screen._fetch_models_task
++        await pilot.pause()
++
++        assert app.screen.query_one("#set-model", Input).value == "qwen2.5-coder-32b"
++        assert app.screen.query_one("#set-context-window", Input).value == "65536"
++        assert app.screen.query_one("#set-max-tokens", Input).value == "8192"
++        details_text = str(app.screen.query_one("#set-fetched-model-details", Static).render())
++        assert "65,536 tokens" in details_text
++        assert "Code specialist model" in details_text
++
++        # Bulk import all fetched models and save
++        add_all_btn = app.screen.query_one("#btn-add-all-fetched", Button)
++        assert add_all_btn.disabled is False
++        add_all_btn.scroll_visible(animate=False)
++        await pilot.click("#btn-add-all-fetched")
++        await pilot.pause()
++
++        save_btn = app.screen.query_one("#save", Button)
++        save_btn.scroll_visible(animate=False)
++        await pilot.click("#save")
++        await pilot.pause()
++
++        reloaded = load_settings(harness_home)
++        active = reloaded.get_active_provider()
++        by_id = {m.model_id: m for m in active.models}
++        assert "qwen2.5-coder-32b" in by_id
++        assert by_id["qwen2.5-coder-32b"].context_window_tokens == 65536
++        assert by_id["qwen2.5-coder-32b"].max_tokens == 8192
++        assert "llama-3.3-70b" in by_id
++        assert by_id["llama-3.3-70b"].context_window_tokens == 131072
++
++
++# ---------------------------------------------------------------------------
++# 3. Automatic ChatGPT-style chat naming on first message
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.asyncio
++async def test_chat_title_generation_cleaning_and_live_provider() -> None:
++    assert clean_generated_title('<think>hmm</think>\n"Python Async Queue Debugging."') == (
++        "Python Async Queue Debugging"
++    )
++    assert clean_generated_title("Title: Fix OAuth Token Refresh") == "Fix OAuth Token Refresh"
++    assert derive_fallback_title("can you please help me fix nginx reverse proxy 502 error?") == (
++        "Fix nginx reverse proxy 502 error"
++    )
++
++    def _handler(request: httpx.Request) -> httpx.Response:
++        body = json.loads(request.content.decode("utf-8"))
++        assert body["messages"][-1]["role"] == "user"
++        return httpx.Response(
++            200,
++            json={
++                "model": "gpt-4o",
++                "choices": [
++                    {"message": {"role": "assistant", "content": '"Docker Compose Build Fix"'}}
++                ],
++            },
++        )
++
++    provider = OpenAICompatibleProvider(
++        base_url="http://127.0.0.1:8080/v1",
++        model="gpt-4o",
++        api_key="",
++        http_transport=httpx.MockTransport(_handler),
++    )
++    title = await generate_chat_title(provider, "Why is my docker compose build failing on arm64?")
++    assert title == "Docker Compose Build Fix"
++
++
++class _TitleGeneratingProvider(LLMProvider):
++    def build_request(self, *, system_prompt: str, messages: list[Message], tools=None):
++        return "http://mock/v1/chat/completions", {}, {}
++
++    def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        return LLMResponse(content="ok", model=self.model)
++
++    async def complete(self, *, system_prompt: str, messages: list[Message], tools=None) -> LLMResponse:
++        return LLMResponse(content="Here is how to configure pytest fixtures.", model=self.model)
++
++    async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
++        return "Pytest Fixture Configuration Guide"
++
++
++@pytest.mark.asyncio
++async def test_first_message_names_chat_and_displays_in_header_and_history(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    provider = _TitleGeneratingProvider(base_url="http://mock/v1", model="gpt-4o", api_key="")
++    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
++
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++        await app._submit_prompt_text("How do I share pytest fixtures across multiple modules?")
++        if app._active_turn_task is not None:
++            await app._active_turn_task
++        if app._title_task is not None:
++            await app._title_task
++        await pilot.pause()
++
++        assert app.active_session_id is not None
++        meta = app.history_store.get_session_meta(app.active_session_id)
++        assert meta is not None
++        assert meta.title == "Pytest Fixture Configuration Guide"
++
++        header = app._format_model_context_bar()
++        assert len(header.splitlines()) == 2
++        assert "Chat: Pytest Fixture Configuration Guide" in header.splitlines()[1]
++
++        # /rename updates persisted title and header
++        await app._submit_prompt_text("/rename Custom Fixture Notes")
++        await pilot.pause()
++        meta_after = app.history_store.get_session_meta(app.active_session_id)
++        assert meta_after is not None
++        assert meta_after.title == "Custom Fixture Notes"
++        assert "Chat: Custom Fixture Notes" in app._format_model_context_bar()
++
++        # F5 Chats modal displays the named chat
++        app.action_open_chats()
++        await pilot.pause()
++        assert isinstance(app.screen, ChatHistoryModal)
++
++
++# ---------------------------------------------------------------------------
++# 4. Detailed API error reporting (never bare '[error]')
++# ---------------------------------------------------------------------------
++
++
++def test_api_error_extraction_and_empty_exception_formatting() -> None:
++    oa_body = json.dumps(
++        {
++            "error": {
++                "message": "Incorrect API key provided: sk-***",
++                "type": "invalid_request_error",
++                "code": "invalid_api_key",
++            }
++        }
++    )
++    assert "Incorrect API key provided" in extract_api_error_detail(oa_body)
++    assert "invalid_api_key" in extract_api_error_detail(oa_body)
++
++    ant_body = json.dumps(
++        {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
++    )
++    assert "overloaded_error: Overloaded" in extract_api_error_detail(ant_body)
++
++    gem_body = json.dumps(
++        {"error": {"code": 400, "message": "API key not valid.", "status": "INVALID_ARGUMENT"}}
++    )
++    assert "API key not valid." in extract_api_error_detail(gem_body)
++
++    # Empty-string ReadTimeout / ConnectError / TimeoutError must produce rich descriptions
++    req = httpx.Request("POST", "http://127.0.0.1:8080/v1/chat/completions")
++    timeout_msg = format_api_error(
++        httpx.ReadTimeout("", request=req),
++        provider="openai",
++        model="local-gguf",
++    )
++    assert "ReadTimeout" in timeout_msg
++    assert "http://127.0.0.1:8080/v1/chat/completions" in timeout_msg
++    assert "Timeout" in timeout_msg
++
++    conn_msg = format_api_error(
++        httpx.ConnectError("", request=req),
++        provider="openai",
++        model="local-gguf",
++    )
++    assert "ConnectError" in conn_msg
++    assert "connection refused" in conn_msg.lower()
++
++    bare_msg = format_api_error(TimeoutError())
++    assert "TimeoutError" in bare_msg
++
++
++def test_sse_stream_error_events_raise_provider_api_error() -> None:
++    oa = OpenAICompatibleProvider(base_url="http://mock/v1", model="gpt-4o", api_key="")
++    with pytest.raises(ProviderAPIError, match="Context length exceeded"):
++        oa.parse_sse_lines(
++            ['data: {"error":{"message":"Context length exceeded","type":"invalid_request_error"}}']
++        )
++
++    ant = AnthropicCompatibleProvider(base_url="http://mock/v1", model="claude-sonnet-4", api_key="")
++    with pytest.raises(ProviderAPIError, match="Overloaded"):
++        ant.parse_sse_lines(
++            ['data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}']
++        )
++
++    gem = GeminiCompatibleProvider(base_url="http://mock/v1beta", model="gemini-2.5-pro", api_key="")
++    with pytest.raises(ProviderAPIError, match="Quota exceeded"):
++        gem.parse_sse_lines(
++            ['data: {"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}']
++        )
++
++
++class _FailingTimeoutProvider(LLMProvider):
++    def build_request(self, *, system_prompt: str, messages: list[Message], tools=None):
++        return "http://127.0.0.1:8080/v1/chat/completions", {}, {}
++
++    def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        return LLMResponse(content="", model=self.model)
++
++    async def complete(self, *, system_prompt: str, messages: list[Message], tools=None) -> LLMResponse:
++        req = httpx.Request("POST", "http://127.0.0.1:8080/v1/chat/completions")
++        raise httpx.ReadTimeout("", request=req)
++
++
++@pytest.mark.asyncio
++async def test_tui_displays_full_api_error_instead_of_bare_error_tag(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    app.settings.llm.stream_enabled = False
++    failing = _FailingTimeoutProvider(
++        base_url="http://127.0.0.1:8080/v1",
++        model="gpt-4o",
++        api_key="",
++    )
++    app._create_llm_provider = lambda: failing  # type: ignore[method-assign]
++
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++        await app._submit_prompt_text("hello")
++        if app._active_turn_task is not None:
++            await app._active_turn_task
++        await pilot.pause()
++
++        error_notices = [
++            n.notice_text for n in app.query(SystemNoticeBox) if n.notice_level == "error"
++        ]
++        assert error_notices, "Expected an error notice to be rendered"
++        latest = error_notices[-1]
++        assert latest.strip() != "[error]"
++        assert "ReadTimeout" in latest
++        assert "127.0.0.1:8080" in latest
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index cc67be7..01af088 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.1.10"
++    assert __version__ == "0.1.11"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.1.10"' in pyproject_text
++    assert 'version = "0.1.11"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index daf9437..0e1004a 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.10"
++    assert __version__ == "0.1.11"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.10"' in pyproject_text
++    assert 'version = "0.1.11"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index 4e75195..9eb0ed5 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.10"
++    assert __version__ == "0.1.11"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.10"' in pyproject_text
++    assert 'version = "0.1.11"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index d06e418..20785d8 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.1.10"
++    assert __version__ == "0.1.11"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.10"' in pyproject_text
++    assert 'version = "0.1.11"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -368,7 +368,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.1.10" in ver_proc.stdout
++    assert "0.1.11" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index 97d49bc..630b086 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.1.10"
++    assert __version__ == "0.1.11"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.10"' in pyproject_text
++    assert 'version = "0.1.11"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index ef6a470..ce668d3 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,15 +215,15 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.1.10"
++    assert __version__ == "0.1.11"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.10"' in pyproject_text
++    assert 'version = "0.1.11"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+-    assert "v0.1.10" in readme_text
++    assert "v0.1.11" in readme_text
+     assert parse_mcp_cli_args("-y @modelcontextprotocol/server-memory") == [
+         "-y",
+         "@modelcontextprotocol/server-memory",
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index a08b1fa..5d70fae 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,9 +151,9 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.1.10"
+-    assert 'version = "0.1.10"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert "v0.1.10" in (root / "README.md").read_text(encoding="utf-8")
++    assert __version__ == "0.1.11"
++    assert 'version = "0.1.11"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert "v0.1.11" in (root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+ @pytest.mark.asyncio
