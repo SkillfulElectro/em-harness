@@ -1511,7 +1511,7 @@ index c2a37d5..710e5b8 100644
                      )
          else:
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index 45f1c2f..2fc911f 100644
+index 45f1c2f..9271b22 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
 @@ -2,6 +2,7 @@
@@ -1535,7 +1535,45 @@ index 45f1c2f..2fc911f 100644
  from em_harness.tui.approval_format import (
      format_raw_json_preview,
      format_tool_approval_markdown,
-@@ -305,6 +312,25 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -47,10 +54,36 @@ from em_harness.security.approval import (
+ )
+ from em_harness.security.paths import canonicalize_workspace
+ from em_harness.security.sanitizer import sanitize_terminal_text
+-from em_harness.security.secrets import SecretVault
++from em_harness.security.secrets import SecretNotFoundError, SecretVault
+ from em_harness.security.staging import StagingReview
+ from em_harness.versioning.git_store import CommitRecord
+ 
++try:  # Textual >= 6 exposes a dedicated "no selection" sentinel type
++    from textual.widgets.select import NoSelection as _NoSelection
++except ImportError:  # pragma: no cover - older Textual releases
++    _NoSelection = None  # type: ignore[assignment,misc]
++
++def _is_blank_select_value(value: Any) -> bool:
++    """Return True when a Select value means "nothing selected" on any supported Textual version.
++
++    Older Textual releases use ``Select.BLANK`` (a ``NoSelection`` instance), while newer
++    releases keep ``Select.BLANK`` as ``False`` and use ``Select.NULL`` as the real sentinel.
++    """
++    if value is None or value is False or value is Select.BLANK:
++        return True
++    return _NoSelection is not None and isinstance(value, _NoSelection)
++
++
++def _clear_select_options(sel: Select[Any]) -> None:
++    """Remove every option from *sel* and reset it to the blank state without raising."""
++    with sel.prevent(Select.Changed):
++        sel.set_options([])
++        if not _is_blank_select_value(sel.value):
++            try:
++                sel.clear()
++            except Exception:  # pragma: no cover - defensive across Textual versions
++                pass
++
+ 
+ class ModeSwitchModal(ModalScreen[bool]):
+     """Protected modal requiring explicit user approval before switching modes."""
+@@ -305,6 +338,25 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
          border: solid #1e293b;
          height: auto;
      }
@@ -1561,7 +1599,7 @@ index 45f1c2f..2fc911f 100644
      .switch-row {
          height: auto;
          margin-top: 1;
-@@ -323,15 +349,25 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -323,15 +375,25 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
      }
      """
  
@@ -1588,7 +1626,7 @@ index 45f1c2f..2fc911f 100644
  
      def _current_profile(self) -> ProviderProfile:
          for prof in self._profiles:
-@@ -420,6 +456,28 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -420,6 +482,28 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                  )
                  yield Static(self._format_models_summary(prof), id="set-models-summary", markup=False)
  
@@ -1617,7 +1655,25 @@ index 45f1c2f..2fc911f 100644
                  yield Static("Model ID (edit active or enter a new Model ID to add)", classes="field-label")
                  yield Input(value=active_entry.model_id, id="set-model")
                  yield Static("Context Window Size for This Model (tokens, optional)", classes="field-label")
-@@ -662,6 +720,120 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -551,7 +635,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+         prof = self._current_profile()
+         name = self.query_one("#set-provider-name", Input).value.strip()
+         proto_val = self.query_one("#set-provider", Select).value
+-        proto: ProviderType = str(proto_val) if proto_val is not Select.BLANK else prof.provider  # type: ignore[assignment]
++        proto: ProviderType = str(proto_val) if not _is_blank_select_value(proto_val) else prof.provider  # type: ignore[assignment]
+         base_url = self.query_one("#set-base-url", Input).value.strip()
+         secret_ref = self.query_one("#set-secret-ref", Input).value.strip()
+         model_id = self.query_one("#set-model", Input).value.strip()
+@@ -563,7 +647,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+         show_thinking = bool(self.query_one("#set-show-thinking", Switch).value)
+         stream_enabled = bool(self.query_one("#set-stream-enabled", Switch).value)
+         effort_val = self.query_one("#set-reasoning-effort", Select).value
+-        effort = str(effort_val) if effort_val is not Select.BLANK else prof.reasoning_effort
++        effort = str(effort_val) if not _is_blank_select_value(effort_val) else prof.reasoning_effort
+         budget = int(self.query_one("#set-thinking-budget", Input).value.strip() or "0")
+ 
+         if not name:
+@@ -662,6 +746,121 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
              self.query_one("#set-thinking-budget", Input).value = str(prof.thinking_budget_tokens)
          finally:
              self._syncing_fields = False
@@ -1628,9 +1684,7 @@ index 45f1c2f..2fc911f 100644
 +        self._discovered_by_id = {}
 +        try:
 +            sel = self.query_one("#set-fetched-model-select", Select)
-+            with sel.prevent(Select.Changed):
-+                sel.set_options([])
-+                sel.value = Select.BLANK
++            _clear_select_options(sel)
 +            status = self.query_one("#set-fetch-status", Static)
 +            status.remove_class("fetch-error", "fetch-ok")
 +            status.update("")
@@ -1667,7 +1721,7 @@ index 45f1c2f..2fc911f 100644
 +            return
 +
 +        proto_val = self.query_one("#set-provider", Select).value
-+        proto_str = str(proto_val) if proto_val is not Select.BLANK else self._current_profile().provider
++        proto_str = str(proto_val) if not _is_blank_select_value(proto_val) else self._current_profile().provider
 +        proto: ProviderType = proto_str if proto_str in ("openai", "anthropic", "gemini") else "openai"  # type: ignore[assignment]
 +        base_url = self.query_one("#set-base-url", Input).value.strip()
 +        secret_ref = self.query_one("#set-secret-ref", Input).value.strip()
@@ -1680,7 +1734,12 @@ index 45f1c2f..2fc911f 100644
 +        status.update(f"Fetching model list from {sanitize_terminal_text(base_url)}/models ...")
 +        fetch_btn.disabled = True
 +        try:
-+            api_key = self._vault.resolve_text(secret_ref) if secret_ref else ""
++            try:
++                api_key = self._vault.resolve_text(secret_ref) if secret_ref else ""
++            except SecretNotFoundError:
++                # Local servers (llama.cpp, Ollama, LM Studio, vLLM) need no key; if the server
++                # does require one, its 401/403 response is reported below instead.
++                api_key = ""
 +            models = await fetch_provider_models(
 +                provider=proto,
 +                base_url=base_url,
@@ -1693,9 +1752,7 @@ index 45f1c2f..2fc911f 100644
 +            self._discovered_by_id = {m.model_id: m for m in models}
 +            sel = self.query_one("#set-fetched-model-select", Select)
 +            if not models:
-+                with sel.prevent(Select.Changed):
-+                    sel.set_options([])
-+                    sel.value = Select.BLANK
++                _clear_select_options(sel)
 +                self.query_one("#btn-add-all-fetched", Button).disabled = True
 +                status.add_class("fetch-error")
 +                status.update(
@@ -1738,7 +1795,16 @@ index 45f1c2f..2fc911f 100644
  
      def _new_unique_profile_id(self, base_name: str, server_type: ProviderType) -> str:
          base = slugify_provider_id(base_name, fallback=f"{server_type}-provider")
-@@ -717,6 +889,11 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -674,7 +873,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+         return f"{base}-{idx}"
+ 
+     def on_select_changed(self, event: Select.Changed) -> None:
+-        if self._syncing_fields or event.value is Select.BLANK:
++        if self._syncing_fields or _is_blank_select_value(event.value):
+             return
+         if event.select.value != event.value:
+             return
+@@ -717,6 +916,11 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                  self._refresh_max_tokens_placeholder()
              finally:
                  self._syncing_fields = False
@@ -1750,7 +1816,25 @@ index 45f1c2f..2fc911f 100644
  
      def action_cancel_modal(self) -> None:
          self.dismiss(None)
-@@ -784,6 +961,40 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -738,7 +942,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+ 
+         if bid == "defaults":
+             proto_val = self.query_one("#set-provider", Select).value
+-            proto = str(proto_val) if proto_val is not Select.BLANK else "openai"
++            proto = str(proto_val) if not _is_blank_select_value(proto_val) else "openai"
+             if proto in DEFAULT_ENDPOINTS:
+                 self.query_one("#set-base-url", Input).value = DEFAULT_ENDPOINTS[proto]  # type: ignore[index]
+                 self.query_one("#set-model", Input).value = DEFAULT_MODELS[proto]  # type: ignore[index]
+@@ -755,7 +959,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 err.update(f"Validation error: {sanitize_terminal_text(str(exc))}")
+                 return
+             proto_val = self.query_one("#set-provider", Select).value
+-            raw_proto = str(proto_val) if proto_val is not Select.BLANK else "openai"
++            raw_proto = str(proto_val) if not _is_blank_select_value(proto_val) else "openai"
+             new_proto: ProviderType = (
+                 raw_proto if raw_proto in ("openai", "anthropic", "gemini") else "openai"  # type: ignore[assignment]
+             )
+@@ -784,6 +988,40 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
              self._load_profile_into_inputs(self._profiles[0])
              return
  
@@ -1766,7 +1850,7 @@ index 45f1c2f..2fc911f 100644
 +                return
 +            prof = self._current_profile()
 +            selected_val = self.query_one("#set-fetched-model-select", Select).value
-+            selected_id = str(selected_val) if selected_val is not Select.BLANK else self._discovered_models[0].model_id
++            selected_id = str(selected_val) if not _is_blank_select_value(selected_val) else self._discovered_models[0].model_id
 +            for info in self._discovered_models:
 +                prof.upsert_model(
 +                    info.model_id,
@@ -1791,7 +1875,7 @@ index 45f1c2f..2fc911f 100644
          if bid == "btn-upsert-model":
              try:
                  prof = self._current_profile()
-@@ -791,7 +1002,18 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -791,7 +1029,18 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                  if not model_id:
                      raise ValueError("Model ID cannot be empty.")
                  ctx_override = self._parse_context_window_input()
@@ -2052,10 +2136,10 @@ index 172e26f..89577a0 100644
  
 diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
 new file mode 100644
-index 0000000..6728c42
+index 0000000..7c94722
 --- /dev/null
 +++ b/tests/test_v0111_ux_models_titles_errors.py
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,516 @@
 +"""Regression and feature tests for EM Harness v0.1.11.
 +
 +Covers:
@@ -2328,6 +2412,7 @@ index 0000000..6728c42
 +
 +        fetch_btn = app.screen.query_one("#btn-fetch-models", Button)
 +        fetch_btn.scroll_visible(animate=False)
++        await pilot.pause()
 +        await pilot.click("#btn-fetch-models")
 +        if app.screen._fetch_models_task is not None:
 +            await app.screen._fetch_models_task
@@ -2344,11 +2429,13 @@ index 0000000..6728c42
 +        add_all_btn = app.screen.query_one("#btn-add-all-fetched", Button)
 +        assert add_all_btn.disabled is False
 +        add_all_btn.scroll_visible(animate=False)
++        await pilot.pause()
 +        await pilot.click("#btn-add-all-fetched")
 +        await pilot.pause()
 +
 +        save_btn = app.screen.query_one("#save", Button)
 +        save_btn.scroll_visible(animate=False)
++        await pilot.pause()
 +        await pilot.click("#save")
 +        await pilot.pause()
 +
