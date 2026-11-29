@@ -2612,10 +2612,10 @@ index c04fb77..65b997a 100644
  
  def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
 diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
-index 2d57840..14eb58f 100644
+index 2d57840..a49c320 100644
 --- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
 +++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
-@@ -1,10 +1,10 @@
+@@ -1,15 +1,16 @@
 -"""Comprehensive tests for EM Harness v0.1.8:
 +"""Comprehensive tests for EM Harness v0.1.9:
  - MCP stdio & HTTP tool discovery (`initialize` + `tools/list`) and tool execution (`tools/call`)
@@ -2628,7 +2628,13 @@ index 2d57840..14eb58f 100644
  """
  
  from __future__ import annotations
-@@ -214,15 +214,15 @@ class _ToolInspectorLLM(LLMProvider):
+ 
+ import asyncio
++import json
+ import sys
+ from pathlib import Path
+ from typing import Any
+@@ -214,15 +215,15 @@ class _ToolInspectorLLM(LLMProvider):
  def test_release_version_is_0_1_7() -> None:
      from em_harness.mcp.client import parse_mcp_cli_args
  
@@ -2647,7 +2653,7 @@ index 2d57840..14eb58f 100644
      assert parse_mcp_cli_args("-y @modelcontextprotocol/server-memory") == [
          "-y",
          "@modelcontextprotocol/server-memory",
-@@ -317,14 +317,33 @@ async def test_tui_modes_panel_adds_mcp_shows_tool_list_and_exposes_to_new_chat(
+@@ -317,14 +318,33 @@ async def test_tui_modes_panel_adds_mcp_shows_tool_list_and_exposes_to_new_chat(
          await pilot.pause()
          assert isinstance(app.screen, ModePickerModal)
  
@@ -2688,7 +2694,7 @@ index 2d57840..14eb58f 100644
  
          # Modes modal status & inventory immediately display discovered MCP tools
          inv = app.mode_manager.get_mode_inventory("base")
-@@ -563,10 +582,10 @@ async def test_copy_paste_works_on_all_text_inputs_across_tui(
+@@ -563,10 +583,10 @@ async def test_copy_paste_works_on_all_text_inputs_across_tui(
          for ta in app.screen.query(TextArea):
              assert isinstance(ta, ClipboardTextArea)
  
@@ -2704,10 +2710,10 @@ index 2d57840..14eb58f 100644
          prompt_ta.load_text("")
 diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
 new file mode 100644
-index 0000000..89b84a3
+index 0000000..cd6ad42
 --- /dev/null
 +++ b/tests/test_v019_mcp_tools_skills_header_compact.py
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,472 @@
 +"""Comprehensive tests for EM Harness v0.1.9:
 +- MCP JSON-only config (no server/command/args inputs) + per-tool ON/OFF toggles under loaded MCP servers
 +- Copy text from all message boxes (User, Thinking, Assistant, SystemNotice, ToolActivity, CompactionActivity)
@@ -2755,7 +2761,7 @@ index 0000000..89b84a3
 +from em_harness.versioning.git_store import DulwichConfigStore
 +
 +
-+_MOCK_MCP_SERVER = """
++_MOCK_MCP_SERVER = r"""
 +import json, sys
 +
 +for raw in sys.stdin:
@@ -2765,6 +2771,8 @@ index 0000000..89b84a3
 +    msg = json.loads(line)
 +    req_id = msg.get("id")
 +    method = msg.get("method")
++    if method == "notifications/initialized":
++        continue
 +    if method == "initialize":
 +        resp = {
 +            "jsonrpc": "2.0",
