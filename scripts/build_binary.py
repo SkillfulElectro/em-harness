@@ -52,6 +52,12 @@ def main() -> int:
         "dulwich",
         "--collect-submodules",
         "keyring",
+        "--collect-submodules",
+        "markitdown",
+        "--collect-submodules",
+        "pydantic_monty",
+        "--collect-data",
+        "magika",
         str(entrypoint),
     ]
     print("Running PyInstaller:", " ".join(cmd))

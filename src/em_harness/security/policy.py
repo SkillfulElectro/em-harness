@@ -7,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 
-IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization"})
+IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization", "agent"})
 VALID_MODE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 ALLOWED_MODE_SUBPATHS: tuple[str, ...] = (
     "system_prompt.md",
@@ -52,14 +52,20 @@ class SecurityPolicy:
         if "\x00" in relative_file:
             raise ImmutabilityError("Null byte not permitted in target path.")
 
-        norm = relative_file.replace("\\", "/").lstrip("/")
-        if norm.startswith("..") or "/../" in f"/{norm}/" or norm == "..":
+        raw_norm = relative_file.replace("\\", "/").strip()
+        if not raw_norm or raw_norm.endswith("/"):
+            raise ImmutabilityError(
+                f"Customization target must be a file path, not a directory: {relative_file!r}."
+            )
+        norm = raw_norm.lstrip("/")
+        parts = [p for p in norm.split("/") if p]
+        if not parts or any(p in {".", ".."} for p in parts):
             raise ImmutabilityError(f"Path traversal blocked in customization target: {relative_file!r}")
+        norm = "/".join(parts)
 
         allowed = (
             norm in {"system_prompt.md", "mode.json", "mcpservers.json"}
-            or norm.startswith("skills/")
-            or norm.startswith("tools/")
+            or (parts[0] in {"skills", "tools"} and len(parts) >= 2)
         )
         if not allowed:
             raise ImmutabilityError(
@@ -87,9 +93,11 @@ class SecurityPolicy:
             self.package_root,
             self.harness_home / ".git",
             self.harness_home / "settings.json",
+            self.harness_home / "mode_overrides.json",
             self.harness_home / "sessions",
             self.modes_dir / "base",
             self.modes_dir / "customization",
+            self.modes_dir / "agent",
         ]
         for root in protected_roots:
             canon = Path(os.path.realpath(root))

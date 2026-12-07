@@ -11,15 +11,23 @@ from em_harness import __version__
 from em_harness.config import (
     DEFAULT_ENDPOINTS,
     DEFAULT_MODELS,
+    DEFAULT_PROVIDER_NAMES,
     DEFAULT_SECRETS,
+    ModelEntry,
+    ProviderProfile,
     ProviderSettings,
     get_harness_home,
     load_settings,
     save_settings,
+    slugify_provider_id,
 )
 from em_harness.llm.context import resolve_context_window
 from em_harness.modes.manager import ModeManager
-from em_harness.security.paths import canonicalize_workspace
+from pydantic import ValidationError
+
+from em_harness.security.approval import APPROVAL_POLICY_LABELS
+from em_harness.security.paths import PathSecurityError, canonicalize_workspace
+from em_harness.security.sanitizer import sanitize_terminal_text
 from em_harness.security.secrets import SecretVault
 from em_harness.versioning.git_store import DulwichConfigStore
 
@@ -52,6 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Resume a saved chat session ID in the TUI.",
     )
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default=None,
+        help="Initial mode to open in TUI (e.g., base, agent, customization, or a custom mode).",
+    )
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -74,13 +88,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     provider_sub = provider_parser.add_subparsers(dest="provider_action", required=True)
     provider_sub.add_parser("show", help="Show active provider configuration")
+    provider_sub.add_parser(
+        "list",
+        help="List all configured AI provider profiles and their models/context windows",
+    )
 
-    provider_set = provider_sub.add_parser("set", help="Update provider configuration")
+    provider_set = provider_sub.add_parser(
+        "set", help="Create or update a provider profile and activate it"
+    )
     provider_set.add_argument(
         "--provider",
         choices=["openai", "anthropic", "gemini"],
         required=True,
         help="Server wire protocol",
+    )
+    provider_set.add_argument(
+        "--profile-id",
+        default=None,
+        help="Optional stable profile identifier (allows multiple providers per server type)",
+    )
+    provider_set.add_argument(
+        "--name",
+        default=None,
+        help="Optional human-readable provider profile name (e.g., 'Local Ollama')",
     )
     provider_set.add_argument("--base-url", default=None, help="Compatible server base URL")
     provider_set.add_argument("--model", default=None, help="Model identifier")
@@ -102,6 +132,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable or disable model thinking/reasoning mode",
     )
     provider_set.add_argument(
+        "--stream",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable real-time streaming responses",
+    )
+    provider_set.add_argument(
         "--reasoning-effort",
         choices=["off", "low", "medium", "high"],
         default=None,
@@ -120,6 +156,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum completion output tokens",
     )
 
+    provider_use = provider_sub.add_parser(
+        "use", help="Switch the active AI provider profile (and optional model)"
+    )
+    provider_use.add_argument("profile", help="Provider profile ID or display name")
+    provider_use.add_argument("--model", default=None, help="Optional model ID within that profile")
+
+    provider_add_model = provider_sub.add_parser(
+        "add-model", help="Add or update a model ID and context window on a provider profile"
+    )
+    provider_add_model.add_argument("profile", help="Provider profile ID or display name")
+    provider_add_model.add_argument("--model", required=True, help="Model identifier")
+    provider_add_model.add_argument(
+        "--context-window",
+        type=int,
+        default=None,
+        help="Model context window in tokens (>= 1024)",
+    )
+    provider_add_model.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Optional per-model max output tokens override",
+    )
+    provider_add_model.add_argument(
+        "--activate",
+        action="store_true",
+        help="Also select this model as active on the provider",
+    )
+
+    provider_del_model = provider_sub.add_parser(
+        "remove-model", help="Remove a model ID from a provider profile"
+    )
+    provider_del_model.add_argument("profile", help="Provider profile ID or display name")
+    provider_del_model.add_argument("--model", required=True, help="Model identifier to remove")
+
+    provider_delete = provider_sub.add_parser(
+        "delete", help="Delete a configured AI provider profile"
+    )
+    provider_delete.add_argument("profile", help="Provider profile ID or display name")
+
     # Persistent chat history subcommands
     chats_parser = subparsers.add_parser("chats", help="Manage persistent JSONL chat history sessions")
     chats_sub = chats_parser.add_subparsers(dest="chats_action", required=True)
@@ -137,6 +213,19 @@ def build_parser() -> argparse.ArgumentParser:
     rollback_parser = subparsers.add_parser("rollback", help="Roll back ~/.em-harness to a commit SHA")
     rollback_parser.add_argument("commit_sha", help="Full or abbreviated Git commit SHA")
 
+    # Tool approval policy subcommands
+    approval_parser = subparsers.add_parser(
+        "approval", help="Configure tool approval policy (auto_approve, auto_safe, always_review)"
+    )
+    approval_sub = approval_parser.add_subparsers(dest="approval_action", required=True)
+    approval_sub.add_parser("show", help="Show active tool approval policy")
+    approval_set = approval_sub.add_parser("set", help="Update tool approval policy")
+    approval_set.add_argument(
+        "policy",
+        choices=["auto_approve", "auto_safe", "always_review"],
+        help="Approval policy mode",
+    )
+
     # Mode listing subcommand
     modes_parser = subparsers.add_parser("modes", help="Inspect installed agent modes")
     modes_sub = modes_parser.add_subparsers(dest="modes_action", required=True)
@@ -149,9 +238,31 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    vault = SecretVault()
+    try:
+        return _run_command(args, vault)
+    except KeyboardInterrupt:
+        print("Cancelled.", file=sys.stderr)
+        return 130
+    except EOFError:
+        print("ERROR: Interactive input aborted (EOF).", file=sys.stderr)
+        return 1
+    except (
+        ValueError,
+        KeyError,
+        FileNotFoundError,
+        PermissionError,
+        PathSecurityError,
+        ValidationError,
+    ) as exc:
+        msg = sanitize_terminal_text(vault.redact(str(exc)))
+        print(f"ERROR: {msg}", file=sys.stderr)
+        return 1
+
+
+def _run_command(args: argparse.Namespace, vault: SecretVault) -> int:
     harness_home = get_harness_home(Path(args.harness_home) if args.harness_home else None)
     git_store = DulwichConfigStore(harness_home)
-    vault = SecretVault()
 
     if args.command == "secret":
         if args.secret_action == "set":
@@ -187,6 +298,92 @@ def main(argv: list[str] | None = None) -> int:
         if args.provider_action == "show":
             print(settings.llm.model_dump_json(indent=2))
             return 0
+        if args.provider_action == "list":
+            for prof in settings.providers:
+                active_tag = " [ACTIVE]" if prof.id == settings.active_provider_id else ""
+                print(f"  {sanitize_terminal_text(prof.id)}  ({sanitize_terminal_text(prof.name)})  [{prof.provider}]  {sanitize_terminal_text(prof.base_url)}{active_tag}")
+                for entry in prof.models:
+                    m_tag = "*" if entry.model_id == prof.active_model else " "
+                    ctx = resolve_context_window(
+                        entry.model_id,
+                        configured_override=entry.context_window_tokens,
+                        custom_registry=settings.model_context_windows,
+                    )
+                    ctx_str = f"{ctx:,} tokens" if ctx is not None else "unknown"
+                    print(f"    {m_tag} {sanitize_terminal_text(entry.model_id)}  (context={ctx_str})")
+            return 0
+        if args.provider_action == "use":
+            try:
+                prof = settings.set_active_provider(args.profile, model_id=args.model)
+            except KeyError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+            save_settings(settings, harness_home=harness_home)
+            git_store.commit_all(
+                f"config: switch active provider to {prof.id} ({settings.llm.model})"
+            )
+            print(f"Active provider is now '{prof.name}' ({prof.id}) -> {prof.provider}:{settings.llm.model}")
+            return 0
+        if args.provider_action == "add-model":
+            target_prof = settings.get_provider(args.profile)
+            if target_prof is None:
+                print(f"ERROR: Provider profile '{args.profile}' not found.", file=sys.stderr)
+                return 1
+            try:
+                entry = target_prof.upsert_model(
+                    args.model,
+                    context_window_tokens=args.context_window,
+                    max_tokens=args.max_tokens,
+                    activate=args.activate,
+                )
+            except Exception as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 1
+            if args.context_window is not None:
+                settings.model_context_windows[entry.model_id] = int(args.context_window)
+            settings.sync_active_llm()
+            save_settings(settings, harness_home=harness_home)
+            git_store.commit_all(f"config: upsert model {entry.model_id} on {target_prof.id}")
+            ctx_label = f"{entry.context_window_tokens:,} tokens" if entry.context_window_tokens else "auto/prompt"
+            print(
+                f"Saved model '{sanitize_terminal_text(entry.model_id)}' (context={ctx_label}) "
+                f"under provider '{sanitize_terminal_text(target_prof.name)}' ({target_prof.id})."
+            )
+            return 0
+        if args.provider_action == "remove-model":
+            target_prof = settings.get_provider(args.profile)
+            if target_prof is None:
+                print(f"ERROR: Provider profile '{args.profile}' not found.", file=sys.stderr)
+                return 1
+            if not target_prof.remove_model(args.model):
+                print(
+                    f"ERROR: Could not remove model '{args.model}' (not found or last remaining model).",
+                    file=sys.stderr,
+                )
+                return 1
+            settings.sync_active_llm()
+            save_settings(settings, harness_home=harness_home)
+            git_store.commit_all(f"config: remove model {args.model} from {target_prof.id}")
+            print(
+                f"Removed model '{sanitize_terminal_text(args.model)}' "
+                f"from provider '{sanitize_terminal_text(target_prof.name)}' ({target_prof.id})."
+            )
+            return 0
+        if args.provider_action == "delete":
+            target_prof = settings.get_provider(args.profile)
+            if target_prof is None:
+                print(f"ERROR: Provider profile '{args.profile}' not found.", file=sys.stderr)
+                return 1
+            if not settings.delete_provider(target_prof.id):
+                print("ERROR: Cannot delete the last remaining provider profile.", file=sys.stderr)
+                return 1
+            save_settings(settings, harness_home=harness_home)
+            git_store.commit_all(f"config: delete provider profile {target_prof.id}")
+            print(
+                f"Deleted provider profile '{sanitize_terminal_text(target_prof.name)}' "
+                f"({target_prof.id})."
+            )
+            return 0
         if args.provider_action == "set":
             provider = args.provider
             secret_ref = ""
@@ -219,12 +416,12 @@ def main(argv: list[str] | None = None) -> int:
             elif args.context_window is not None:
                 settings.model_context_windows[chosen_model] = int(args.context_window)
 
-            settings.llm = ProviderSettings(
+            new_llm = ProviderSettings(
                 provider=provider,
                 base_url=args.base_url or DEFAULT_ENDPOINTS[provider],
                 model=chosen_model,
                 api_key_ref=secret_ref,
-                max_tokens=args.max_tokens or settings.llm.max_tokens,
+                max_tokens=args.max_tokens if args.max_tokens is not None else resolved_window,
                 context_window_tokens=args.context_window,
                 compaction_threshold=settings.llm.compaction_threshold,
                 thinking_enabled=(
@@ -237,18 +434,81 @@ def main(argv: list[str] | None = None) -> int:
                     else settings.llm.thinking_budget_tokens
                 ),
                 show_thinking=settings.llm.show_thinking,
+                stream_enabled=(
+                    args.stream if args.stream is not None else settings.llm.stream_enabled
+                ),
             )
+
+            target_id = (
+                slugify_provider_id(args.profile_id)
+                if args.profile_id
+                else (
+                    slugify_provider_id(args.name)
+                    if args.name
+                    else f"{provider}-default"
+                )
+            )
+            existing_prof = settings.get_provider(target_id)
+            model_ctx = (
+                args.context_window
+                if args.context_window is not None
+                else (resolved_window if resolve_context_window(chosen_model) is None else None)
+            )
+            if existing_prof is not None:
+                existing_prof.name = (args.name or existing_prof.name).strip()
+                existing_prof.provider = provider
+                existing_prof.base_url = new_llm.base_url
+                existing_prof.api_key_ref = new_llm.api_key_ref
+                if args.max_tokens is not None:
+                    existing_prof.max_tokens = args.max_tokens
+                existing_prof.compaction_threshold = new_llm.compaction_threshold
+                existing_prof.thinking_enabled = new_llm.thinking_enabled
+                existing_prof.reasoning_effort = new_llm.reasoning_effort
+                existing_prof.thinking_budget_tokens = new_llm.thinking_budget_tokens
+                existing_prof.show_thinking = new_llm.show_thinking
+                existing_prof.stream_enabled = new_llm.stream_enabled
+                existing_prof.upsert_model(
+                    chosen_model,
+                    context_window_tokens=model_ctx,
+                    activate=True,
+                )
+                settings.upsert_provider(existing_prof, activate=True)
+            else:
+                prof_name = (args.name or DEFAULT_PROVIDER_NAMES[provider]).strip()
+                profile = ProviderProfile(
+                    id=target_id,
+                    name=prof_name,
+                    provider=provider,
+                    base_url=new_llm.base_url,
+                    api_key_ref=new_llm.api_key_ref,
+                    models=[ModelEntry(model_id=chosen_model, context_window_tokens=model_ctx)],
+                    active_model=chosen_model,
+                    timeout_seconds=new_llm.timeout_seconds,
+                    max_tokens=args.max_tokens,
+                    compaction_threshold=new_llm.compaction_threshold,
+                    thinking_enabled=new_llm.thinking_enabled,
+                    reasoning_effort=new_llm.reasoning_effort,
+                    thinking_budget_tokens=new_llm.thinking_budget_tokens,
+                    show_thinking=new_llm.show_thinking,
+                    stream_enabled=new_llm.stream_enabled,
+                )
+                settings.upsert_provider(profile, activate=True)
+
             save_settings(settings, harness_home=harness_home)
-            git_store.commit_all(f"config: update LLM provider to {provider} ({settings.llm.model})")
+            active_prof = settings.get_active_provider()
+            git_store.commit_all(
+                f"config: update LLM provider '{active_prof.id}' to {provider} ({settings.llm.model})"
+            )
             print(
-                f"Updated provider to {provider} ({settings.llm.model}, context={resolved_window} tokens, "
-                f"thinking={'on' if settings.llm.thinking_enabled else 'off'}) -> {settings.llm.base_url}"
+                f"Updated provider '{active_prof.name}' ({active_prof.id}) -> {provider} "
+                f"({settings.llm.model}, context={resolved_window} tokens, "
+                f"thinking={'on' if settings.llm.thinking_enabled else 'off'}, "
+                f"stream={'on' if settings.llm.stream_enabled else 'off'}) -> {settings.llm.base_url}"
             )
             return 0
 
     if args.command == "chats":
         from em_harness.history.store import ChatHistoryStore
-        from em_harness.security.sanitizer import sanitize_terminal_text
 
         store = ChatHistoryStore(harness_home)
         if args.chats_action == "list":
@@ -282,8 +542,11 @@ def main(argv: list[str] | None = None) -> int:
         if not entries:
             print("No commits recorded yet.")
             return 0
-        for entry in entries:
-            print(f"{entry.short_sha}  {entry.timestamp_iso}  {entry.message}")
+        for commit_rec in entries:
+            print(
+                f"{commit_rec.short_sha}  {commit_rec.timestamp_iso}  "
+                f"{sanitize_terminal_text(commit_rec.message)}"
+            )
         return 0
 
     if args.command == "rollback":
@@ -291,12 +554,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Rolled back ~/.em-harness to {args.commit_sha} (recorded commit {new_sha[:8]}).")
         return 0
 
+    if args.command == "approval":
+        settings = load_settings(harness_home)
+        if args.approval_action == "show":
+            label = APPROVAL_POLICY_LABELS[settings.approval_policy]
+            print(f"{settings.approval_policy} ({label})")
+            return 0
+        if args.approval_action == "set":
+            settings.approval_policy = args.policy
+            save_settings(settings, harness_home=harness_home)
+            git_store.commit_all(f"config: set approval policy to {args.policy}")
+            label = APPROVAL_POLICY_LABELS[settings.approval_policy]
+            print(f"Updated tool approval policy to {args.policy} ({label}).")
+            return 0
+
     if args.command == "modes":
         workspace = canonicalize_workspace(args.workspace or Path.cwd())
         manager = ModeManager(harness_home=harness_home, workspace=workspace, vault=vault, git_store=git_store)
         for info in manager.list_modes():
             tag = "built-in, immutable" if info.immutable else "custom"
-            print(f"  {info.name:<18} [{tag}]  {info.description}")
+            print(f"  {sanitize_terminal_text(info.name):<18} [{tag}]  {sanitize_terminal_text(info.description)}")
         return 0
 
     # Default action: launch the Textual TUI (lazy import to keep CLI fast & minimal RAM)
@@ -307,6 +584,7 @@ def main(argv: list[str] | None = None) -> int:
         workspace=workspace,
         harness_home=harness_home,
         initial_session_id=args.session,
+        initial_mode=args.mode,
     )
     app.run()
     return 0

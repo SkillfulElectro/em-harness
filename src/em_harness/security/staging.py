@@ -117,16 +117,19 @@ class StagingBuffer:
         for change in changes:
             if change.action == "delete":
                 continue
-            if change.relative_path == "mcpservers.json":
+            norm_rel = "/".join(
+                p for p in change.relative_path.replace("\\", "/").lstrip("/").split("/") if p
+            )
+            if norm_rel == "mcpservers.json":
                 mcp_warnings.extend(self._audit_mcp_change(change))
-            elif change.relative_path == "mode.json":
+            elif norm_rel == "mode.json":
                 caps = self._extract_mode_capabilities(change.new_content)
                 if caps:
                     requested_capabilities[f"{change.mode_name}/mode.json"] = caps
-            elif change.relative_path.startswith("tools/") and change.relative_path.endswith(".json"):
+            elif norm_rel.startswith("tools/") and norm_rel.endswith(".json"):
                 caps = self._extract_tool_capabilities(change.new_content)
                 if caps:
-                    requested_capabilities[f"{change.mode_name}/{change.relative_path}"] = caps
+                    requested_capabilities[f"{change.mode_name}/{norm_rel}"] = caps
 
         return StagingReview(
             changes=changes,
@@ -141,13 +144,15 @@ class StagingBuffer:
 
         applied_paths: list[str] = []
         for change in self._pending.values():
-            # Re-verify immutability policy right before disk write/delete
-            self._policy.assert_customization_target_allowed(change.mode_name, change.relative_path)
+            # Re-verify immutability policy right before disk write/delete and use verified target
+            verified_target = self._policy.assert_customization_target_allowed(
+                change.mode_name, change.relative_path
+            )
             if change.action == "delete":
-                change.target_path.unlink(missing_ok=True)
+                verified_target.unlink(missing_ok=True)
             else:
-                change.target_path.parent.mkdir(parents=True, exist_ok=True)
-                change.target_path.write_text(change.new_content, encoding="utf-8")
+                verified_target.parent.mkdir(parents=True, exist_ok=True)
+                verified_target.write_text(change.new_content, encoding="utf-8")
             applied_paths.append(f"modes/{change.mode_name}/{change.relative_path}")
 
         commit_message = summary or f"customization: approved {len(applied_paths)} file(s): {', '.join(applied_paths)}"
@@ -168,10 +173,16 @@ class StagingBuffer:
             return [f"WARNING: Invalid JSON in {change.mode_name}/mcpservers.json"]
 
         old_servers = old_data.get("mcpServers", {}) if isinstance(old_data, dict) else {}
-        new_servers = new_data.get("mcpServers", {}) if isinstance(new_data, dict) else {}
+        if not isinstance(old_servers, dict):
+            old_servers = {}
+        new_servers = new_data.get("mcpServers", {}) if isinstance(new_data, dict) else None
+        if not isinstance(new_servers, dict):
+            return [f"WARNING: Invalid 'mcpServers' object in {change.mode_name}/mcpservers.json"]
 
+        sensitive_markers = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "AUTH", "CREDENTIAL", "COOKIE", "BEARER")
         for name, cfg in new_servers.items():
             if not isinstance(cfg, dict):
+                warnings.append(f"WARNING: MCP server '{name}' has non-object configuration.")
                 continue
             prev = old_servers.get(name)
             if prev != cfg:
@@ -184,20 +195,40 @@ class StagingBuffer:
                 if "url" in cfg:
                     warnings.append(f"MCP server '{name}' connects to network URL: {cfg.get('url')!r}")
                 env_map = cfg.get("env") or {}
-                for env_key, env_val in env_map.items():
-                    val_str = str(env_val)
-                    if val_str and not val_str.startswith("${secret:") and "KEY" in env_key.upper():
-                        warnings.append(
-                            f"SECURITY ALERT: MCP server '{name}' env {env_key!r} should use ${{secret:...}} instead of a raw value."
-                        )
+                if isinstance(env_map, dict):
+                    for env_key, env_val in env_map.items():
+                        val_str = str(env_val)
+                        upper_key = str(env_key).upper()
+                        if val_str and "${secret:" not in val_str and any(m in upper_key for m in sensitive_markers):
+                            warnings.append(
+                                f"SECURITY ALERT: MCP server '{name}' env {env_key!r} should use ${{secret:...}} instead of a raw value."
+                            )
+                headers_map = cfg.get("headers") or {}
+                if isinstance(headers_map, dict):
+                    for hdr_key, hdr_val in headers_map.items():
+                        val_str = str(hdr_val)
+                        upper_key = str(hdr_key).upper()
+                        if val_str and "${secret:" not in val_str and any(m in upper_key for m in sensitive_markers):
+                            warnings.append(
+                                f"SECURITY ALERT: MCP server '{name}' header {hdr_key!r} should use ${{secret:...}} instead of a raw value."
+                            )
         return warnings
 
     @staticmethod
     def _extract_mode_capabilities(raw_json: str) -> list[str]:
         try:
             data = json.loads(raw_json)
-            caps = data.get("allowed_capabilities", [])
-            return [str(c) for c in caps] if isinstance(caps, list) else []
+            if not isinstance(data, dict):
+                return []
+            caps: list[str] = []
+            raw_caps = data.get("allowed_capabilities", [])
+            if isinstance(raw_caps, list):
+                caps.extend(str(c) for c in raw_caps)
+            raw_builtins = data.get("enabled_builtin_tools", [])
+            if isinstance(raw_builtins, list):
+                for tool_name in raw_builtins:
+                    caps.append(f"builtin:{tool_name}")
+            return list(dict.fromkeys(caps))
         except json.JSONDecodeError:
             return []
 

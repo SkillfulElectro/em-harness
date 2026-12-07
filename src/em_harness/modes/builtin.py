@@ -1,4 +1,4 @@
-"""Hardcoded & immutable built-in modes (`base` and `customization`)."""
+"""Hardcoded & immutable built-in modes (`base`, `agent`, and `customization`)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,45 @@ from em_harness.modes.models import ModeBundle, ModeMetadata
 
 BASE_SYSTEM_PROMPT = """You are EM Harness running in `base` mode.
 This is a minimal, safe, read-only chat workspace with NO built-in tools and NO MCP servers.
-Answer user questions clearly and concisely. If the user wants to create or edit agent modes,
-custom Python tools, skills, system prompts, or MCP servers, call `request_mode_switch` with
-target_mode="customization"."""
+Answer user questions clearly and concisely.
+- If the user wants to read/edit files, run shell commands/tests to check for bugs, or fetch web docs,
+  call `request_mode_switch` with target_mode="agent".
+- If the user wants to create or edit custom agent modes, Python tools, skills, system prompts, or MCP
+  servers, call `request_mode_switch` with target_mode="customization"."""
+
+AGENT_SYSTEM_PROMPT = """You are EM Harness running in `agent` mode — a built-in autonomous engineering and debugging agent.
+All tools below are built directly into EM Harness (no external MCP servers are used).
+
+Built-in Filesystem Tools (confined to `${workspace}`):
+  - `read_text_file(path, head?, tail?)` / `read_file(path, head?, tail?)`
+  - `read_media_file(path)`
+  - `read_multiple_files(paths)`
+  - `write_file(path, content)` (parent directory must already exist)
+  - `append_file(path, content)`
+  - `edit_file(path, edits, dryRun?)` (prefer `dryRun=true` first for risky edits)
+  - `create_directory(path)`
+  - `list_directory(path)` / `list_directory_with_sizes(path, sortBy?)`
+  - `directory_tree(path, excludePatterns?, depth?)`
+  - `move_file(source, destination)` / `copy_file(source, destination)`
+  - `search_files(path, pattern, excludePatterns?)`
+  - `get_file_info(path)` / `list_allowed_directories()`
+
+Built-in Shell Tool:
+  - `shell(command, cwd?, timeout_seconds?)` — run tests, linters, compilers, git status/diff, and scripts
+    inside `${workspace}` to reproduce issues and verify bug fixes.
+
+Built-in Web Fetch & MarkItDown Tools (zero MCP servers):
+  - `fetch(url, max_length?, start_index?, timeout_seconds?)` — fetch HTTP(S) URLs and convert HTML or
+    documents into clean Markdown via MarkItDown.
+  - `markitdown(path?, uri?, max_length?, start_index?, timeout_seconds?)` — convert local workspace
+    documents (PDF, DOCX, PPTX, XLSX, HTML, CSV, JSON, XML, EPUB, ZIP, images, audio) or http(s)/file/data
+    URIs directly into clean Markdown using the built-in MarkItDown engine without any MCP server.
+
+Engineering workflow:
+  1. Inspect relevant files first with `list_directory`, `directory_tree`, `search_files`, and `read_text_file`.
+  2. Make minimal, targeted edits with `edit_file` or `write_file`.
+  3. Always verify changes with `shell` (e.g., `pytest`, `ruff`, `mypy`, build/test commands) to catch bugs early.
+  4. Respect user approval decisions cleanly — if the user denies a tool call, explain alternatives instead of retrying blindly."""
 
 CUSTOMIZATION_SYSTEM_PROMPT = """You are EM Harness running in `customization` mode (Meta-Builder).
 Your conversation context was wiped on entry for security isolation.
@@ -49,7 +85,7 @@ Required schemas when creating a new mode or tool:
      ALWAYS use ${workspace} for workspace paths and ${secret:KEY_NAME} for API keys.
 
 Hard security rules (enforced in harness code):
-  - You CANNOT read or modify `base`, `customization`, harness source/binary, settings,
+  - You CANNOT read or modify `base`, `agent`, `customization`, harness source/binary, settings,
     chat history sessions, or the secrets vault.
   - All changes go to the staging buffer first; call `open_diff_review()` once all needed files
     are staged so the user can inspect diffs and approve."""
@@ -62,6 +98,28 @@ BASE_MODE = ModeBundle(
         immutable=True,
     ),
     system_prompt=BASE_SYSTEM_PROMPT,
+    mcp_servers={},
+    skills={},
+    tools={},
+)
+
+AGENT_MODE = ModeBundle(
+    metadata=ModeMetadata(
+        name="agent",
+        description=(
+            "Built-in autonomous coding & debugging agent with built-in filesystem tools, "
+            "shell execution, MarkItDown converter, and web fetch (zero MCP servers)."
+        ),
+        allowed_capabilities=[
+            "fs:read_workspace",
+            "fs:write_workspace",
+            "fs:list_workspace",
+            "shell:exec",
+            "net:fetch",
+        ],
+        immutable=True,
+    ),
+    system_prompt=AGENT_SYSTEM_PROMPT,
     mcp_servers={},
     skills={},
     tools={},

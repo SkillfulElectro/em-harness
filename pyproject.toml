@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "em-harness"
-version = "0.1.0"
+version = "0.1.11"
 description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,6 +17,7 @@ dependencies = [
   "pydantic-monty>=0.1.0",
   "dulwich>=0.22.0",
   "keyring>=25.0.0",
+  "markitdown>=0.1.0",
 ]
 
 [project.optional-dependencies]
@@ -36,4 +37,5 @@ packages = ["src/em_harness"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["src"]

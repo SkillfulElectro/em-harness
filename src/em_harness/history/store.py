@@ -10,10 +10,12 @@ Design goals for minimal memory footprint:
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import re
 import secrets
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +35,7 @@ class ChatSessionMeta:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
 def _serialize_message(msg: Message) -> dict[str, Any]:
@@ -52,6 +54,8 @@ def _serialize_message(msg: Message) -> dict[str, Any]:
         data["tool_call_id"] = msg.tool_call_id
     if msg.tool_name is not None:
         data["tool_name"] = msg.tool_name
+    if msg.stats:
+        data["stats"] = dict(msg.stats)
     return data
 
 
@@ -68,6 +72,7 @@ def _deserialize_message(raw: dict[str, Any]) -> Message:
     role = raw.get("role", "user")
     if role not in ("user", "assistant", "tool"):
         role = "user"
+    raw_stats = raw.get("stats")
     return Message(
         role=role,
         content=str(raw.get("content", "")),
@@ -75,6 +80,7 @@ def _deserialize_message(raw: dict[str, Any]) -> Message:
         tool_calls=calls,
         tool_call_id=raw.get("tool_call_id"),
         tool_name=raw.get("tool_name"),
+        stats=dict(raw_stats) if isinstance(raw_stats, dict) else {},
     )
 
 
@@ -121,17 +127,62 @@ class ChatHistoryStore:
                         continue
         return out
 
+    @staticmethod
+    def _atomic_write_text(path: Path, content: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
     def _save_index(self, entries: dict[str, ChatSessionMeta]) -> None:
         ordered = sorted(entries.values(), key=lambda m: m.updated_at, reverse=True)
         payload = [asdict(m) for m in ordered]
-        self._index_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        self._atomic_write_text(self._index_path, json.dumps(payload, indent=2) + "\n")
+
+    def _rebuild_index_from_files(self) -> dict[str, ChatSessionMeta]:
+        recovered: dict[str, ChatSessionMeta] = {}
+        for jsonl_path in sorted(self.sessions_dir.glob("*.jsonl")):
+            sid = jsonl_path.stem
+            if not SESSION_ID_RE.fullmatch(sid):
+                continue
+            try:
+                msgs = self.load_messages(sid)
+            except Exception:
+                continue
+            stat = jsonl_path.stat()
+            ts = datetime.fromtimestamp(stat.st_mtime, tz=UTC).isoformat()
+            title = "Recovered chat"
+            for m in msgs:
+                if m.role == "user" and m.content.strip():
+                    first_line = m.content.strip().splitlines()[0]
+                    title = first_line[:64] + ("..." if len(first_line) > 64 else "")
+                    break
+            recovered[sid] = ChatSessionMeta(
+                session_id=sid,
+                title=title,
+                mode="base",
+                created_at=ts,
+                updated_at=ts,
+                message_count=len(msgs),
+            )
+        if recovered:
+            self._save_index(recovered)
+        return recovered
 
     def create_session(self, *, mode: str = "base", title: str = "New chat") -> ChatSessionMeta:
         if mode.strip().lower() == "customization":
             raise PermissionError(
                 "Chat history persistence is disabled in customization mode for context isolation."
             )
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
         session_id = f"chat-{stamp}-{secrets.token_hex(3)}"
         now = _utc_now_iso()
         meta = ChatSessionMeta(
@@ -151,8 +202,35 @@ class ChatHistoryStore:
     def list_sessions(self, limit: int = 50) -> list[ChatSessionMeta]:
         """Return session metadata sorted newest-first without loading transcripts into RAM."""
         index = self._load_index()
+        if not index and any(self.sessions_dir.glob("*.jsonl")):
+            index = self._rebuild_index_from_files()
         ordered = sorted(index.values(), key=lambda m: m.updated_at, reverse=True)
         return ordered[: max(1, limit)]
+
+    def get_session_meta(self, session_id: str) -> ChatSessionMeta | None:
+        """Return metadata for a single session without reading its JSONL transcript."""
+        session_id = self._validate_id(session_id)
+        index = self._load_index()
+        if not index and any(self.sessions_dir.glob("*.jsonl")):
+            index = self._rebuild_index_from_files()
+        return index.get(session_id)
+
+    def update_session_title(self, session_id: str, title: str) -> ChatSessionMeta | None:
+        """Persist a descriptive chat title for an existing session."""
+        session_id = self._validate_id(session_id)
+        cleaned = " ".join(title.strip().splitlines()).strip()
+        cleaned = " ".join(cleaned.split())[:80]
+        if not cleaned:
+            return None
+        index = self._load_index()
+        meta = index.get(session_id)
+        if meta is None:
+            return None
+        meta.title = cleaned
+        meta.updated_at = _utc_now_iso()
+        index[session_id] = meta
+        self._save_index(index)
+        return meta
 
     def append_message(
         self,
@@ -165,8 +243,16 @@ class ChatHistoryStore:
             raise PermissionError("Cannot persist messages from customization mode.")
         path = self._session_file(session_id)
         line = json.dumps(_serialize_message(message), ensure_ascii=False)
+        needs_leading_newline = False
+        if path.exists() and path.stat().st_size > 0:
+            with path.open("rb") as rfh:
+                rfh.seek(-1, os.SEEK_END)
+                needs_leading_newline = rfh.read(1) != b"\n"
         with path.open("a", encoding="utf-8") as fh:
+            if needs_leading_newline:
+                fh.write("\n")
             fh.write(line + "\n")
+            fh.flush()
 
         index = self._load_index()
         now = _utc_now_iso()
@@ -202,9 +288,11 @@ class ChatHistoryStore:
         if mode and mode.strip().lower() == "customization":
             raise PermissionError("Cannot persist messages from customization mode.")
         path = self._session_file(session_id)
-        with path.open("w", encoding="utf-8") as fh:
-            for msg in messages:
-                fh.write(json.dumps(_serialize_message(msg), ensure_ascii=False) + "\n")
+        serialized = "".join(
+            json.dumps(_serialize_message(msg), ensure_ascii=False) + "\n"
+            for msg in messages
+        )
+        self._atomic_write_text(path, serialized)
         index = self._load_index()
         now = _utc_now_iso()
         meta = index.get(session_id) or ChatSessionMeta(
@@ -238,7 +326,7 @@ class ChatHistoryStore:
                     parsed = json.loads(line)
                     if isinstance(parsed, dict):
                         messages.append(_deserialize_message(parsed))
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError, ValueError, KeyError, AttributeError):
                     continue
         if max_messages is not None and max_messages > 0 and len(messages) > max_messages:
             return messages[-max_messages:]

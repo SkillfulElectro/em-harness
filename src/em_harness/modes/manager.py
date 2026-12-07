@@ -2,23 +2,54 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass, field
 import gc
 import json
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+import re
+import shutil
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
 
-from em_harness.llm.base import LLMProvider, Message, ToolCall, ToolDefinition
+from em_harness.llm.base import LLMProvider, Message, StreamChunk, ToolCall, ToolDefinition
 from em_harness.mcp.manager import MCPServerManager
-from em_harness.modes.builtin import BASE_MODE, CUSTOMIZATION_MODE
-from em_harness.modes.models import MCPServerConfig, ModeBundle, ModeMetadata, ToolManifest
-from em_harness.security.policy import IMMUTABLE_MODES, SecurityPolicy
+from em_harness.modes.builtin import AGENT_MODE, BASE_MODE, CUSTOMIZATION_MODE
+from em_harness.modes.models import (
+    MCPServerConfig,
+    ModeBundle,
+    ModeMetadata,
+    ModeResourceInventory,
+    ModeUserOverride,
+    ToolManifest,
+)
+from em_harness.modes.skill_loader import (
+    discover_skill_resources,
+    ensure_skill_frontmatter,
+    extract_skill_spec,
+    resolve_skill_input,
+    should_auto_activate_skill,
+)
+from em_harness.security.approval import ApprovalPolicy, ToolSafetyInfo, requires_user_approval
+from em_harness.security.policy import IMMUTABLE_MODES, VALID_MODE_NAME_RE, SecurityPolicy
 from em_harness.security.sanitizer import sanitize_terminal_text
 from em_harness.security.secrets import SecretVault
 from em_harness.security.staging import StagingBuffer
+from em_harness.tools.fetch import FETCH_TOOL_DEFINITION, run_fetch_tool
+from em_harness.tools.filesystem import FilesystemToolkit
+from em_harness.tools.markitdown_tool import MARKITDOWN_TOOL_DEFINITION, run_markitdown_tool
+from em_harness.tools.shell import SHELL_TOOL_DEFINITION, run_shell_tool
 from em_harness.versioning.git_store import DulwichConfigStore
 
-MAX_AGENT_TOOL_ROUNDS = 12
+MAX_AGENT_TOOL_ROUNDS = 24
+_VALID_RESOURCE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+
+_BUILTIN_MODE_MAP: dict[str, ModeBundle] = {
+    "base": BASE_MODE,
+    "agent": AGENT_MODE,
+    "customization": CUSTOMIZATION_MODE,
+}
 
 
 @dataclass(slots=True)
@@ -49,23 +80,179 @@ class ModeManager:
         self.workspace = workspace.resolve()
         self.vault = vault
         self.git_store = git_store
-        self.policy = SecurityPolicy(self.harness_home)
+        self.policy = SecurityPolicy(self.harness_home, vault_dir=self.vault.vault_dir)
         self.staging = StagingBuffer(self.policy)
         self.mcp_manager = mcp_manager or MCPServerManager(workspace=self.workspace, vault=self.vault)
 
-        self.active_mode: ModeBundle = BASE_MODE
         self.conversation: list[Message] = []
         self.context_wipe_count: int = 0
         self._sandbox_runner: Any | None = None
+        self._fs_toolkit: FilesystemToolkit | None = None
+        self.active_mode: ModeBundle = self.load_mode("base")
+
+    @property
+    def _overrides_path(self) -> Path:
+        return self.harness_home / "mode_overrides.json"
+
+    def _load_builtin_overrides(self) -> dict[str, ModeUserOverride]:
+        if not self._overrides_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._overrides_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, ModeUserOverride] = {}
+        for mode_name, payload in raw.items():
+            key = str(mode_name).strip().lower()
+            if key not in IMMUTABLE_MODES or not isinstance(payload, dict):
+                continue
+            try:
+                out[key] = ModeUserOverride.model_validate(payload)
+            except Exception:
+                continue
+        return out
+
+    def _save_builtin_overrides(self, overrides: dict[str, ModeUserOverride]) -> None:
+        self.harness_home.mkdir(parents=True, exist_ok=True)
+        serialized = {
+            name: ov.model_dump(mode="json")
+            for name, ov in sorted(overrides.items())
+            if name in IMMUTABLE_MODES
+        }
+        if not serialized:
+            if self._overrides_path.exists():
+                self._overrides_path.unlink()
+            return
+        self._overrides_path.write_text(
+            json.dumps(serialized, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    def _customization_tool_definitions(self) -> list[ToolDefinition]:
+        return [
+            ToolDefinition(
+                name="list_modes",
+                description="List all installed modes and files inside non-immutable custom modes.",
+                input_schema={"type": "object", "properties": {}},
+            ),
+            ToolDefinition(
+                name="read_mode_file",
+                description="Read a file inside a non-immutable custom mode directory.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode_name": {"type": "string"},
+                        "relative_path": {"type": "string"},
+                    },
+                    "required": ["mode_name", "relative_path"],
+                },
+            ),
+            ToolDefinition(
+                name="stage_mode_file",
+                description=(
+                    "Stage creating or updating a file in a custom mode (mode.json, system_prompt.md, "
+                    "mcpservers.json, skills/<name>.md, tools/<name>.json, tools/<name>.py)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode_name": {"type": "string", "description": "Target custom mode name"},
+                        "relative_path": {"type": "string", "description": "Path inside mode directory"},
+                        "content": {"type": "string", "description": "Complete UTF-8 file content"},
+                    },
+                    "required": ["mode_name", "relative_path", "content"],
+                },
+            ),
+            ToolDefinition(
+                name="stage_delete_mode_file",
+                description="Stage deleting an existing file from a non-immutable custom mode.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode_name": {"type": "string"},
+                        "relative_path": {"type": "string"},
+                    },
+                    "required": ["mode_name", "relative_path"],
+                },
+            ),
+            ToolDefinition(
+                name="list_staged_changes",
+                description="List all files currently staged in memory awaiting user diff review.",
+                input_schema={"type": "object", "properties": {}},
+            ),
+            ToolDefinition(
+                name="open_diff_review",
+                description=(
+                    "Open the protected TUI Diff Approval modal so the user can inspect and "
+                    "approve/commit all staged changes."
+                ),
+                input_schema={"type": "object", "properties": {}},
+            ),
+        ]
+
+    def _all_builtin_tool_definitions(self) -> dict[str, ToolDefinition]:
+        defs: dict[str, ToolDefinition] = {
+            MARKITDOWN_TOOL_DEFINITION.name: MARKITDOWN_TOOL_DEFINITION,
+            FETCH_TOOL_DEFINITION.name: FETCH_TOOL_DEFINITION,
+            SHELL_TOOL_DEFINITION.name: SHELL_TOOL_DEFINITION,
+        }
+        for td in self._get_fs_toolkit().get_tool_definitions():
+            defs[td.name] = td
+        return defs
+
+    def _active_uses_fs_toolkit(self, bundle: ModeBundle | None = None) -> bool:
+        target = bundle or self.active_mode
+        if target.metadata.name == "agent":
+            return True
+        if not target.metadata.enabled_builtin_tools:
+            return False
+        fs_names = self._get_fs_toolkit().tool_names
+        disabled = set(target.metadata.disabled_tools)
+        return any((t in fs_names and t not in disabled) for t in target.metadata.enabled_builtin_tools)
+
+    def _enabled_mcp_servers(self, bundle: ModeBundle) -> dict[str, MCPServerConfig]:
+        disabled = set(bundle.metadata.disabled_mcp_servers)
+        return {
+            name: cfg
+            for name, cfg in bundle.mcp_servers.items()
+            if name not in disabled
+        }
 
     def set_workspace(self, new_workspace: Path) -> None:
         """Update canonical workspace and unload stale sandbox runner."""
         self.workspace = new_workspace.resolve()
         self.mcp_manager.workspace = self.workspace
         self._sandbox_runner = None
+        if self._fs_toolkit is not None:
+            self._fs_toolkit.set_workspace(self.workspace)
+
+    def _get_fs_toolkit(self) -> FilesystemToolkit:
+        if self._fs_toolkit is None:
+            self._fs_toolkit = FilesystemToolkit(
+                workspace=self.workspace,
+                policy=self.policy,
+                vault=self.vault,
+            )
+        return self._fs_toolkit
 
     def list_modes(self) -> list[ModeMetadata]:
-        modes: list[ModeMetadata] = [BASE_MODE.metadata, CUSTOMIZATION_MODE.metadata]
+        overrides = self._load_builtin_overrides()
+        modes: list[ModeMetadata] = []
+        for builtin_name in ("base", "agent", "customization"):
+            base_meta = _BUILTIN_MODE_MAP[builtin_name].metadata.model_copy(deep=True)
+            ov = overrides.get(builtin_name)
+            if ov is not None:
+                if ov.description is not None:
+                    base_meta.description = ov.description
+                base_meta.disabled_tools = list(ov.disabled_tools)
+                base_meta.disabled_skills = list(ov.disabled_skills)
+                base_meta.disabled_mcp_servers = list(ov.disabled_mcp_servers)
+                base_meta.enabled_builtin_tools = list(ov.enabled_builtin_tools)
+            base_meta.immutable = True
+            modes.append(base_meta)
+
         modes_dir = self.harness_home / "modes"
         if not modes_dir.exists():
             return modes
@@ -114,7 +301,7 @@ class ModeManager:
         return found
 
     def read_mode_file(self, mode_name: str, relative_path: str) -> str:
-        """Read a file from a non-immutable mode (strictly blocked for base/customization/vault)."""
+        """Read a file from a non-immutable mode (strictly blocked for base/agent/customization/vault)."""
         if self.active_mode.metadata.name != "customization":
             raise PermissionError("Reading mode files directly is only permitted in customization mode.")
         target = self.policy.assert_customization_target_allowed(mode_name, relative_path)
@@ -123,14 +310,38 @@ class ModeManager:
         return target.read_text(encoding="utf-8")
 
     def load_mode(self, mode_name: str) -> ModeBundle:
-        """Lazy-load mode resources. Hardcoded modes ignore any disk overrides."""
+        """Lazy-load mode resources. Built-in modes ignore modes/<name> disk tampering."""
         name = mode_name.strip().lower()
-        if name == "base":
-            return BASE_MODE
-        if name == "customization":
-            return CUSTOMIZATION_MODE
+        if name in _BUILTIN_MODE_MAP:
+            default_bundle = _BUILTIN_MODE_MAP[name]
+            overrides = self._load_builtin_overrides()
+            ov = overrides.get(name)
+            if ov is None:
+                return default_bundle
+            meta = default_bundle.metadata.model_copy(deep=True)
+            meta.immutable = True
+            if ov.description is not None:
+                meta.description = ov.description
+            meta.disabled_tools = list(ov.disabled_tools)
+            meta.disabled_skills = list(ov.disabled_skills)
+            meta.disabled_mcp_servers = list(ov.disabled_mcp_servers)
+            meta.enabled_builtin_tools = list(ov.enabled_builtin_tools)
+            return ModeBundle(
+                metadata=meta,
+                system_prompt=ov.system_prompt if ov.system_prompt is not None else default_bundle.system_prompt,
+                mcp_servers=dict(ov.mcp_servers),
+                skills=dict(ov.skills),
+                tools={},
+            )
 
-        mode_dir = self.harness_home / "modes" / name
+        if not VALID_MODE_NAME_RE.fullmatch(name):
+            raise ValueError(f"Invalid mode name {mode_name!r}. Use lowercase letters, digits, '-' or '_'.")
+        modes_root = (self.harness_home / "modes").resolve()
+        mode_dir = (modes_root / name).resolve()
+        try:
+            mode_dir.relative_to(modes_root)
+        except ValueError as exc:
+            raise ValueError(f"Mode {mode_name!r} escapes modes directory.") from exc
         if not mode_dir.is_dir():
             raise FileNotFoundError(f"Mode {name!r} does not exist.")
 
@@ -152,24 +363,59 @@ class ModeManager:
         mcp_servers: dict[str, MCPServerConfig] = {}
         mcp_path = mode_dir / "mcpservers.json"
         if mcp_path.exists():
-            raw_mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
-            for srv_name, srv_cfg in (raw_mcp.get("mcpServers") or {}).items():
-                mcp_servers[str(srv_name)] = MCPServerConfig.model_validate(srv_cfg)
+            try:
+                raw_mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
+                servers_obj = raw_mcp.get("mcpServers") if isinstance(raw_mcp, dict) else None
+                if isinstance(servers_obj, dict):
+                    for srv_name, srv_cfg in servers_obj.items():
+                        try:
+                            mcp_servers[str(srv_name)] = MCPServerConfig.model_validate(srv_cfg)
+                        except Exception:
+                            continue
+            except Exception:
+                pass
 
         skills: dict[str, str] = {}
         skills_dir = mode_dir / "skills"
         if skills_dir.is_dir():
-            for skill_file in sorted(skills_dir.glob("*.md")):
-                skills[skill_file.stem] = skill_file.read_text(encoding="utf-8")
+            real_skills_dir = skills_dir.resolve()
+            for child in sorted(skills_dir.iterdir()):
+                if child.is_file() and child.suffix.lower() == ".md":
+                    resolved_skill = child.resolve()
+                    try:
+                        resolved_skill.relative_to(real_skills_dir)
+                        self.policy.assert_path_not_protected(resolved_skill)
+                    except Exception:
+                        continue
+                    skills[child.stem] = resolved_skill.read_text(encoding="utf-8")
+                elif child.is_dir():
+                    try:
+                        from em_harness.modes.skill_loader import load_skill_from_directory
+
+                        _derived, dir_body = load_skill_from_directory(child, policy=self.policy)
+                        skills[child.name] = dir_body
+                    except Exception:
+                        continue
 
         tools: dict[str, tuple[ToolManifest, Path]] = {}
         tools_dir = mode_dir / "tools"
         if tools_dir.is_dir():
+            real_tools_dir = tools_dir.resolve()
             for manifest_file in sorted(tools_dir.glob("*.json")):
-                manifest = ToolManifest.model_validate_json(
-                    manifest_file.read_text(encoding="utf-8")
-                )
-                script_path = tools_dir / manifest.entrypoint
+                try:
+                    manifest = ToolManifest.model_validate_json(
+                        manifest_file.read_text(encoding="utf-8")
+                    )
+                except Exception:
+                    continue
+                if Path(manifest.entrypoint).is_absolute():
+                    continue
+                script_path = (real_tools_dir / manifest.entrypoint).resolve()
+                try:
+                    script_path.relative_to(real_tools_dir)
+                    self.policy.assert_path_not_protected(script_path)
+                except Exception:
+                    continue
                 if script_path.is_file():
                     tools[manifest.name] = (manifest, script_path)
 
@@ -181,12 +427,476 @@ class ModeManager:
             tools=tools,
         )
 
+    def get_mode_inventory(self, mode_name: str) -> ModeResourceInventory:
+        """Build a complete inspectable/toggleable inventory for the Modes TUI editor."""
+        bundle = self.load_mode(mode_name)
+        name = bundle.metadata.name
+        disabled_tools = set(bundle.metadata.disabled_tools)
+        disabled_skills = set(bundle.metadata.disabled_skills)
+        disabled_mcps = set(bundle.metadata.disabled_mcp_servers)
+        enabled_builtins = set(bundle.metadata.enabled_builtin_tools)
+        overrides = self._load_builtin_overrides()
+
+        tool_items: list[tuple[str, str, bool]] = []
+        seen_tools: set[str] = set()
+
+        if name == "agent":
+            for tname in ("markitdown", "fetch", "shell"):
+                tool_items.append((tname, "built-in", tname not in disabled_tools))
+                seen_tools.add(tname)
+            for td in self._get_fs_toolkit().get_tool_definitions():
+                tool_items.append((td.name, "built-in fs", td.name not in disabled_tools))
+                seen_tools.add(td.name)
+        elif name == "customization":
+            for td in self._customization_tool_definitions():
+                tool_items.append((td.name, "meta-builder", td.name not in disabled_tools))
+                seen_tools.add(td.name)
+        else:
+            # Custom mode Python tools first (enabled unless explicitly disabled)
+            for tname in sorted(bundle.tools.keys()):
+                tool_items.append((tname, "custom tool", tname not in disabled_tools))
+                seen_tools.add(tname)
+            # Optional built-in tools (markitdown, fetch, shell, filesystem) toggleable without MCP!
+            for tname in ("markitdown", "fetch", "shell"):
+                if tname not in seen_tools:
+                    is_on = (tname in enabled_builtins) and (tname not in disabled_tools)
+                    tool_items.append((tname, "built-in", is_on))
+                    seen_tools.add(tname)
+            for td in self._get_fs_toolkit().get_tool_definitions():
+                if td.name not in seen_tools:
+                    is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
+                    tool_items.append((td.name, "built-in fs", is_on))
+                    seen_tools.add(td.name)
+
+        # Active MCP server tools (when inspecting the currently active mode)
+        is_inspecting_active = name == self.active_mode.metadata.name
+        mcp_server_tools: dict[str, list[tuple[str, str, bool]]] = {}
+        if is_inspecting_active and name != "customization":
+            for mcp_td in self.mcp_manager.get_tool_definitions(reserved_tool_names=seen_tools):
+                srv_owner = self.mcp_manager.get_tool_server(mcp_td.name) or "mcp"
+                is_tool_on = mcp_td.name not in disabled_tools
+                tool_items.append((mcp_td.name, f"mcp:{srv_owner}", is_tool_on))
+                prefix = f"[MCP:{srv_owner}]"
+                clean_desc = mcp_td.description
+                if clean_desc.startswith(prefix):
+                    clean_desc = clean_desc[len(prefix) :].strip()
+                mcp_server_tools.setdefault(srv_owner, []).append(
+                    (mcp_td.name, clean_desc, is_tool_on)
+                )
+                seen_tools.add(mcp_td.name)
+
+        skill_items: list[tuple[str, bool]] = [
+            (skill_name, skill_name not in disabled_skills)
+            for skill_name in sorted(bundle.skills.keys())
+        ]
+
+        mcp_items: list[tuple[str, str, bool, list[str]]] = []
+        active_statuses = self.mcp_manager.server_statuses if is_inspecting_active else {}
+        for srv_name, cfg in sorted(bundle.mcp_servers.items()):
+            summary = cfg.url if cfg.transport == "http" and cfg.url else f"{cfg.command or ''} {' '.join(cfg.args)}".strip()
+            st = active_statuses.get(srv_name)
+            discovered_names = list(st.tool_names) if st is not None else []
+            mcp_items.append(
+                (srv_name, summary or cfg.transport, srv_name not in disabled_mcps, discovered_names)
+            )
+
+        return ModeResourceInventory(
+            name=name,
+            description=bundle.metadata.description,
+            immutable=bundle.metadata.immutable,
+            has_override=(name in overrides),
+            system_prompt=bundle.system_prompt,
+            tools=tool_items,
+            skills=skill_items,
+            mcp_servers=mcp_items,
+            mcp_server_tools=mcp_server_tools,
+        )
+
+    def create_mode(
+        self,
+        name: str,
+        *,
+        description: str = "",
+        system_prompt: str = "",
+        allowed_capabilities: list[str] | None = None,
+        enabled_builtin_tools: list[str] | None = None,
+    ) -> ModeBundle:
+        """Create a new custom mode manually from the Modes tab and commit via dulwich."""
+        safe_name = self.policy.validate_target_mode_name(name)
+        mode_dir = self.harness_home / "modes" / safe_name
+        if mode_dir.exists():
+            raise FileExistsError(f"Mode {safe_name!r} already exists.")
+
+        clean_desc = description.strip() or f"Custom mode '{safe_name}'."
+        clean_prompt = (
+            system_prompt.strip()
+            or f"You are EM Harness running in custom mode '{safe_name}'."
+        )
+        builtins = sorted(set(enabled_builtin_tools or []))
+        caps = list(allowed_capabilities) if allowed_capabilities is not None else [
+            "fs:read_workspace",
+            "fs:list_workspace",
+        ]
+
+        mode_dir.mkdir(parents=True, exist_ok=False)
+        metadata = ModeMetadata(
+            name=safe_name,
+            description=clean_desc,
+            allowed_capabilities=caps,
+            immutable=False,
+            enabled_builtin_tools=builtins,
+        )
+        (mode_dir / "mode.json").write_text(
+            metadata.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (mode_dir / "system_prompt.md").write_text(clean_prompt + "\n", encoding="utf-8")
+        self.git_store.commit_all(f"mode: create custom mode '{safe_name}'")
+        return self.load_mode(safe_name)
+
+    def update_mode_config(
+        self,
+        mode_name: str,
+        *,
+        description: str | None = None,
+        system_prompt: str | None = None,
+        disabled_tools: list[str] | None = None,
+        disabled_skills: list[str] | None = None,
+        disabled_mcp_servers: list[str] | None = None,
+        enabled_builtin_tools: list[str] | None = None,
+    ) -> ModeBundle:
+        """Persist human-configured mode prompt and tool/skill/MCP toggle states."""
+        name = mode_name.strip().lower()
+        if name in IMMUTABLE_MODES:
+            overrides = self._load_builtin_overrides()
+            ov = overrides.get(name, ModeUserOverride())
+            if description is not None:
+                ov.description = description.strip() or _BUILTIN_MODE_MAP[name].metadata.description
+            if system_prompt is not None:
+                ov.system_prompt = system_prompt
+            if disabled_tools is not None:
+                ov.disabled_tools = sorted(set(disabled_tools))
+            if disabled_skills is not None:
+                ov.disabled_skills = sorted(set(disabled_skills))
+            if disabled_mcp_servers is not None:
+                ov.disabled_mcp_servers = sorted(set(disabled_mcp_servers))
+            if enabled_builtin_tools is not None:
+                ov.enabled_builtin_tools = sorted(set(enabled_builtin_tools))
+            overrides[name] = ov
+            self._save_builtin_overrides(overrides)
+            self.git_store.commit_all(f"mode: update overrides for built-in mode '{name}'")
+        else:
+            safe_name = self.policy.validate_target_mode_name(name)
+            mode_dir = self.harness_home / "modes" / safe_name
+            if not mode_dir.is_dir():
+                raise FileNotFoundError(f"Mode {safe_name!r} does not exist.")
+            bundle = self.load_mode(safe_name)
+            meta = bundle.metadata.model_copy(deep=True)
+            meta.immutable = False
+            if description is not None:
+                meta.description = description.strip() or meta.description
+            if disabled_tools is not None:
+                meta.disabled_tools = sorted(set(disabled_tools))
+            if disabled_skills is not None:
+                meta.disabled_skills = sorted(set(disabled_skills))
+            if disabled_mcp_servers is not None:
+                meta.disabled_mcp_servers = sorted(set(disabled_mcp_servers))
+            if enabled_builtin_tools is not None:
+                meta.enabled_builtin_tools = sorted(set(enabled_builtin_tools))
+            (mode_dir / "mode.json").write_text(
+                meta.model_dump_json(indent=2) + "\n",
+                encoding="utf-8",
+            )
+            if system_prompt is not None:
+                (mode_dir / "system_prompt.md").write_text(system_prompt, encoding="utf-8")
+            self.git_store.commit_all(f"mode: update configuration for '{safe_name}'")
+
+        updated = self.load_mode(name)
+        if self.active_mode.metadata.name == name:
+            self.active_mode = updated
+        return updated
+
+    def add_mode_skill(
+        self,
+        mode_name: str,
+        skill_name: str,
+        content: str,
+        *,
+        description: str = "",
+    ) -> None:
+        """Add or update an Agent Skills (`SKILL.md`) compliant skill for a mode."""
+        clean_skill = skill_name.strip()
+        if clean_skill.endswith(".md"):
+            clean_skill = clean_skill[:-3]
+        if not _VALID_RESOURCE_NAME_RE.fullmatch(clean_skill):
+            raise ValueError(
+                f"Invalid skill name {skill_name!r}. Use letters, digits, '.', '-', or '_'."
+            )
+        clean_body = content.strip()
+        if not clean_body:
+            raise ValueError("Skill content cannot be empty.")
+
+        standardized = ensure_skill_frontmatter(
+            clean_skill,
+            clean_body,
+            description=description,
+        )
+
+        name = mode_name.strip().lower()
+        if name in IMMUTABLE_MODES:
+            overrides = self._load_builtin_overrides()
+            ov = overrides.get(name, ModeUserOverride())
+            ov.skills[clean_skill] = standardized
+            ov.disabled_skills = [s for s in ov.disabled_skills if s != clean_skill]
+            overrides[name] = ov
+            self._save_builtin_overrides(overrides)
+        else:
+            safe_name = self.policy.validate_target_mode_name(name)
+            skills_root = self.harness_home / "modes" / safe_name / "skills"
+            skill_dir = skills_root / clean_skill
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            (skill_dir / "SKILL.md").write_text(standardized + "\n", encoding="utf-8")
+            legacy_flat = skills_root / f"{clean_skill}.md"
+            if legacy_flat.is_file():
+                legacy_flat.unlink()
+
+        self.git_store.commit_all(f"mode: add skill '{clean_skill}' to '{name}'")
+        if self.active_mode.metadata.name == name:
+            self.active_mode = self.load_mode(name)
+
+    async def add_mode_skill_from_input(
+        self,
+        mode_name: str,
+        skill_name: str,
+        source_or_content: str,
+        *,
+        description: str = "",
+        transport: Any | None = None,
+    ) -> tuple[str, str]:
+        """Resolve a skill from an HTTP(S) URL, local directory/file path, or inline Markdown and save it.
+
+        Returns ``(saved_skill_name, source_kind)``.
+        """
+        resolved_name, resolved_body, source_kind = await resolve_skill_input(
+            skill_name=skill_name,
+            source_or_content=source_or_content,
+            description=description,
+            workspace=self.workspace,
+            vault=self.vault,
+            policy=self.policy,
+            transport=transport,
+        )
+        self.add_mode_skill(mode_name, resolved_name, resolved_body, description=description)
+        return resolved_name, source_kind
+
+    def delete_mode_skill(self, mode_name: str, skill_name: str) -> bool:
+        """Delete a skill from a mode."""
+        name = mode_name.strip().lower()
+        clean_skill = skill_name.strip()
+        removed = False
+        if name in IMMUTABLE_MODES:
+            overrides = self._load_builtin_overrides()
+            ov = overrides.get(name)
+            if ov and clean_skill in ov.skills:
+                del ov.skills[clean_skill]
+                ov.disabled_skills = [s for s in ov.disabled_skills if s != clean_skill]
+                overrides[name] = ov
+                self._save_builtin_overrides(overrides)
+                removed = True
+        else:
+            if not clean_skill or not _VALID_RESOURCE_NAME_RE.fullmatch(clean_skill):
+                raise ValueError(f"Invalid skill name {skill_name!r}.")
+            safe_name = self.policy.validate_target_mode_name(name)
+            skills_root = (self.harness_home / "modes" / safe_name / "skills").resolve()
+            skill_file = (skills_root / f"{clean_skill}.md").resolve()
+            skill_subdir = (skills_root / clean_skill).resolve()
+            try:
+                skill_file.relative_to(skills_root)
+                skill_subdir.relative_to(skills_root)
+            except ValueError as exc:
+                raise ValueError(f"Skill path escapes mode skills directory: {skill_name!r}") from exc
+            if skill_file.is_file():
+                skill_file.unlink()
+                removed = True
+            elif skill_subdir.is_dir():
+                shutil.rmtree(skill_subdir)
+                removed = True
+        if removed:
+            self.git_store.commit_all(f"mode: delete skill '{clean_skill}' from '{name}'")
+            if self.active_mode.metadata.name == name:
+                self.active_mode = self.load_mode(name)
+        return removed
+
+    def replace_mode_mcp_servers(self, mode_name: str, document: Any) -> None:
+        """Validate the complete JSON document before replacing a mode's server set."""
+        if not isinstance(document, dict) or set(document) != {"mcpServers"}:
+            raise ValueError('Expected an object containing only "mcpServers".')
+        entries = document["mcpServers"]
+        if not isinstance(entries, dict):
+            raise ValueError('"mcpServers" must be an object.')
+        servers = {}
+        for name, value in entries.items():
+            if not isinstance(name, str) or not _VALID_RESOURCE_NAME_RE.fullmatch(name):
+                raise ValueError(f"Invalid MCP server name {name!r}.")
+            if not isinstance(value, dict):
+                raise ValueError(f"Server {name!r} must be an object.")
+            allowed = {"transport", "command", "args", "env", "url", "headers"}
+            if set(value) - allowed:
+                raise ValueError(f"Unknown fields for server {name!r}: {set(value) - allowed}")
+            value = dict(value)
+            if "transport" not in value and value.get("url") and not value.get("command"):
+                value["transport"] = "http"
+            cfg = MCPServerConfig.model_validate(value)
+            if cfg.transport == "stdio" and not (cfg.command and cfg.command.strip()):
+                raise ValueError(f"Server {name!r} requires a command.")
+            if cfg.transport == "http" and not (cfg.url and cfg.url.startswith(("http://", "https://"))):
+                raise ValueError(f"Server {name!r} requires an HTTP(S) URL.")
+            servers[name] = cfg
+        mode = mode_name.strip().lower()
+        if mode in IMMUTABLE_MODES:
+            overrides = self._load_builtin_overrides()
+            ov = overrides.get(mode, ModeUserOverride())
+            ov.mcp_servers = servers
+            ov.disabled_mcp_servers = [n for n in ov.disabled_mcp_servers if n in servers]
+            overrides[mode] = ov
+            self._save_builtin_overrides(overrides)
+        else:
+            safe = self.policy.validate_target_mode_name(mode)
+            directory = self.harness_home / "modes" / safe
+            if not directory.is_dir():
+                raise FileNotFoundError(f"Mode {safe!r} does not exist.")
+            raw = {"mcpServers": {n: c.model_dump(mode="json", exclude_defaults=True, exclude_none=True) for n, c in servers.items()}}
+            (directory / "mcpservers.json").write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.git_store.commit_all(f"mode: update MCP servers for '{mode}'")
+        if self.active_mode.metadata.name == mode:
+            self.active_mode = self.load_mode(mode)
+
+    def add_mode_mcp_server(self, mode_name: str, server_name: str, config: MCPServerConfig) -> None:
+        """Add or update an MCP server entry for a mode from the Modes tab."""
+        clean_srv = server_name.strip()
+        if not _VALID_RESOURCE_NAME_RE.fullmatch(clean_srv):
+            raise ValueError(
+                f"Invalid MCP server name {server_name!r}. Use letters, digits, '.', '-', or '_'."
+            )
+        name = mode_name.strip().lower()
+        if name in IMMUTABLE_MODES:
+            overrides = self._load_builtin_overrides()
+            ov = overrides.get(name, ModeUserOverride())
+            ov.mcp_servers[clean_srv] = config
+            ov.disabled_mcp_servers = [s for s in ov.disabled_mcp_servers if s != clean_srv]
+            overrides[name] = ov
+            self._save_builtin_overrides(overrides)
+        else:
+            safe_name = self.policy.validate_target_mode_name(name)
+            mode_dir = self.harness_home / "modes" / safe_name
+            if not mode_dir.is_dir():
+                raise FileNotFoundError(f"Mode {safe_name!r} does not exist.")
+            mcp_path = mode_dir / "mcpservers.json"
+            raw: dict[str, Any] = {"mcpServers": {}}
+            if mcp_path.is_file():
+                raw = json.loads(mcp_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raw = {"mcpServers": {}}
+            servers = dict(raw.get("mcpServers") or {})
+            servers[clean_srv] = config.model_dump(mode="json", exclude_none=True)
+            raw["mcpServers"] = servers
+            mcp_path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        self.git_store.commit_all(f"mode: add MCP server '{clean_srv}' to '{name}'")
+        if self.active_mode.metadata.name == name:
+            self.active_mode = self.load_mode(name)
+
+    def delete_mode_mcp_server(self, mode_name: str, server_name: str) -> bool:
+        """Delete an MCP server entry from a mode."""
+        name = mode_name.strip().lower()
+        clean_srv = server_name.strip()
+        removed = False
+        if name in IMMUTABLE_MODES:
+            overrides = self._load_builtin_overrides()
+            ov = overrides.get(name)
+            if ov and clean_srv in ov.mcp_servers:
+                del ov.mcp_servers[clean_srv]
+                ov.disabled_mcp_servers = [s for s in ov.disabled_mcp_servers if s != clean_srv]
+                overrides[name] = ov
+                self._save_builtin_overrides(overrides)
+                removed = True
+        else:
+            safe_name = self.policy.validate_target_mode_name(name)
+            mcp_path = self.harness_home / "modes" / safe_name / "mcpservers.json"
+            if mcp_path.is_file():
+                raw = json.loads(mcp_path.read_text(encoding="utf-8"))
+                servers = dict(raw.get("mcpServers") or {})
+                if clean_srv in servers:
+                    del servers[clean_srv]
+                    raw["mcpServers"] = servers
+                    mcp_path.write_text(
+                        json.dumps(raw, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+                    removed = True
+        if removed:
+            self.git_store.commit_all(f"mode: delete MCP server '{clean_srv}' from '{name}'")
+            if self.active_mode.metadata.name == name:
+                self.active_mode = self.load_mode(name)
+        return removed
+
+    def reset_builtin_mode(self, mode_name: str) -> ModeBundle:
+        """Clear all user UI overrides for a built-in mode and restore its factory default."""
+        name = mode_name.strip().lower()
+        if name not in IMMUTABLE_MODES:
+            raise ValueError(f"Mode {mode_name!r} is not a built-in mode.")
+        overrides = self._load_builtin_overrides()
+        if name in overrides:
+            del overrides[name]
+            self._save_builtin_overrides(overrides)
+            self.git_store.commit_all(f"mode: reset built-in mode '{name}' to defaults")
+        restored = self.load_mode(name)
+        if self.active_mode.metadata.name == name:
+            self.active_mode = restored
+        return restored
+
+    def delete_mode(self, mode_name: str) -> bool:
+        """Delete an unwanted custom mode directory and record the removal in dulwich."""
+        safe_name = self.policy.validate_target_mode_name(mode_name)
+        mode_dir = self.harness_home / "modes" / safe_name
+        if not mode_dir.is_dir():
+            return False
+        shutil.rmtree(mode_dir)
+        self.git_store.commit_all(f"mode: delete custom mode '{safe_name}'")
+        if self.active_mode.metadata.name == safe_name:
+            self.active_mode = self.load_mode("base")
+        return True
+
+    async def reload_active_mode(self) -> ModeBundle:
+        """Reload the currently active mode and sync running MCP servers to enabled toggles."""
+        current_name = self.active_mode.metadata.name
+        try:
+            reloaded = self.load_mode(current_name)
+        except FileNotFoundError:
+            reloaded = self.load_mode("base")
+        await self.mcp_manager.shutdown_all()
+        self.active_mode = reloaded
+        if not reloaded.tools:
+            self._sandbox_runner = None
+        if not self._active_uses_fs_toolkit(reloaded):
+            self._fs_toolkit = None
+        enabled_mcps = (
+            {} if reloaded.metadata.name == "customization" else self._enabled_mcp_servers(reloaded)
+        )
+        if enabled_mcps:
+            await self.mcp_manager.start_servers(enabled_mcps)
+        gc.collect()
+        return reloaded
+
     def unload_idle_resources(self) -> list[str]:
         """Release lazy runtime objects not needed by the currently active mode."""
         unloaded: list[str] = []
         if self._sandbox_runner is not None and not self.active_mode.tools:
             self._sandbox_runner = None
             unloaded.append("monty_sandbox_runner")
+        if self._fs_toolkit is not None and not self._active_uses_fs_toolkit():
+            self._fs_toolkit = None
+            unloaded.append("agent_filesystem_toolkit")
         if self.active_mode.metadata.name != "customization" and not self.staging.build_review().is_empty:
             self.staging.clear()
             unloaded.append("stale_staging_buffer")
@@ -196,9 +906,9 @@ class ModeManager:
         """Switch active mode ONLY with explicit user approval.
 
         - Shuts down previous mode's MCP servers cleanly.
-        - Unloads outgoing mode bundle & idle sandbox runner.
+        - Unloads outgoing mode bundle & idle sandbox/filesystem runners.
         - Enforces HARD CONTEXT ISOLATION (wipes conversation history) on entering customization.
-        - Starts only the new mode's MCP servers.
+        - Starts only the new mode's enabled MCP servers.
         """
         if not user_approved:
             raise PermissionError("Mode switch requires explicit user approval in the confirmation modal.")
@@ -220,25 +930,126 @@ class ModeManager:
         self.active_mode = next_bundle
         if not next_bundle.tools:
             self._sandbox_runner = None
+        if not self._active_uses_fs_toolkit(next_bundle):
+            self._fs_toolkit = None
 
-        # Start only the incoming mode's MCP servers (base & customization have zero)
-        if next_bundle.mcp_servers:
-            await self.mcp_manager.start_servers(next_bundle.mcp_servers)
+        # Start only enabled MCP servers for the incoming mode
+        enabled_mcps = (
+            {} if next_bundle.metadata.name == "customization" else self._enabled_mcp_servers(next_bundle)
+        )
+        if enabled_mcps:
+            await self.mcp_manager.start_servers(enabled_mcps)
 
         gc.collect()
         return next_bundle
 
-    def compose_system_prompt(self) -> str:
-        """Assemble active mode system prompt plus any loaded skill markdown docs."""
+    def _enabled_skill_specs(self) -> list[tuple[str, Any]]:
+        disabled_skills = set(self.active_mode.metadata.disabled_skills)
+        mode_name = self.active_mode.metadata.name
+        specs: list[tuple[str, Any]] = []
+        for skill_name, skill_body in sorted(self.active_mode.skills.items()):
+            if skill_name in disabled_skills:
+                continue
+            bundled: dict[str, list[str]] = {}
+            if mode_name not in IMMUTABLE_MODES:
+                skill_dir = self.harness_home / "modes" / mode_name / "skills" / skill_name
+                if skill_dir.is_dir():
+                    bundled = discover_skill_resources(skill_dir, policy=self.policy)
+            spec = extract_skill_spec(skill_name, skill_body, bundled_resources=bundled)
+            specs.append((skill_name, spec))
+        return specs
+
+    def _latest_user_query(self) -> str:
+        for msg in reversed(self.conversation):
+            if msg.role == "user" and msg.content.strip():
+                return msg.content.strip()
+        return ""
+
+    def read_mode_skill_content(self, skill_name: str, *, reference_path: str = "") -> dict[str, Any]:
+        """Load a skill's full SKILL.md body or a bundled reference file on demand (Progressive Disclosure)."""
+        disabled_skills = set(self.active_mode.metadata.disabled_skills)
+        lookup = skill_name.strip()
+        matched_key: str | None = None
+        for key in self.active_mode.skills:
+            if key in disabled_skills:
+                continue
+            if key == lookup or key.lower() == lookup.lower():
+                matched_key = key
+                break
+        if matched_key is None:
+            raise KeyError(f"Skill {skill_name!r} is not enabled in mode {self.active_mode.metadata.name!r}.")
+
+        mode_name = self.active_mode.metadata.name
+        if reference_path.strip():
+            rel = reference_path.strip().replace("\\", "/").lstrip("/")
+            if mode_name in IMMUTABLE_MODES:
+                raise FileNotFoundError(
+                    f"Bundled file {rel!r} is only available for directory-backed custom mode skills."
+                )
+            skill_dir = (self.harness_home / "modes" / mode_name / "skills" / matched_key).resolve()
+            target = (skill_dir / rel).resolve()
+            try:
+                target.relative_to(skill_dir)
+            except ValueError as exc:
+                raise PermissionError("Skill reference path cannot escape the skill directory.") from exc
+            self.policy.assert_path_not_protected(target)
+            if not target.is_file():
+                raise FileNotFoundError(f"Skill reference not found: {rel}")
+            raw_ref = target.read_bytes()[:262144].decode("utf-8", errors="replace")
+            return {
+                "skill": matched_key,
+                "reference": rel,
+                "content": sanitize_terminal_text(self.vault.redact(raw_ref)),
+            }
+
+        raw = self.active_mode.skills[matched_key]
+        spec = extract_skill_spec(matched_key, raw)
+        return {
+            "skill": matched_key,
+            "name": spec.name,
+            "description": spec.description,
+            "line_count": spec.line_count,
+            "content": sanitize_terminal_text(self.vault.redact(raw)),
+        }
+
+    def compose_system_prompt(self, *, user_query: str | None = None) -> str:
+        """Assemble active mode system prompt using Agent Skills Progressive Disclosure.
+
+        1. Discovery: always lists enabled skills with compact name + trigger description.
+        2. Activation: includes concise skills inline and activates large skills when triggered
+           by the user query or on demand via the `read_skill` tool.
+        """
         sections = [self.active_mode.system_prompt]
-        if self.active_mode.skills:
-            sections.append("## Mode Skills")
-            for skill_name, skill_body in self.active_mode.skills.items():
-                sections.append(f"### Skill: {skill_name}\n{skill_body}")
+        enabled_specs = self._enabled_skill_specs()
+        if enabled_specs:
+            query = user_query if user_query is not None else self._latest_user_query()
+            catalog_lines = [
+                "## Available Skills (Agent Skills Catalog)",
+                "Use `read_skill` to load full instructions or bundled reference files on demand when a skill matches the user's task.",
+            ]
+            activated_sections: list[str] = []
+            for skill_name, spec in enabled_specs:
+                res_parts = [
+                    f"{bucket}/ ({len(files)})"
+                    for bucket, files in sorted(spec.bundled_resources.items())
+                ]
+                res_suffix = f" [resources: {', '.join(res_parts)}]" if res_parts else ""
+                is_activated = (not spec.is_large) or should_auto_activate_skill(spec, query)
+                state_tag = "loaded" if is_activated else "on-demand: call read_skill"
+                catalog_lines.append(
+                    f"- **{skill_name}** ({spec.line_count} lines, {state_tag}): {spec.description}{res_suffix}"
+                )
+                if is_activated:
+                    activated_sections.append(f"### Skill: {skill_name}\n{self.active_mode.skills[skill_name]}")
+
+            sections.append("\n".join(catalog_lines))
+            if activated_sections:
+                sections.append("## Mode Skills")
+                sections.extend(activated_sections)
         return "\n\n".join(sections)
 
     def get_available_tools(self) -> list[ToolDefinition]:
-        """Return tool definitions exposed to the LLM for the currently active mode."""
+        """Return enabled tool definitions exposed to the LLM for the currently active mode."""
         tools: list[ToolDefinition] = [
             ToolDefinition(
                 name="request_mode_switch",
@@ -254,90 +1065,76 @@ class ModeManager:
             )
         ]
 
-        if self.active_mode.metadata.name == "base":
-            # Base mode has NO built-in tools and NO MCP servers
+        active_name = self.active_mode.metadata.name
+        disabled_tools = set(self.active_mode.metadata.disabled_tools)
+        enabled_builtins = set(self.active_mode.metadata.enabled_builtin_tools)
+        seen_names: set[str] = {"request_mode_switch"}
+
+        def _append_if_enabled(td: ToolDefinition) -> None:
+            if td.name not in disabled_tools and td.name not in seen_names:
+                tools.append(td)
+                seen_names.add(td.name)
+
+        if active_name == "customization":
+            for td in self._customization_tool_definitions():
+                _append_if_enabled(td)
             return tools
 
-        if self.active_mode.metadata.name == "customization":
-            tools.extend(
-                [
+        if active_name == "agent":
+            for td in self._get_fs_toolkit().get_tool_definitions():
+                _append_if_enabled(td)
+            _append_if_enabled(SHELL_TOOL_DEFINITION)
+            _append_if_enabled(FETCH_TOOL_DEFINITION)
+            _append_if_enabled(MARKITDOWN_TOOL_DEFINITION)
+        else:
+            # Custom mode sandboxed Python tools
+            for manifest, _script in self.active_mode.tools.values():
+                _append_if_enabled(
                     ToolDefinition(
-                        name="list_modes",
-                        description=(
-                            "List all installed agent modes and the files inside non-immutable custom modes."
-                        ),
-                        input_schema={"type": "object", "properties": {}},
-                    ),
-                    ToolDefinition(
-                        name="read_mode_file",
-                        description=(
-                            "Read an existing file inside a non-immutable mode "
-                            "(mode.json, system_prompt.md, mcpservers.json, skills/*, tools/*)."
-                        ),
-                        input_schema={
-                            "type": "object",
-                            "properties": {
-                                "mode_name": {"type": "string", "description": "Target custom mode name"},
-                                "relative_path": {"type": "string", "description": "Relative file path inside the mode"},
-                            },
-                            "required": ["mode_name", "relative_path"],
-                        },
-                    ),
-                    ToolDefinition(
-                        name="stage_mode_file",
-                        description=(
-                            "Stage creating or updating a file for a new or existing custom mode "
-                            "(never base/customization). Use this to create mode.json, system_prompt.md, "
-                            "mcpservers.json, skills/*.md, tools/*.json, and tools/*.py."
-                        ),
-                        input_schema={
-                            "type": "object",
-                            "properties": {
-                                "mode_name": {"type": "string", "description": "Lowercase mode name (2-32 chars)"},
-                                "relative_path": {"type": "string", "description": "Path inside mode directory"},
-                                "content": {"type": "string", "description": "Complete UTF-8 file content"},
-                            },
-                            "required": ["mode_name", "relative_path", "content"],
-                        },
-                    ),
-                    ToolDefinition(
-                        name="stage_delete_mode_file",
-                        description="Stage deleting an existing file from a non-immutable custom mode.",
-                        input_schema={
-                            "type": "object",
-                            "properties": {
-                                "mode_name": {"type": "string"},
-                                "relative_path": {"type": "string"},
-                            },
-                            "required": ["mode_name", "relative_path"],
-                        },
-                    ),
-                    ToolDefinition(
-                        name="list_staged_changes",
-                        description="List all files currently staged in memory awaiting user diff review.",
-                        input_schema={"type": "object", "properties": {}},
-                    ),
-                    ToolDefinition(
-                        name="open_diff_review",
-                        description=(
-                            "Open the protected TUI Diff Approval modal so the user can inspect and "
-                            "approve/commit all staged changes."
-                        ),
-                        input_schema={"type": "object", "properties": {}},
-                    ),
-                ]
-            )
-            return tools
+                        name=manifest.name,
+                        description=manifest.description,
+                        input_schema=dict(manifest.input_schema),
+                    )
+                )
 
-        # Custom mode sandboxed Python tools
-        for manifest, _script in self.active_mode.tools.values():
-            tools.append(
+            # Optional built-in tools enabled explicitly for this mode (e.g. markitdown, fetch, shell, fs)
+            if enabled_builtins:
+                builtin_defs = self._all_builtin_tool_definitions()
+                for tname in sorted(enabled_builtins):
+                    if tname in builtin_defs:
+                        _append_if_enabled(builtin_defs[tname])
+
+        # Agent Skills Progressive Disclosure tool (exposed whenever this mode has enabled skills)
+        if self._enabled_skill_specs():
+            _append_if_enabled(
                 ToolDefinition(
-                    name=manifest.name,
-                    description=manifest.description,
-                    input_schema=dict(manifest.input_schema),
+                    name="read_skill",
+                    description=(
+                        "Load full SKILL.md instructions or a bundled reference/script/asset file "
+                        "for an enabled Agent Skill on demand."
+                    ),
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "description": "Skill name from the Available Skills catalog",
+                            },
+                            "reference": {
+                                "type": "string",
+                                "description": "Optional relative path inside references/, scripts/, or assets/",
+                            },
+                        },
+                        "required": ["name"],
+                    },
                 )
             )
+
+        # Discovered tools from active MCP servers configured for this mode
+        if self._enabled_mcp_servers(self.active_mode):
+            for mcp_td in self.mcp_manager.get_tool_definitions(reserved_tool_names=seen_names):
+                _append_if_enabled(mcp_td)
+
         return tools
 
     def _validate_staged_content(self, relative_path: str, content: str) -> None:
@@ -348,10 +1145,15 @@ class ModeManager:
             parsed = json.loads(content)
             if not isinstance(parsed, dict) or not isinstance(parsed.get("mcpServers"), dict):
                 raise ValueError("mcpservers.json must be a JSON object with a top-level 'mcpServers' object.")
-            for _name, cfg in parsed["mcpServers"].items():
+            for cfg in parsed["mcpServers"].values():
                 MCPServerConfig.model_validate(cfg)
         elif norm.startswith("tools/") and norm.endswith(".json"):
-            ToolManifest.model_validate_json(content)
+            manifest = ToolManifest.model_validate_json(content)
+            ep_norm = manifest.entrypoint.replace("\\", "/")
+            if Path(manifest.entrypoint).is_absolute() or ep_norm.startswith("/") or ".." in ep_norm.split("/"):
+                raise ValueError(
+                    f"Tool manifest entrypoint must be a relative path inside tools/: {manifest.entrypoint!r}"
+                )
 
     def stage_customization_edit(
         self, *, mode_name: str, relative_path: str, content: str
@@ -379,7 +1181,11 @@ class ModeManager:
         }
 
     def _get_sandbox_runner(self, *, timeout_seconds: float, max_memory_mb: int) -> Any:
-        if self._sandbox_runner is None:
+        if (
+            self._sandbox_runner is None
+            or self._sandbox_runner.timeout_seconds != timeout_seconds
+            or getattr(self._sandbox_runner, "max_memory_mb", None) != max_memory_mb
+        ):
             from em_harness.sandbox.monty_runner import MontySandboxRunner
 
             self._sandbox_runner = MontySandboxRunner(
@@ -389,6 +1195,13 @@ class ModeManager:
             )
         return self._sandbox_runner
 
+    def _is_builtin_tool_allowed_in_active_mode(self, tool_name: str) -> bool:
+        if tool_name in self.active_mode.metadata.disabled_tools:
+            return False
+        if self.active_mode.metadata.name == "agent":
+            return True
+        return tool_name in self.active_mode.metadata.enabled_builtin_tools
+
     def execute_tool_call(
         self,
         call: ToolCall,
@@ -396,7 +1209,7 @@ class ModeManager:
         tool_timeout_seconds: float = 5.0,
         tool_max_memory_mb: int = 64,
     ) -> dict[str, Any]:
-        """Execute a single normalized tool call under active-mode security boundaries."""
+        """Execute a single synchronous normalized tool call under active-mode security boundaries."""
         name = call.name
         args = call.arguments or {}
 
@@ -410,8 +1223,34 @@ class ModeManager:
                 "__ui_action__": "mode_switch",
             }
 
+        active_name = self.active_mode.metadata.name
+        if name in self.active_mode.metadata.disabled_tools:
+            raise PermissionError(f"Tool {name!r} is disabled in mode {active_name!r}.")
+
+        if active_name != "customization" and name == "read_skill":
+            return self.read_mode_skill_content(
+                str(args.get("name", "")),
+                reference_path=str(args.get("reference", "")),
+            )
+
+        # Built-in filesystem / async tools (agent mode or explicitly enabled in custom/base mode)
+        if self._is_builtin_tool_allowed_in_active_mode(name):
+            if name in {"shell", "fetch", "markitdown"}:
+                raise RuntimeError(f"Tool {name!r} requires async execution via execute_tool_call_async().")
+            fs = self._get_fs_toolkit()
+            if name in fs.tool_names:
+                return fs.execute(name, args)
+
+        if active_name != "customization" and self.mcp_manager.has_tool(name):
+            raise RuntimeError(
+                f"MCP tool {name!r} requires async execution via execute_tool_call_async()."
+            )
+
+        if active_name == "agent":
+            raise KeyError(f"Unknown tool {name!r} in active mode 'agent'.")
+
         # Customization mode meta-builder tools
-        if self.active_mode.metadata.name == "customization":
+        if active_name == "customization":
             if name == "list_modes":
                 modes_payload = []
                 for meta in self.list_modes():
@@ -434,7 +1273,7 @@ class ModeManager:
                 return {
                     "mode_name": str(args.get("mode_name", "")),
                     "relative_path": str(args.get("relative_path", "")),
-                    "content": self.vault.redact(content),
+                    "content": sanitize_terminal_text(self.vault.redact(content)),
                 }
 
             if name == "stage_mode_file":
@@ -465,7 +1304,7 @@ class ModeManager:
 
             raise PermissionError(f"Tool {name!r} is not available in customization mode.")
 
-        if self.active_mode.metadata.name == "base":
+        if active_name == "base":
             raise PermissionError("base mode has zero tools and cannot execute custom tools.")
 
         # Custom mode sandboxed Python tools
@@ -489,7 +1328,70 @@ class ModeManager:
                 "capabilities_used": result.capabilities_used,
             }
 
-        raise KeyError(f"Unknown tool {name!r} in active mode {self.active_mode.metadata.name!r}.")
+        raise KeyError(f"Unknown tool {name!r} in active mode {active_name!r}.")
+
+    async def execute_tool_call_async(
+        self,
+        call: ToolCall,
+        *,
+        tool_timeout_seconds: float = 5.0,
+        tool_max_memory_mb: int = 64,
+        shell_timeout_seconds: float = 30.0,
+        fetch_transport: Any | None = None,
+    ) -> dict[str, Any]:
+        """Execute any tool call asynchronously without blocking the Textual event loop."""
+        active_name = self.active_mode.metadata.name
+        args = call.arguments or {}
+
+        if call.name != "request_mode_switch" and call.name in self.active_mode.metadata.disabled_tools:
+            raise PermissionError(f"Tool {call.name!r} is disabled in mode {active_name!r}.")
+
+        if active_name != "customization" and call.name == "read_skill":
+            return self.read_mode_skill_content(
+                str(args.get("name", "")),
+                reference_path=str(args.get("reference", "")),
+            )
+
+        if self._is_builtin_tool_allowed_in_active_mode(call.name):
+            if call.name == "shell":
+                return await run_shell_tool(
+                    workspace=self.workspace,
+                    arguments=args,
+                    vault=self.vault,
+                    policy=self.policy,
+                    default_timeout=shell_timeout_seconds,
+                )
+            if call.name == "fetch":
+                return await run_fetch_tool(
+                    arguments=args,
+                    vault=self.vault,
+                    transport=fetch_transport,
+                )
+            if call.name == "markitdown":
+                return await run_markitdown_tool(
+                    workspace=self.workspace,
+                    arguments=args,
+                    vault=self.vault,
+                    policy=self.policy,
+                    transport=fetch_transport,
+                )
+            fs = self._get_fs_toolkit()
+            if call.name in fs.tool_names:
+                return await asyncio.to_thread(fs.execute, call.name, args)
+
+        if active_name != "customization" and self.mcp_manager.has_tool(call.name):
+            return await self.mcp_manager.call_tool(
+                call.name,
+                args,
+                timeout=max(shell_timeout_seconds, 30.0),
+            )
+
+        return await asyncio.to_thread(
+            self.execute_tool_call,
+            call,
+            tool_timeout_seconds=tool_timeout_seconds,
+            tool_max_memory_mb=tool_max_memory_mb,
+        )
 
     async def run_agent_turn(
         self,
@@ -497,20 +1399,69 @@ class ModeManager:
         provider: LLMProvider,
         tool_timeout_seconds: float = 5.0,
         tool_max_memory_mb: int = 64,
+        shell_timeout_seconds: float = 30.0,
         max_rounds: int = MAX_AGENT_TOOL_ROUNDS,
+        stream: bool = False,
+        approval_policy: ApprovalPolicy | Callable[[], ApprovalPolicy] = "auto_safe",
+        approval_callback: Callable[[ToolCall, ToolSafetyInfo], Awaitable[bool]] | None = None,
+        fetch_transport: Any | None = None,
         on_thinking: Callable[[str], None] | None = None,
+        on_stream_chunk: Callable[[StreamChunk], None] | None = None,
+        on_round_start: Callable[[int], None] | None = None,
+        on_round_complete: Callable[[int, str, str], None] | None = None,
+        on_round_metrics: Callable[[int, dict[str, Any]], dict[str, Any] | None] | None = None,
+        on_tool_start: Callable[[ToolCall], None] | None = None,
         on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_message_appended: Callable[[Message], None] | None = None,
     ) -> AgentTurnResult:
-        """Run a full multi-step LLM + tool-calling loop until completion or HITL pause."""
+        """Run a full multi-step LLM + tool-calling loop until completion, stop, or HITL pause."""
         result = AgentTurnResult(final_text="")
 
-        for _round in range(max(1, max_rounds)):
-            response = await provider.complete(
-                system_prompt=self.compose_system_prompt(),
-                messages=self.conversation,
-                tools=self.get_available_tools(),
-            )
+        for round_idx in range(max(1, max_rounds)):
+            if on_round_start:
+                on_round_start(round_idx)
+
+            round_started_at = time.monotonic()
+            if stream:
+                def _safe_chunk(chunk: StreamChunk) -> None:
+                    if not on_stream_chunk:
+                        return
+                    if chunk.kind == "tool_call":
+                        safe_text = (
+                            sanitize_terminal_text(self.vault.redact(chunk.text))
+                            if chunk.text
+                            else ""
+                        )
+                        safe_name = sanitize_terminal_text(chunk.tool_name)
+                        safe_id = sanitize_terminal_text(chunk.tool_call_id)
+                        on_stream_chunk(
+                            StreamChunk(
+                                kind="tool_call",
+                                text=safe_text,
+                                tool_name=safe_name,
+                                tool_call_id=safe_id,
+                            )
+                        )
+                        return
+                    if not chunk.text:
+                        return
+                    safe_text = sanitize_terminal_text(self.vault.redact(chunk.text))
+                    if safe_text:
+                        on_stream_chunk(StreamChunk(kind=chunk.kind, text=safe_text))
+
+                response = await provider.stream_complete(
+                    system_prompt=self.compose_system_prompt(),
+                    messages=self.conversation,
+                    tools=self.get_available_tools(),
+                    on_chunk=_safe_chunk,
+                )
+            else:
+                response = await provider.complete(
+                    system_prompt=self.compose_system_prompt(),
+                    messages=self.conversation,
+                    tools=self.get_available_tools(),
+                )
+            round_elapsed = max(0.001, time.monotonic() - round_started_at)
             if response.usage:
                 result.usage = dict(response.usage)
 
@@ -530,6 +1481,24 @@ class ModeManager:
                 if on_thinking:
                     on_thinking(clean_thinking)
 
+            round_stats: dict[str, Any] = {}
+            if on_round_metrics:
+                computed_stats = on_round_metrics(
+                    round_idx,
+                    {
+                        "usage": dict(response.usage),
+                        "elapsed_seconds": round_elapsed,
+                        "thinking": clean_thinking,
+                        "content": clean_content,
+                        "tool_calls": list(response.tool_calls),
+                    },
+                )
+                if isinstance(computed_stats, dict):
+                    round_stats = dict(computed_stats)
+
+            if on_round_complete:
+                on_round_complete(round_idx, clean_thinking, clean_content)
+
             # ALWAYS record assistant turn when content OR tool_calls are present
             if clean_content or response.tool_calls:
                 assistant_msg = Message(
@@ -537,6 +1506,7 @@ class ModeManager:
                     content=clean_content,
                     thinking=clean_thinking,
                     tool_calls=list(response.tool_calls),
+                    stats=round_stats,
                 )
                 self.conversation.append(assistant_msg)
                 if on_message_appended:
@@ -549,13 +1519,94 @@ class ModeManager:
                 break
 
             pause_for_hitl = False
-            for call in response.tool_calls:
+            for call_idx, call in enumerate(response.tool_calls):
+                # Re-evaluate approval policy dynamically before EVERY tool call so
+                # mid-session policy changes take immediate effect within an active turn.
+                active_policy: ApprovalPolicy = (
+                    approval_policy() if callable(approval_policy) else approval_policy
+                )
+                mcp_srv = self.mcp_manager.get_tool_server(call.name)
+                needs_approval, safety_info = requires_user_approval(
+                    active_policy,
+                    call.name,
+                    call.arguments or {},
+                    mcp_server=mcp_srv,
+                )
+
+                if needs_approval:
+                    approved = False
+                    if approval_callback is not None:
+                        try:
+                            approved = bool(await approval_callback(call, safety_info))
+                        except asyncio.CancelledError:
+                            for remaining_call in response.tool_calls[call_idx:]:
+                                cancel_msg = Message(
+                                    role="tool",
+                                    content=json.dumps(
+                                        {"status": "cancelled", "error": "Tool execution cancelled by user."},
+                                        ensure_ascii=False,
+                                    ),
+                                    tool_call_id=remaining_call.id,
+                                    tool_name=remaining_call.name,
+                                )
+                                self.conversation.append(cancel_msg)
+                                if on_message_appended:
+                                    on_message_appended(cancel_msg)
+                            raise
+                    if not approved:
+                        final_policy: ApprovalPolicy = (
+                            approval_policy() if callable(approval_policy) else approval_policy
+                        )
+                        outcome: dict[str, Any] = {
+                            "status": "denied_by_user",
+                            "error": (
+                                f"Tool '{call.name}' denied under '{final_policy}' approval policy "
+                                f"({safety_info.reason})."
+                            ),
+                            "risk": safety_info.risk,
+                        }
+                        result.tool_events.append({"tool": call.name, "outcome": outcome})
+                        if on_tool_event:
+                            on_tool_event(call.name, outcome)
+                        tool_msg = Message(
+                            role="tool",
+                            content=json.dumps(outcome, ensure_ascii=False),
+                            tool_call_id=call.id,
+                            tool_name=call.name,
+                        )
+                        self.conversation.append(tool_msg)
+                        if on_message_appended:
+                            on_message_appended(tool_msg)
+                        continue
+
+                if on_tool_start:
+                    on_tool_start(call)
+
                 try:
-                    outcome = self.execute_tool_call(
+                    outcome = await self.execute_tool_call_async(
                         call,
                         tool_timeout_seconds=tool_timeout_seconds,
                         tool_max_memory_mb=tool_max_memory_mb,
+                        shell_timeout_seconds=shell_timeout_seconds,
+                        fetch_transport=fetch_transport,
                     )
+                except asyncio.CancelledError:
+                    # Emit synthetic cancelled tool responses for this and any remaining calls
+                    # so conversation history never retains dangling assistant tool_calls (HTTP 400).
+                    for remaining_call in response.tool_calls[call_idx:]:
+                        cancel_msg = Message(
+                            role="tool",
+                            content=json.dumps(
+                                {"status": "cancelled", "error": "Tool execution cancelled by user."},
+                                ensure_ascii=False,
+                            ),
+                            tool_call_id=remaining_call.id,
+                            tool_name=remaining_call.name,
+                        )
+                        self.conversation.append(cancel_msg)
+                        if on_message_appended:
+                            on_message_appended(cancel_msg)
+                    raise
                 except Exception as exc:
                     outcome = {
                         "error": sanitize_terminal_text(self.vault.redact(str(exc))),

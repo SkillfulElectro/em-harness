@@ -18,20 +18,37 @@ def create_provider(settings: ProviderSettings, vault: SecretVault) -> LLMProvid
     """
     api_key = vault.resolve_text(settings.api_key_ref) if settings.api_key_ref else ""
 
-    common_kwargs = {
-        "base_url": settings.base_url,
-        "model": settings.model,
-        "api_key": api_key,
-        "timeout_seconds": settings.timeout_seconds,
-        "max_tokens": settings.max_tokens,
-        "thinking_enabled": settings.thinking_enabled,
-        "reasoning_effort": settings.reasoning_effort,
-        "thinking_budget_tokens": settings.thinking_budget_tokens,
-    }
     if settings.provider == "openai":
-        return OpenAICompatibleProvider(**common_kwargs)
+        return OpenAICompatibleProvider(
+            base_url=settings.base_url,
+            model=settings.model,
+            api_key=api_key,
+            timeout_seconds=settings.timeout_seconds,
+            max_tokens=settings.max_tokens,
+            thinking_enabled=settings.thinking_enabled,
+            reasoning_effort=settings.reasoning_effort,
+            thinking_budget_tokens=settings.thinking_budget_tokens,
+        )
     if settings.provider == "anthropic":
-        return AnthropicCompatibleProvider(**common_kwargs)
+        return AnthropicCompatibleProvider(
+            base_url=settings.base_url,
+            model=settings.model,
+            api_key=api_key,
+            timeout_seconds=settings.timeout_seconds,
+            max_tokens=settings.max_tokens,
+            thinking_enabled=settings.thinking_enabled,
+            reasoning_effort=settings.reasoning_effort,
+            thinking_budget_tokens=settings.thinking_budget_tokens,
+        )
     if settings.provider == "gemini":
-        return GeminiCompatibleProvider(**common_kwargs)
+        return GeminiCompatibleProvider(
+            base_url=settings.base_url,
+            model=settings.model,
+            api_key=api_key,
+            timeout_seconds=settings.timeout_seconds,
+            max_tokens=settings.max_tokens,
+            thinking_enabled=settings.thinking_enabled,
+            reasoning_effort=settings.reasoning_effort,
+            thinking_budget_tokens=settings.thinking_budget_tokens,
+        )
     raise ValueError(f"Unsupported provider protocol: {settings.provider!r}")
