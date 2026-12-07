@@ -2556,6 +2556,272 @@ index 1da67fd..8c4a8dc 100644
          raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
  
      async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
+diff --git a/src/em_harness/mcp/client.py b/src/em_harness/mcp/client.py
+index 07b0887..aa56c5e 100644
+--- a/src/em_harness/mcp/client.py
++++ b/src/em_harness/mcp/client.py
+@@ -376,19 +376,23 @@ class MCPStdioClient:
+             with contextlib.suppress(Exception, asyncio.CancelledError):
+                 await self._stderr_task
+             self._stderr_task = None
+-        if self._proc is None:
++        proc = self._proc
++        self._proc = None
++        self._initialized = False
++        if proc is None:
+             return
+-        if self._proc.returncode is None:
++        if proc.stdin is not None:
++            with contextlib.suppress(Exception):
++                proc.stdin.close()
++        if proc.returncode is None:
+             try:
+-                self._proc.terminate()
+-                await asyncio.wait_for(self._proc.wait(), timeout=3.0)
++                proc.terminate()
++                await asyncio.wait_for(proc.wait(), timeout=3.0)
+             except TimeoutError:
+-                self._proc.kill()
+-                await self._proc.wait()
++                proc.kill()
++                await proc.wait()
+             except ProcessLookupError:
+                 pass
+-        self._proc = None
+-        self._initialized = False
+ 
+ 
+ class MCPHttpClient:
+diff --git a/src/em_harness/mcp/manager.py b/src/em_harness/mcp/manager.py
+index 7b84650..5940781 100644
+--- a/src/em_harness/mcp/manager.py
++++ b/src/em_harness/mcp/manager.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ from dataclasses import dataclass, field
+ import json
+ from pathlib import Path
+@@ -55,6 +56,12 @@ class MCPServerManager:
+         self._server_statuses: dict[str, MCPServerLoadStatus] = {}
+         self._tool_routes: dict[str, tuple[str, str]] = {}
+         self._last_reserved_tool_names: set[str] = set()
++        self._lifecycle_lock: asyncio.Lock | None = None
++
++    def _get_lifecycle_lock(self) -> asyncio.Lock:
++        if self._lifecycle_lock is None:
++            self._lifecycle_lock = asyncio.Lock()
++        return self._lifecycle_lock
+ 
+     @property
+     def active_count(self) -> int:
+@@ -191,84 +198,103 @@ class MCPServerManager:
+         startup_timeout: float = DEFAULT_MCP_STARTUP_TIMEOUT,
+     ) -> dict[str, MCPServerLoadStatus]:
+         """Start configured MCP servers, run ``initialize`` + ``tools/list``, and record tools."""
+-        await self.shutdown_all()
+-        for name, cfg in servers.items():
++        async with self._get_lifecycle_lock():
++            await self._shutdown_all_unlocked()
++            new_clients: dict[str, MCPStdioClient] = {}
++            new_http_clients: dict[str, MCPHttpClient] = {}
++            new_http_endpoints: dict[str, dict[str, Any]] = {}
++            new_server_tools: dict[str, list[ToolDefinition]] = {}
++            new_server_statuses: dict[str, MCPServerLoadStatus] = {}
+             try:
+-                resolved = self.resolve_server_config(cfg)
+-            except Exception as exc:
+-                self._server_statuses[name] = MCPServerLoadStatus(
+-                    name=name,
+-                    transport=cfg.transport,
+-                    active=False,
+-                    tools=[],
+-                    error=sanitize_terminal_text(self.vault.redact(str(exc))),
+-                )
+-                continue
++                for name, cfg in servers.items():
++                    try:
++                        resolved = self.resolve_server_config(cfg)
++                    except Exception as exc:
++                        new_server_statuses[name] = MCPServerLoadStatus(
++                            name=name,
++                            transport=cfg.transport,
++                            active=False,
++                            tools=[],
++                            error=sanitize_terminal_text(self.vault.redact(str(exc))),
++                        )
++                        continue
+ 
+-            if resolved["transport"] == "stdio" and resolved["command"]:
+-                client = MCPStdioClient(
+-                    name=name,
+-                    command=resolved["command"],
+-                    args=resolved["args"],
+-                    env=resolved["env"],
+-                    cwd=str(self.workspace),
+-                )
+-                try:
+-                    await client.start()
+-                    tools = await client.initialize_and_list_tools(
+-                        startup_timeout=startup_timeout
+-                    )
+-                    self._active_clients[name] = client
+-                    self._server_tools[name] = tools
+-                    self._server_statuses[name] = MCPServerLoadStatus(
+-                        name=name,
+-                        transport="stdio",
+-                        active=True,
+-                        tools=list(tools),
+-                    )
+-                except Exception as exc:
+-                    await client.stop()
+-                    self._server_statuses[name] = MCPServerLoadStatus(
+-                        name=name,
+-                        transport="stdio",
+-                        active=False,
+-                        tools=[],
+-                        error=sanitize_terminal_text(self.vault.redact(str(exc))),
+-                    )
+-            elif resolved["transport"] == "http" and resolved["url"]:
+-                self._active_http_endpoints[name] = {
+-                    "url": resolved["url"],
+-                    "headers": resolved["headers"],
+-                }
+-                http_client = MCPHttpClient(
+-                    name=name,
+-                    url=resolved["url"],
+-                    headers=resolved["headers"],
+-                    transport=self._http_transport,
+-                )
+-                self._active_http_clients[name] = http_client
+-                try:
+-                    tools = await http_client.initialize_and_list_tools(timeout=10.0)
+-                    self._server_tools[name] = tools
+-                    self._server_statuses[name] = MCPServerLoadStatus(
+-                        name=name,
+-                        transport="http",
+-                        active=True,
+-                        tools=list(tools),
+-                    )
+-                except Exception as exc:
+-                    # Keep HTTP endpoint registered even if remote server is offline or SSE-only
+-                    self._server_tools[name] = []
+-                    self._server_statuses[name] = MCPServerLoadStatus(
+-                        name=name,
+-                        transport="http",
+-                        active=True,
+-                        tools=[],
+-                        error=sanitize_terminal_text(self.vault.redact(str(exc))),
+-                    )
++                    if resolved["transport"] == "stdio" and resolved["command"]:
++                        client = MCPStdioClient(
++                            name=name,
++                            command=resolved["command"],
++                            args=resolved["args"],
++                            env=resolved["env"],
++                            cwd=str(self.workspace),
++                        )
++                        try:
++                            await client.start()
++                            tools = await client.initialize_and_list_tools(
++                                startup_timeout=startup_timeout
++                            )
++                            new_clients[name] = client
++                            new_server_tools[name] = tools
++                            new_server_statuses[name] = MCPServerLoadStatus(
++                                name=name,
++                                transport="stdio",
++                                active=True,
++                                tools=list(tools),
++                            )
++                        except Exception as exc:
++                            await client.stop()
++                            new_server_statuses[name] = MCPServerLoadStatus(
++                                name=name,
++                                transport="stdio",
++                                active=False,
++                                tools=[],
++                                error=sanitize_terminal_text(self.vault.redact(str(exc))),
++                            )
++                    elif resolved["transport"] == "http" and resolved["url"]:
++                        new_http_endpoints[name] = {
++                            "url": resolved["url"],
++                            "headers": resolved["headers"],
++                        }
++                        http_client = MCPHttpClient(
++                            name=name,
++                            url=resolved["url"],
++                            headers=resolved["headers"],
++                            transport=self._http_transport,
++                        )
++                        new_http_clients[name] = http_client
++                        try:
++                            tools = await http_client.initialize_and_list_tools(timeout=10.0)
++                            new_server_tools[name] = tools
++                            new_server_statuses[name] = MCPServerLoadStatus(
++                                name=name,
++                                transport="http",
++                                active=True,
++                                tools=list(tools),
++                            )
++                        except Exception as exc:
++                            # Keep HTTP endpoint registered even if remote server is offline or SSE-only
++                            new_server_tools[name] = []
++                            new_server_statuses[name] = MCPServerLoadStatus(
++                                name=name,
++                                transport="http",
++                                active=True,
++                                tools=[],
++                                error=sanitize_terminal_text(self.vault.redact(str(exc))),
++                            )
++            except BaseException:
++                for client in list(new_clients.values()):
++                    try:
++                        await client.stop()
++                    except Exception:
++                        pass
++                raise
+ 
+-        self._rebuild_tool_routes()
+-        return dict(self._server_statuses)
++            self._active_clients.update(new_clients)
++            self._active_http_clients.update(new_http_clients)
++            self._active_http_endpoints.update(new_http_endpoints)
++            self._server_tools.update(new_server_tools)
++            self._server_statuses.update(new_server_statuses)
++            self._rebuild_tool_routes()
++            return dict(self._server_statuses)
+ 
+     def _redact_outcome(self, outcome: dict[str, Any]) -> dict[str, Any]:
+         try:
+@@ -328,12 +354,22 @@ class MCPServerManager:
+ 
+         raise RuntimeError(f"MCP server {srv_name!r} is not currently running.")
+ 
+-    async def shutdown_all(self) -> None:
+-        for client in list(self._active_clients.values()):
+-            await client.stop()
++    async def _shutdown_all_unlocked(self) -> None:
++        # Snapshot and clear active client/tool state BEFORE awaiting stop() so callers
++        # never observe dying servers or invoke tools on processes mid-termination.
++        clients = list(self._active_clients.values())
+         self._active_clients.clear()
+         self._active_http_clients.clear()
+         self._active_http_endpoints.clear()
+         self._server_tools.clear()
+         self._server_statuses.clear()
+         self._tool_routes.clear()
++        for client in clients:
++            try:
++                await client.stop()
++            except Exception:
++                pass
++
++    async def shutdown_all(self) -> None:
++        async with self._get_lifecycle_lock():
++            await self._shutdown_all_unlocked()
 diff --git a/src/em_harness/modes/builtin.py b/src/em_harness/modes/builtin.py
 index 6d1df6b..5634535 100644
 --- a/src/em_harness/modes/builtin.py
@@ -2658,7 +2924,7 @@ index 6d1df6b..5634535 100644
 +    tools={},
 +)
 diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
-index 367e43b..72426e8 100644
+index 367e43b..24fd7e1 100644
 --- a/src/em_harness/modes/manager.py
 +++ b/src/em_harness/modes/manager.py
 @@ -13,9 +13,18 @@ import time
@@ -2706,15 +2972,23 @@ index 367e43b..72426e8 100644
  
  
  @dataclass(slots=True)
-@@ -88,6 +106,7 @@ class ModeManager:
+@@ -88,8 +106,15 @@ class ModeManager:
          self.context_wipe_count: int = 0
          self._sandbox_runner: Any | None = None
          self._fs_toolkit: FilesystemToolkit | None = None
 +        self._doc_toolkit: DocumentToolkit | None = None
++        self._mode_lifecycle_lock: asyncio.Lock | None = None
          self.active_mode: ModeBundle = self.load_mode("base")
  
++    def _get_mode_lifecycle_lock(self) -> asyncio.Lock:
++        if self._mode_lifecycle_lock is None:
++            self._mode_lifecycle_lock = asyncio.Lock()
++        return self._mode_lifecycle_lock
++
      @property
-@@ -200,11 +219,13 @@ class ModeManager:
+     def _overrides_path(self) -> Path:
+         return self.harness_home / "mode_overrides.json"
+@@ -200,11 +225,13 @@ class ModeManager:
          }
          for td in self._get_fs_toolkit().get_tool_definitions():
              defs[td.name] = td
@@ -2729,7 +3003,7 @@ index 367e43b..72426e8 100644
              return True
          if not target.metadata.enabled_builtin_tools:
              return False
-@@ -220,6 +241,16 @@ class ModeManager:
+@@ -220,6 +247,16 @@ class ModeManager:
              if name not in disabled
          }
  
@@ -2746,7 +3020,7 @@ index 367e43b..72426e8 100644
      def set_workspace(self, new_workspace: Path) -> None:
          """Update canonical workspace and unload stale sandbox runner."""
          self.workspace = new_workspace.resolve()
-@@ -227,6 +258,8 @@ class ModeManager:
+@@ -227,6 +264,8 @@ class ModeManager:
          self._sandbox_runner = None
          if self._fs_toolkit is not None:
              self._fs_toolkit.set_workspace(self.workspace)
@@ -2755,7 +3029,7 @@ index 367e43b..72426e8 100644
  
      def _get_fs_toolkit(self) -> FilesystemToolkit:
          if self._fs_toolkit is None:
-@@ -237,10 +270,46 @@ class ModeManager:
+@@ -237,10 +276,46 @@ class ModeManager:
              )
          return self._fs_toolkit
  
@@ -2803,7 +3077,7 @@ index 367e43b..72426e8 100644
              base_meta = _BUILTIN_MODE_MAP[builtin_name].metadata.model_copy(deep=True)
              ov = overrides.get(builtin_name)
              if ov is not None:
-@@ -447,6 +516,17 @@ class ModeManager:
+@@ -447,6 +522,17 @@ class ModeManager:
              for td in self._get_fs_toolkit().get_tool_definitions():
                  tool_items.append((td.name, "built-in fs", td.name not in disabled_tools))
                  seen_tools.add(td.name)
@@ -2821,16 +3095,53 @@ index 367e43b..72426e8 100644
          elif name == "customization":
              for td in self._customization_tool_definitions():
                  tool_items.append((td.name, "meta-builder", td.name not in disabled_tools))
-@@ -880,6 +960,8 @@ class ModeManager:
-             self._sandbox_runner = None
-         if not self._active_uses_fs_toolkit(reloaded):
-             self._fs_toolkit = None
-+        if not self._active_uses_doc_toolkit(reloaded):
-+            self._doc_toolkit = None
-         enabled_mcps = (
-             {} if reloaded.metadata.name == "customization" else self._enabled_mcp_servers(reloaded)
-         )
-@@ -897,6 +979,9 @@ class ModeManager:
+@@ -869,24 +955,27 @@ class ModeManager:
+ 
+     async def reload_active_mode(self) -> ModeBundle:
+         """Reload the currently active mode and sync running MCP servers to enabled toggles."""
+-        current_name = self.active_mode.metadata.name
+-        try:
+-            reloaded = self.load_mode(current_name)
+-        except FileNotFoundError:
+-            reloaded = self.load_mode("base")
+-        await self.mcp_manager.shutdown_all()
+-        self.active_mode = reloaded
+-        if not reloaded.tools:
+-            self._sandbox_runner = None
+-        if not self._active_uses_fs_toolkit(reloaded):
+-            self._fs_toolkit = None
+-        enabled_mcps = (
+-            {} if reloaded.metadata.name == "customization" else self._enabled_mcp_servers(reloaded)
+-        )
+-        if enabled_mcps:
+-            await self.mcp_manager.start_servers(enabled_mcps)
+-        gc.collect()
+-        return reloaded
++        async with self._get_mode_lifecycle_lock():
++            current_name = self.active_mode.metadata.name
++            try:
++                reloaded = self.load_mode(current_name)
++            except FileNotFoundError:
++                reloaded = self.load_mode("base")
++            await self.mcp_manager.shutdown_all()
++            self.active_mode = reloaded
++            if not reloaded.tools:
++                self._sandbox_runner = None
++            if not self._active_uses_fs_toolkit(reloaded):
++                self._fs_toolkit = None
++            if not self._active_uses_doc_toolkit(reloaded):
++                self._doc_toolkit = None
++            enabled_mcps = (
++                {} if reloaded.metadata.name == "customization" else self._enabled_mcp_servers(reloaded)
++            )
++            if enabled_mcps:
++                await self.mcp_manager.start_servers(enabled_mcps)
++            gc.collect()
++            return reloaded
+ 
+     def unload_idle_resources(self) -> list[str]:
+         """Release lazy runtime objects not needed by the currently active mode."""
+@@ -897,6 +986,9 @@ class ModeManager:
          if self._fs_toolkit is not None and not self._active_uses_fs_toolkit():
              self._fs_toolkit = None
              unloaded.append("agent_filesystem_toolkit")
@@ -2840,16 +3151,74 @@ index 367e43b..72426e8 100644
          if self.active_mode.metadata.name != "customization" and not self.staging.build_review().is_empty:
              self.staging.clear()
              unloaded.append("stale_staging_buffer")
-@@ -932,6 +1017,8 @@ class ModeManager:
-             self._sandbox_runner = None
-         if not self._active_uses_fs_toolkit(next_bundle):
-             self._fs_toolkit = None
-+        if not self._active_uses_doc_toolkit(next_bundle):
-+            self._doc_toolkit = None
+@@ -913,35 +1005,38 @@ class ModeManager:
+         if not user_approved:
+             raise PermissionError("Mode switch requires explicit user approval in the confirmation modal.")
  
-         # Start only enabled MCP servers for the incoming mode
-         enabled_mcps = (
-@@ -1078,7 +1165,7 @@ class ModeManager:
+-        next_bundle = self.load_mode(target_mode_name)
+-
+-        # Cleanly shut down outgoing mode's MCP servers
+-        await self.mcp_manager.shutdown_all()
+-
+-        # Mandatory Security Rule #1: Hard Context Isolation on entering customization mode
+-        if next_bundle.metadata.name == "customization":
+-            self.conversation.clear()
+-            self.staging.clear()
+-            self.context_wipe_count += 1
+-        elif self.active_mode.metadata.name == "customization":
+-            self.staging.clear()
+-
+-        # Swap active bundle so outgoing skills/prompts/tools are eligible for GC immediately
+-        self.active_mode = next_bundle
+-        if not next_bundle.tools:
+-            self._sandbox_runner = None
+-        if not self._active_uses_fs_toolkit(next_bundle):
+-            self._fs_toolkit = None
+-
+-        # Start only enabled MCP servers for the incoming mode
+-        enabled_mcps = (
+-            {} if next_bundle.metadata.name == "customization" else self._enabled_mcp_servers(next_bundle)
+-        )
+-        if enabled_mcps:
+-            await self.mcp_manager.start_servers(enabled_mcps)
++        async with self._get_mode_lifecycle_lock():
++            next_bundle = self.load_mode(target_mode_name)
++
++            # Cleanly shut down outgoing mode's MCP servers
++            await self.mcp_manager.shutdown_all()
++
++            # Mandatory Security Rule #1: Hard Context Isolation on entering customization mode
++            if next_bundle.metadata.name == "customization":
++                self.conversation.clear()
++                self.staging.clear()
++                self.context_wipe_count += 1
++            elif self.active_mode.metadata.name == "customization":
++                self.staging.clear()
++
++            # Swap active bundle so outgoing skills/prompts/tools are eligible for GC immediately
++            self.active_mode = next_bundle
++            if not next_bundle.tools:
++                self._sandbox_runner = None
++            if not self._active_uses_fs_toolkit(next_bundle):
++                self._fs_toolkit = None
++            if not self._active_uses_doc_toolkit(next_bundle):
++                self._doc_toolkit = None
++
++            # Start only enabled MCP servers for the incoming mode
++            enabled_mcps = (
++                {} if next_bundle.metadata.name == "customization" else self._enabled_mcp_servers(next_bundle)
++            )
++            if enabled_mcps:
++                await self.mcp_manager.start_servers(enabled_mcps)
+ 
+-        gc.collect()
+-        return next_bundle
++            gc.collect()
++            return next_bundle
+ 
+     def _enabled_skill_specs(self) -> list[tuple[str, Any]]:
+         disabled_skills = set(self.active_mode.metadata.disabled_skills)
+@@ -1078,7 +1173,7 @@ class ModeManager:
          if active_name == "customization":
              for td in self._customization_tool_definitions():
                  _append_if_enabled(td)
@@ -2858,7 +3227,7 @@ index 367e43b..72426e8 100644
  
          if active_name == "agent":
              for td in self._get_fs_toolkit().get_tool_definitions():
-@@ -1086,6 +1173,14 @@ class ModeManager:
+@@ -1086,6 +1181,14 @@ class ModeManager:
              _append_if_enabled(SHELL_TOOL_DEFINITION)
              _append_if_enabled(FETCH_TOOL_DEFINITION)
              _append_if_enabled(MARKITDOWN_TOOL_DEFINITION)
@@ -2873,7 +3242,7 @@ index 367e43b..72426e8 100644
          else:
              # Custom mode sandboxed Python tools
              for manifest, _script in self.active_mode.tools.values():
-@@ -1198,8 +1293,15 @@ class ModeManager:
+@@ -1198,8 +1301,15 @@ class ModeManager:
      def _is_builtin_tool_allowed_in_active_mode(self, tool_name: str) -> bool:
          if tool_name in self.active_mode.metadata.disabled_tools:
              return False
@@ -2891,7 +3260,7 @@ index 367e43b..72426e8 100644
          return tool_name in self.active_mode.metadata.enabled_builtin_tools
  
      def execute_tool_call(
-@@ -1237,6 +1339,9 @@ class ModeManager:
+@@ -1237,6 +1347,9 @@ class ModeManager:
          if self._is_builtin_tool_allowed_in_active_mode(name):
              if name in {"shell", "fetch", "markitdown"}:
                  raise RuntimeError(f"Tool {name!r} requires async execution via execute_tool_call_async().")
@@ -2901,7 +3270,7 @@ index 367e43b..72426e8 100644
              fs = self._get_fs_toolkit()
              if name in fs.tool_names:
                  return fs.execute(name, args)
-@@ -1246,8 +1351,8 @@ class ModeManager:
+@@ -1246,8 +1359,8 @@ class ModeManager:
                  f"MCP tool {name!r} requires async execution via execute_tool_call_async()."
              )
  
@@ -2912,7 +3281,7 @@ index 367e43b..72426e8 100644
  
          # Customization mode meta-builder tools
          if active_name == "customization":
-@@ -1375,6 +1480,9 @@ class ModeManager:
+@@ -1375,6 +1488,9 @@ class ModeManager:
                      policy=self.policy,
                      transport=fetch_transport,
                  )
@@ -2922,7 +3291,7 @@ index 367e43b..72426e8 100644
              fs = self._get_fs_toolkit()
              if call.name in fs.tool_names:
                  return await asyncio.to_thread(fs.execute, call.name, args)
-@@ -1507,6 +1615,7 @@ class ModeManager:
+@@ -1507,6 +1623,7 @@ class ModeManager:
                      thinking=clean_thinking,
                      tool_calls=list(response.tool_calls),
                      stats=round_stats,
@@ -2930,7 +3299,7 @@ index 367e43b..72426e8 100644
                  )
                  self.conversation.append(assistant_msg)
                  if on_message_appended:
-@@ -1632,6 +1741,7 @@ class ModeManager:
+@@ -1632,6 +1749,7 @@ class ModeManager:
                      content=json.dumps(outcome, ensure_ascii=False),
                      tool_call_id=call.id,
                      tool_name=call.name,
@@ -5973,7 +6342,7 @@ index 0000000..7758077
 +        "table_count": len(doc.tables),
 +    }
 diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
-index 710e5b8..9987f5f 100644
+index 710e5b8..f071d10 100644
 --- a/src/em_harness/tui/app.py
 +++ b/src/em_harness/tui/app.py
 @@ -16,7 +16,23 @@ from textual.widgets import Button, Static, TextArea
@@ -6190,7 +6559,15 @@ index 710e5b8..9987f5f 100644
      CompactActionButton.copied,
      MarkdownMessageBox .msg-copy-btn.copied,
      SystemNoticeBox .notice-copy-btn.copied,
-@@ -260,6 +339,10 @@ class EMHarnessApp(App[None]):
+@@ -250,6 +329,7 @@ class EMHarnessApp(App[None]):
+         self._busy = False
+         self._compacting = False
+         self._mcp_startup_task: asyncio.Task[None] | None = None
++        self._mode_sync_task: asyncio.Task[None] | None = None
+         self._active_turn_task: asyncio.Task[None] | None = None
+         self._title_task: asyncio.Task[None] | None = None
+         self._pending_approval_future: asyncio.Future[bool] | None = None
+@@ -260,6 +340,10 @@ class EMHarnessApp(App[None]):
          self._banner_phase: str = ""
          self._banner_frame_idx: int = 0
          self._active_tool_exec_box: ToolActivityBox | None = None
@@ -6201,7 +6578,7 @@ index 710e5b8..9987f5f 100644
  
      def _stream_button_label(self) -> str:
          return "F7 Stream: ON" if self.settings.llm.stream_enabled else "F7 Stream: OFF"
-@@ -305,21 +388,30 @@ class EMHarnessApp(App[None]):
+@@ -305,21 +389,30 @@ class EMHarnessApp(App[None]):
              yield Static(self._format_model_context_bar(), id="model-context-bar", markup=False)
              yield Static("", id="thinking-banner")
              yield ChatScroll(id="chat-scroll")
@@ -6247,7 +6624,7 @@ index 710e5b8..9987f5f 100644
  
      def _chat_scroll(self) -> ChatScroll:
          return self.query_one("#chat-scroll", ChatScroll)
-@@ -347,8 +439,119 @@ class EMHarnessApp(App[None]):
+@@ -347,8 +440,119 @@ class EMHarnessApp(App[None]):
      def _append_notice(self, message: str, *, level: NoticeLevel = "info") -> None:
          self._append_chat_widget(SystemNoticeBox(message, level=level), force_scroll=False)
  
@@ -6369,7 +6746,7 @@ index 710e5b8..9987f5f 100644
          self._append_chat_widget(box, force_scroll=True)
          return box
  
-@@ -359,8 +562,17 @@ class EMHarnessApp(App[None]):
+@@ -359,8 +563,17 @@ class EMHarnessApp(App[None]):
          streaming: bool = False,
          subtitle: str = " reasoning ",
          stats: str = "",
@@ -6388,7 +6765,7 @@ index 710e5b8..9987f5f 100644
          box.display = self.settings.llm.show_thinking
          self._append_chat_widget(box, force_scroll=False)
          return box
-@@ -372,6 +584,9 @@ class EMHarnessApp(App[None]):
+@@ -372,6 +585,9 @@ class EMHarnessApp(App[None]):
          streaming: bool = False,
          subtitle: str = "",
          stats: str = "",
@@ -6398,7 +6775,7 @@ index 710e5b8..9987f5f 100644
      ) -> AssistantResponseBox:
          mode_name = self.mode_manager.active_mode.metadata.name
          box = AssistantResponseBox(
-@@ -380,6 +595,9 @@ class EMHarnessApp(App[None]):
+@@ -380,6 +596,9 @@ class EMHarnessApp(App[None]):
              streaming=streaming,
              subtitle=subtitle,
              stats=stats,
@@ -6408,7 +6785,7 @@ index 710e5b8..9987f5f 100644
          )
          self._append_chat_widget(box, force_scroll=False)
          return box
-@@ -406,9 +624,12 @@ class EMHarnessApp(App[None]):
+@@ -406,9 +625,12 @@ class EMHarnessApp(App[None]):
          stop_btn = self.query_one("#btn-stop", Button)
          has_input = False
          try:
@@ -6423,7 +6800,7 @@ index 710e5b8..9987f5f 100644
  
          if self._busy:
              stop_btn.label = "Stop"
-@@ -469,6 +690,16 @@ class EMHarnessApp(App[None]):
+@@ -469,6 +691,16 @@ class EMHarnessApp(App[None]):
              )
  
      def _on_turn_message_appended(self, msg: Message) -> None:
@@ -6440,7 +6817,16 @@ index 710e5b8..9987f5f 100644
          self._persist_message_if_allowed(msg)
          self._refresh_context_bar()
  
-@@ -644,10 +875,16 @@ class EMHarnessApp(App[None]):
+@@ -595,6 +827,8 @@ class EMHarnessApp(App[None]):
+             self._active_turn_task.cancel()
+         if self._mcp_startup_task is not None and not self._mcp_startup_task.done():
+             self._mcp_startup_task.cancel()
++        if self._mode_sync_task is not None and not self._mode_sync_task.done():
++            self._mode_sync_task.cancel()
+         if self._title_task is not None and not self._title_task.done():
+             self._title_task.cancel()
+         try:
+@@ -644,10 +878,16 @@ class EMHarnessApp(App[None]):
              if self._active_chat_title
              else ""
          )
@@ -6458,7 +6844,7 @@ index 710e5b8..9987f5f 100644
          )
  
      def _refresh_context_bar(self, *, extra_output_tokens: int = 0) -> None:
-@@ -711,6 +948,7 @@ class EMHarnessApp(App[None]):
+@@ -711,6 +951,7 @@ class EMHarnessApp(App[None]):
      def _refresh_status_bar(self) -> None:
          if not self.is_running:
              return
@@ -6466,7 +6852,7 @@ index 710e5b8..9987f5f 100644
          try:
              self.query_one("#status-bar", Static).update(self._format_status_bar())
              self._refresh_context_bar()
-@@ -815,6 +1053,8 @@ class EMHarnessApp(App[None]):
+@@ -815,6 +1056,8 @@ class EMHarnessApp(App[None]):
              self.action_toggle_thinking()
          elif bid == "btn-git":
              self.action_open_git_history()
@@ -6475,7 +6861,16 @@ index 710e5b8..9987f5f 100644
          elif bid == "btn-unload":
              self.action_unload_memory()
  
-@@ -1022,34 +1262,16 @@ class EMHarnessApp(App[None]):
+@@ -1007,7 +1250,7 @@ class EMHarnessApp(App[None]):
+                 return
+             action = result.get("action")
+             if result.get("changed") or action == "changed":
+-                asyncio.create_task(self._sync_after_mode_changes(result))
++                self._mode_sync_task = asyncio.create_task(self._sync_after_mode_changes(result))
+             if action == "switch" and result.get("target_mode"):
+                 self._prompt_mode_switch(str(result["target_mode"]), "Selected from TUI Modes menu")
+             else:
+@@ -1022,34 +1265,16 @@ class EMHarnessApp(App[None]):
              callback=_after_pick,
          )
  
@@ -6516,7 +6911,7 @@ index 710e5b8..9987f5f 100644
              running_msgs.append(msg)
              msg_stats = msg.stats
              if not msg_stats and msg.role in ("user", "assistant"):
-@@ -1063,16 +1285,241 @@ class EMHarnessApp(App[None]):
+@@ -1063,16 +1288,241 @@ class EMHarnessApp(App[None]):
                  )
              stats_line = format_message_stats(msg_stats) if msg_stats else ""
              if msg.role == "user":
@@ -6762,7 +7157,7 @@ index 710e5b8..9987f5f 100644
      def action_open_chats(self) -> None:
          from em_harness.tui.modals import ChatHistoryModal
  
-@@ -1113,7 +1560,9 @@ class EMHarnessApp(App[None]):
+@@ -1113,7 +1563,9 @@ class EMHarnessApp(App[None]):
          self.active_session_id = None
          self._active_chat_title = ""
          self._pending_title_session_id = None
@@ -6773,7 +7168,7 @@ index 710e5b8..9987f5f 100644
          self._clear_chat_view()
          report = self.memory_manager.unload_unused(
              mode_manager=self.mode_manager, messages=self.mode_manager.conversation
-@@ -1297,7 +1746,11 @@ class EMHarnessApp(App[None]):
+@@ -1297,7 +1749,11 @@ class EMHarnessApp(App[None]):
              raise
  
          if not result.compacted:
@@ -6786,7 +7181,7 @@ index 710e5b8..9987f5f 100644
                  activity_box.mark_noop("[compact] No conversation messages to compact yet.")
              elif activity_box.is_mounted:
                  try:
-@@ -1306,30 +1759,51 @@ class EMHarnessApp(App[None]):
+@@ -1306,30 +1762,51 @@ class EMHarnessApp(App[None]):
                      pass
              return
  
@@ -6846,7 +7241,7 @@ index 710e5b8..9987f5f 100644
          self._refresh_status_bar()
  
      def _create_llm_provider(self) -> Any:
-@@ -1355,7 +1829,7 @@ class EMHarnessApp(App[None]):
+@@ -1355,7 +1832,7 @@ class EMHarnessApp(App[None]):
  
      async def _submit_prompt_text(self, raw_text: str) -> bool:
          text = raw_text.strip()
@@ -6855,7 +7250,7 @@ index 710e5b8..9987f5f 100644
              return True
  
          is_slash_command = (
-@@ -1387,9 +1861,20 @@ class EMHarnessApp(App[None]):
+@@ -1387,9 +1864,20 @@ class EMHarnessApp(App[None]):
              self._prompt_unknown_context_window()
              return False
  
@@ -6877,7 +7272,7 @@ index 710e5b8..9987f5f 100644
          ctx_used, _, _ = self._current_chat_context()
          user_stats = build_message_stats(
              role="user",
-@@ -1402,7 +1887,13 @@ class EMHarnessApp(App[None]):
+@@ -1402,7 +1890,13 @@ class EMHarnessApp(App[None]):
              self.active_session_id is None
              and self.mode_manager.active_mode.metadata.name != "customization"
          )
@@ -6892,7 +7287,7 @@ index 710e5b8..9987f5f 100644
          self._persist_message_if_allowed(user_msg)
          if was_new_session and self.active_session_id:
              initial_title = derive_fallback_title(safe_user_text)
-@@ -1574,6 +2065,8 @@ class EMHarnessApp(App[None]):
+@@ -1574,6 +2068,8 @@ class EMHarnessApp(App[None]):
                      context_used=ctx_after,
                      context_window=self._current_context_window(),
                  )
@@ -6901,7 +7296,7 @@ index 710e5b8..9987f5f 100644
                  round_final_stats_text = format_message_stats(stats, live=False)
                  return stats
  
-@@ -1629,6 +2122,8 @@ class EMHarnessApp(App[None]):
+@@ -1629,6 +2125,8 @@ class EMHarnessApp(App[None]):
                          stats=round_final_stats_text,
                      )
  
@@ -6910,7 +7305,7 @@ index 710e5b8..9987f5f 100644
                  self._refresh_context_bar()
                  self._chat_scroll().schedule_follow_scroll()
  
-@@ -1868,7 +2363,8 @@ class EMHarnessApp(App[None]):
+@@ -1868,7 +2366,8 @@ class EMHarnessApp(App[None]):
          if cmd == "/help":
              self._append_notice(
                  "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
@@ -6920,7 +7315,7 @@ index 710e5b8..9987f5f 100644
                  "/chats | /new | /rename <title> | /thinking [on|off|show|hide|low|medium|high] | /compact | "
                  "/context <tokens> | /review | /history | /rollback <sha> | /unload | /clear | /quit",
                  level="info",
-@@ -2069,6 +2565,75 @@ class EMHarnessApp(App[None]):
+@@ -2069,6 +2568,75 @@ class EMHarnessApp(App[None]):
                  self._active_turn_task.cancel()
              await self.mode_manager.mcp_manager.shutdown_all()
              self.exit()
@@ -6997,7 +7392,7 @@ index 710e5b8..9987f5f 100644
              self.action_compact_context()
          elif cmd == "/context":
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index 9271b22..e3a26f3 100644
+index 9271b22..2056cec 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
 @@ -13,7 +13,7 @@ from textual.binding import Binding
@@ -7019,7 +7414,60 @@ index 9271b22..e3a26f3 100644
      ClipboardTextArea as TextArea,
      build_markdown_renderable,
  )
-@@ -2568,3 +2570,344 @@ class ToolApprovalModal(ModalScreen[bool]):
+@@ -1829,6 +1831,8 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+             pass
+ 
+     async def _rebuild_panes(self) -> None:
++        if not self.is_mounted:
++            return
+         self._refresh_modes_cache()
+         try:
+             self.query_one("#modes-title", Label).update(
+@@ -1837,15 +1841,24 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+         except NoMatches:
+             pass
+ 
+-        list_scroll = self.query_one("#modes-scroll", VerticalScroll)
+-        await list_scroll.remove_children()
+-        await list_scroll.mount(*self._build_mode_list_widgets())
++        try:
++            list_scroll = self.query_one("#modes-scroll", VerticalScroll)
++            await list_scroll.remove_children()
++            if not self.is_mounted:
++                return
++            await list_scroll.mount(*self._build_mode_list_widgets())
+ 
+-        detail_scroll = self.query_one("#mode-detail-scroll", VerticalScroll)
+-        await detail_scroll.remove_children()
+-        children = self._build_create_widgets() if self._creating else self._build_editor_widgets()
+-        await detail_scroll.mount(*children)
+-        detail_scroll.scroll_home(animate=False)
++            if not self.is_mounted:
++                return
++            detail_scroll = self.query_one("#mode-detail-scroll", VerticalScroll)
++            await detail_scroll.remove_children()
++            if not self.is_mounted:
++                return
++            children = self._build_create_widgets() if self._creating else self._build_editor_widgets()
++            await detail_scroll.mount(*children)
++            detail_scroll.scroll_home(animate=False)
++        except NoMatches:
++            return
+ 
+         try:
+             confirm_btn = self.query_one("#btn-confirm-create", Button)
+@@ -2068,8 +2081,10 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+             try:
+                 self._save_current_editor()
+                 if self._selected_mode == self._active_name and self._mode_manager is not None:
++                    self._set_status("Saving mode and reloading MCP servers...")
+                     await self._mode_manager.reload_active_mode()
+                 await self._rebuild_panes()
++                self._set_status(f"Saved changes for mode '{self._selected_mode}'.")
+             except Exception as exc:
+                 self._set_status(f"Error saving mode: {exc}")
+             return
+@@ -2568,3 +2583,344 @@ class ToolApprovalModal(ModalScreen[bool]):
              toggle_btn.remove_class("-active")
              return
          self.dismiss(bid == "approve")
@@ -9143,6 +9591,169 @@ index 0000000..b63b74e
 +    readme = (repo_root / "README.md").read_text(encoding="utf-8")
 +    assert "### v0.2.1 Highlights" in readme
 +    assert "v0.2.1" in readme
+diff --git a/tests/test_upgrade_mcp_lifecycle.py b/tests/test_upgrade_mcp_lifecycle.py
+new file mode 100644
+index 0000000..78dcf24
+--- /dev/null
++++ b/tests/test_upgrade_mcp_lifecycle.py
+@@ -0,0 +1,157 @@
++"""Regression tests for race-free MCP server shutdown/reload and lifecycle serialization."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++from pathlib import Path
++import sys
++
++import pytest
++
++from em_harness.llm.base import ToolCall, ToolDefinition
++from em_harness.mcp.client import MCPStdioClient
++from em_harness.modes.manager import ModeManager
++from em_harness.modes.models import MCPServerConfig
++from em_harness.security.secrets import SecretVault
++from em_harness.versioning.git_store import DulwichConfigStore
++
++_ECHO_MCP_SERVER = r"""import json, sys
++
++for raw in sys.stdin:
++    line = raw.strip()
++    if not line:
++        continue
++    msg = json.loads(line)
++    req_id = msg.get("id")
++    method = msg.get("method")
++    if method == "notifications/initialized":
++        continue
++    if method == "initialize":
++        resp = {
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "result": {
++                "protocolVersion": "2024-11-05",
++                "capabilities": {"tools": {}},
++                "serverInfo": {"name": "echo-mcp", "version": "1.0.0"},
++            },
++        }
++    elif method == "tools/list":
++        resp = {
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "result": {
++                "tools": [
++                    {
++                        "name": "alpha_tool",
++                        "description": "Echo alpha",
++                        "inputSchema": {"type": "object", "properties": {}},
++                    }
++                ]
++            },
++        }
++    elif method == "tools/call":
++        tname = (msg.get("params") or {}).get("name", "")
++        resp = {
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "result": {"content": [{"type": "text", "text": f"ok:{tname}"}]},
++        }
++    else:
++        resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
++    sys.stdout.write(json.dumps(resp) + "\n")
++    sys.stdout.flush()
++"""
++
++
++class _SlowStopClient:
++    """Fake MCP stdio client whose stop() yields before process teardown completes."""
++
++    def __init__(self, name: str) -> None:
++        self.name = name
++        self.stopped = False
++        self.entered_stop = asyncio.Event()
++        self.release_stop = asyncio.Event()
++
++    async def stop(self) -> None:
++        self.entered_stop.set()
++        await self.release_stop.wait()
++        self.stopped = True
++
++
++@pytest.mark.asyncio
++async def test_mcp_shutdown_clears_tools_before_process_stop_awaits(tmp_path: Path) -> None:
++    """Dying MCP tools must vanish synchronously at shutdown start, never while stop() awaits."""
++    home = tmp_path / "home"
++    ws = tmp_path / "ws"
++    home.mkdir()
++    ws.mkdir()
++    vault = SecretVault(fallback_path=tmp_path / "vault.json", use_keyring=False)
++    manager = ModeManager(
++        harness_home=home,
++        workspace=ws,
++        vault=vault,
++        git_store=DulwichConfigStore(home),
++    )
++
++    slow_client = _SlowStopClient("demo")
++    manager.mcp_manager._active_clients["demo"] = slow_client  # type: ignore[assignment]
++    manager.mcp_manager._server_tools["demo"] = [
++        ToolDefinition(name="alpha_tool", description="Alpha", input_schema={"type": "object"}),
++    ]
++    manager.mcp_manager._rebuild_tool_routes()
++    assert manager.mcp_manager.active_count == 1
++    assert any(t.name == "alpha_tool" for t in manager.mcp_manager.get_tool_definitions())
++
++    shutdown_task = asyncio.create_task(manager.mcp_manager.shutdown_all())
++    await slow_client.entered_stop.wait()
++
++    # While stop() is still awaiting OS process exit, tools/clients must already be cleared.
++    assert manager.mcp_manager.active_count == 0
++    assert manager.mcp_manager.get_tool_definitions() == []
++    assert not any(t.name == "alpha_tool" for t in manager.get_available_tools())
++
++    slow_client.release_stop.set()
++    await shutdown_task
++    assert slow_client.stopped is True
++
++
++@pytest.mark.asyncio
++async def test_concurrent_reload_active_mode_serializes_cleanly(tmp_path: Path) -> None:
++    """Concurrent reload_active_mode calls must serialize cleanly and leave live MCP tools callable."""
++    home = tmp_path / "home"
++    ws = tmp_path / "ws"
++    home.mkdir()
++    ws.mkdir()
++    server_script = tmp_path / "echo_mcp.py"
++    server_script.write_text(_ECHO_MCP_SERVER, encoding="utf-8")
++
++    vault = SecretVault(fallback_path=tmp_path / "vault.json", use_keyring=False)
++    manager = ModeManager(
++        harness_home=home,
++        workspace=ws,
++        vault=vault,
++        git_store=DulwichConfigStore(home),
++    )
++    manager.add_mode_mcp_server(
++        "base",
++        "demo",
++        MCPServerConfig(
++            transport="stdio",
++            command=sys.executable,
++            args=["-u", str(server_script)],
++        ),
++    )
++
++    try:
++        await asyncio.gather(manager.reload_active_mode(), manager.reload_active_mode())
++        assert manager.mcp_manager.active_count == 1
++        assert "alpha_tool" in {t.name for t in manager.get_available_tools()}
++        out = await manager.execute_tool_call_async(
++            ToolCall(id="tc_concurrent", name="alpha_tool", arguments={})
++        )
++        assert "ok:alpha_tool" in json.dumps(out)
++    finally:
++        await manager.mcp_manager.shutdown_all()
++        assert isinstance(MCPStdioClient.__name__, str)
 diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
 index 89577a0..a1594c5 100644
 --- a/tests/test_v0110_audit_fixes.py
