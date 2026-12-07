@@ -1,0 +1,85 @@
+name: Apply and Remove Patches
+
+# Applies every patches/*.patch (sorted order, via scripts/apply_patches.py),
+# deletes the patch files, and commits the result back to the branch.
+# Place this file at .github/workflows/apply-and-remove-patches.yml
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Apply and remove in the runner only (show diff, no commit/push)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: apply-patches-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apply-and-remove:
+    name: Apply patches, then remove them
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Detect patch files
+        id: detect
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(patches/*.patch)
+          echo "count=${#files[@]}" >> "$GITHUB_OUTPUT"
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No patches/*.patch files found; nothing to do."
+          else
+            printf 'Found %d patch(es):\n' "${#files[@]}"
+            printf '  %s\n' "${files[@]}"
+          fi
+
+      - name: Apply all patches (sorted order)
+        if: steps.detect.outputs.count != '0'
+        run: python scripts/apply_patches.py --patches-dir patches
+
+      - name: Remove applied patch files
+        if: steps.detect.outputs.count != '0'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=(patches/*.patch)
+          git rm -q -- "${files[@]}"
+
+      - name: Show resulting changes
+        if: steps.detect.outputs.count != '0'
+        run: |
+          git add -A
+          git status --short
+          git diff --cached --stat
+
+      - name: Commit and push
+        if: steps.detect.outputs.count != '0' && !inputs.dry_run
+        shell: bash
+        env:
+          PATCH_COUNT: ${{ steps.detect.outputs.count }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: apply and remove ${PATCH_COUNT} patch(es)"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
