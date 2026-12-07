@@ -7813,7 +7813,7 @@ index 9271b22..2056cec 100644
 +        else:
 +            self.dismiss(None)
 diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
-index cc0b979..5df3c9d 100644
+index cc0b979..09077d2 100644
 --- a/src/em_harness/tui/widgets.py
 +++ b/src/em_harness/tui/widgets.py
 @@ -190,14 +190,73 @@ class CompactActionButton(Button):
@@ -7878,11 +7878,11 @@ index cc0b979..5df3c9d 100644
 +            self.selection_end = selection_end
 +            self.selected_text = selected_text
 +            super().__init__()
-+
+ 
 +        @property
 +        def control(self) -> MarkdownMessageBox:
 +            return self.box
- 
++
 +    can_focus = True
      BINDINGS = [
          Binding("ctrl+c,super+c,ctrl+insert", "copy_message", "Copy", show=False),
@@ -8396,7 +8396,52 @@ index cc0b979..5df3c9d 100644
              **kwargs,
          )
  
-@@ -1314,6 +1574,12 @@ class ClipboardInput(Input):
+@@ -1278,24 +1538,41 @@ class ClipboardInput(Input):
+         Binding("ctrl+shift+a,super+a", "select_all", "Select all", show=False),
+     ]
+ 
++    def _watch_selection(self, selection: Any) -> None:
++        try:
++            super()._watch_selection(selection)
++        except Exception:
++            pass
++
+     def action_copy(self) -> None:
+         if self.password:
+             return
+         selected = self.selected_text
+         if not selected:
+             raise SkipAction()
+-        self.app.copy_to_clipboard(selected)
++        try:
++            self.app.copy_to_clipboard(selected)
++        except Exception:
++            pass
+         write_system_clipboard(selected)
+ 
+     def action_cut(self) -> None:
+         selected = self.selected_text
+         if selected and not self.password:
+-            self.app.copy_to_clipboard(selected)
++            try:
++                self.app.copy_to_clipboard(selected)
++            except Exception:
++                pass
+             write_system_clipboard(selected)
+         self.delete_selection()
+ 
+     def action_paste(self) -> None:
+-        raw = read_system_clipboard() or self.app.clipboard
++        raw = read_system_clipboard()
++        if not raw:
++            try:
++                raw = self.app.clipboard
++            except Exception:
++                raw = ""
+         clean = _normalize_single_line_paste(raw)
+         if not clean:
+             return
+@@ -1314,6 +1591,12 @@ class ClipboardInput(Input):
          else:
              self.replace(clean, *selection)
  
@@ -8409,7 +8454,7 @@ index cc0b979..5df3c9d 100644
  
  class ClipboardTextArea(TextArea):
      """Multi-line TextArea with full OS + Textual clipboard copy/cut/paste across all modals."""
-@@ -1366,6 +1632,20 @@ class ClipboardTextArea(TextArea):
+@@ -1366,6 +1649,20 @@ class ClipboardTextArea(TextArea):
              self.move_cursor(result.end_location)
              self.focus()
  
@@ -8430,7 +8475,7 @@ index cc0b979..5df3c9d 100644
  
  class PromptTextArea(ClipboardTextArea):
      """Multi-line prompt composer supporting code pasting and newline shortcuts.
-@@ -1500,3 +1780,72 @@ class PromptTextArea(ClipboardTextArea):
+@@ -1500,3 +1797,72 @@ class PromptTextArea(ClipboardTextArea):
          if result := self._replace_via_keyboard(clean_text, *self.selection):
              self.move_cursor(result.end_location)
          self._sync_composer_height()
@@ -9353,10 +9398,10 @@ index 0000000..80149aa
 +    assert "Cache:" not in format_message_stats(plain_stats)
 diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
 new file mode 100644
-index 0000000..2f03452
+index 0000000..00d6480
 --- /dev/null
 +++ b/tests/test_upgrade_conversation_editing.py
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,301 @@
 +"""Offline tests for message-level deletion, text-selection editing, persistence, and TUI integration."""
 +
 +from __future__ import annotations
@@ -9581,7 +9626,13 @@ index 0000000..2f03452
 +        # 1. Click Delete on the second user message -> ConfirmDeleteMessageModal -> confirm
 +        del_btn = user_boxes[1].query_one(".msg-delete-btn", Button)
 +        await pilot.click(del_btn)
-+        await _wait_until(lambda: isinstance(app.screen, ConfirmDeleteMessageModal), pilot)
++        await pilot.pause()
++        await _wait_until(
++            lambda: isinstance(app.screen, ConfirmDeleteMessageModal)
++            and bool(list(app.screen.query("#btn-confirm-delete")))
++            and app.screen.query_one("#btn-confirm-delete", Button).region.width > 0,
++            pilot,
++        )
 +        await pilot.click("#btn-confirm-delete")
 +        await _wait_until(lambda: len(app.mode_manager.conversation) == 2, pilot)
 +        await pilot.pause()
@@ -9596,7 +9647,14 @@ index 0000000..2f03452
 +        sel_start = raw.index("Alpha Corp")
 +        sel_end = sel_start + len("Alpha Corp")
 +        u0_box.request_edit(selection_start=sel_start, selection_end=sel_end)
-+        await _wait_until(lambda: isinstance(app.screen, EditMessageModal), pilot)
++        await pilot.pause()
++        await _wait_until(
++            lambda: isinstance(app.screen, EditMessageModal)
++            and bool(list(app.screen.query("#edit-msg-editor")))
++            and bool(list(app.screen.query("#btn-edit-save")))
++            and app.screen.query_one("#btn-edit-save", Button).region.width > 0,
++            pilot,
++        )
 +
 +        editor = app.screen.query_one("#edit-msg-editor", ClipboardTextArea)
 +        assert editor.text == "Alpha Corp"
@@ -9856,7 +9914,7 @@ index 7c94722..96c9e85 100644
      assert "### v0.1.11 Highlights" in readme
      assert "v0.1.11" in readme
 diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
-index 01af088..4f71118 100644
+index 01af088..ebc6215 100644
 --- a/tests/test_v012_agent_and_tui.py
 +++ b/tests/test_v012_agent_and_tui.py
 @@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
@@ -9871,6 +9929,36 @@ index 01af088..4f71118 100644
  
      # CLI approval subcommand round-trip
      harness_home = tmp_path / ".em-harness"
+@@ -609,7 +609,13 @@ async def test_tui_agent_mode_tool_approval_modal_approve_and_deny(tmp_path: Pat
+         inp = app.query_one("#prompt-input", PromptTextArea)
+         inp.value = "Create a file"
+         await pilot.press("enter")
+-        await _wait_until(lambda: isinstance(app.screen, ToolApprovalModal), pilot, timeout=5.0)
++        await _wait_until(
++            lambda: isinstance(app.screen, ToolApprovalModal)
++            and bool(list(app.screen.query("#approve")))
++            and app.screen.query_one("#approve", Button).region.width > 0,
++            pilot,
++            timeout=5.0,
++        )
+ 
+         assert isinstance(app.screen, ToolApprovalModal)
+         await pilot.click("#approve")
+@@ -626,7 +632,13 @@ async def test_tui_agent_mode_tool_approval_modal_approve_and_deny(tmp_path: Pat
+ 
+         inp.value = "Create the file again"
+         await pilot.press("enter")
+-        await _wait_until(lambda: isinstance(app.screen, ToolApprovalModal), pilot, timeout=5.0)
++        await _wait_until(
++            lambda: isinstance(app.screen, ToolApprovalModal)
++            and bool(list(app.screen.query("#deny")))
++            and app.screen.query_one("#deny", Button).region.width > 0,
++            pilot,
++            timeout=5.0,
++        )
+ 
+         assert isinstance(app.screen, ToolApprovalModal)
+         await pilot.click("#deny")
 diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
 index 0e1004a..25dbd1e 100644
 --- a/tests/test_v013_ux_and_providers.py
