@@ -1,12 +1,21 @@
 diff --git a/README.md b/README.md
-index e8736d8..63c62d1 100644
+index e8736d8..0980c2f 100644
 --- a/README.md
 +++ b/README.md
+@@ -96,7 +96,7 @@ Drop unified diff `.patch` files into `patches/` (for example `patches/0001-my-f
+ ## Releasing via GitHub Actions
+ 
+ Trigger **.github/workflows/release.yml** via `workflow_dispatch` with:
+-- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.11`)
++- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.2.1`)
+ - `prerelease`: `false` or `true`
+ 
+ The pipeline applies all `patches/*.patch` files in sorted order, runs the full test suite, builds single-file executables for Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`), bundles `monty` / `monty.exe`, runs `--version` smoke tests, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
 @@ -131,6 +131,28 @@ clipboard utility (such as `wl-paste`/`wl-copy` or `xclip`); terminals may
  intercept shortcuts before the app receives them. Token counts marked `~` are
  estimates, not exact billing figures.
  
-+### Major UX, Context Engineering & Document Agent Upgrade
++### v0.2.1 Highlights — UX, Context Engineering & Document Agent Upgrade
 +
 +- **Modernized OpenCode / KiloCode-inspired TUI & Composer**: Cleaner dark visual hierarchy, message-level top toolbars (**Select Text**, **Edit / Edit Selection**, **Copy Message**, **Delete**), docked composer metadata strip with active mode/model/shortcuts, **Attach File** (`Ctrl+O`), live attachment chips with individual removal, and preserved clipboard workflows.
 +- **Message-Level Context Editing**:
@@ -32,9 +41,18 @@ index e8736d8..63c62d1 100644
  
  - **Descriptive, readable message action buttons**: Fixed Textual tall button border clipping that rendered blank dark boxes on message cards by introducing `CompactActionButton` (`compact=True` + borderless single-row styling) with clear labels (**Select Text** / **Hide Text**, **Copy Message**, **Copy Notice**, **Copy Activity**) and hover tooltips.
 diff --git a/pyproject.toml b/pyproject.toml
-index 71f1d09..374bd71 100644
+index 71f1d09..6b380d6 100644
 --- a/pyproject.toml
 +++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.1.11"
++version = "0.2.1"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
 @@ -18,6 +18,14 @@ dependencies = [
    "dulwich>=0.22.0",
    "keyring>=25.0.0",
@@ -75,6 +93,17 @@ index ce77f44..5a2d0e5 100644
          str(entrypoint),
      ]
      print("Running PyInstaller:", " ".join(cmd))
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index f2d01ca..04ec6be 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.1.11"
++__version__ = "0.2.1"
+ __all__ = ["__version__"]
 diff --git a/src/em_harness/attachments.py b/src/em_harness/attachments.py
 new file mode 100644
 index 0000000..f5b588b
@@ -8006,6 +8035,33 @@ index d9c8d1f..01a162e 100644
      assert compacted_msgs[0].content.startswith("[COMPACTED CONTEXT SUMMARY")
      assert "sk-compaction-leak-9999" not in compacted_msgs[0].content
      assert "[REDACTED_SECRET]" in compacted_msgs[0].content
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 2f117dc..6457187 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.11"
++    assert __version__ == "0.2.1"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.11"' in pyproject_text
++    assert 'version = "0.2.1"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.1.11" in app._format_status_bar()
++        assert "v0.2.1" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
 diff --git a/tests/test_upgrade_attachments_and_documents.py b/tests/test_upgrade_attachments_and_documents.py
 new file mode 100644
 index 0000000..e9b109f
@@ -8811,10 +8867,10 @@ index 0000000..80149aa
 +    assert "Cache:" not in format_message_stats(plain_stats)
 diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
 new file mode 100644
-index 0000000..fd2f841
+index 0000000..b63b74e
 --- /dev/null
 +++ b/tests/test_upgrade_conversation_editing.py
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,272 @@
 +"""Offline tests for message-level deletion, text-selection editing, persistence, and TUI integration."""
 +
 +from __future__ import annotations
@@ -9078,10 +9134,31 @@ index 0000000..fd2f841
 +        assert len(persisted) == 1
 +        assert persisted[0].content == "Draft report for Beta Labs in 2024."
 +        assert persisted[0].edited is True
++def test_release_version_bumped_to_v021() -> None:
++    from em_harness import __version__
++
++    repo_root = Path(__file__).resolve().parent.parent
++    assert __version__ == "0.2.1"
++    assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    readme = (repo_root / "README.md").read_text(encoding="utf-8")
++    assert "### v0.2.1 Highlights" in readme
++    assert "v0.2.1" in readme
 diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
-index 89577a0..cdca384 100644
+index 89577a0..a1594c5 100644
 --- a/tests/test_v0110_audit_fixes.py
 +++ b/tests/test_v0110_audit_fixes.py
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.1.11"
++    assert __version__ == "0.2.1"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.1.11"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
 @@ -516,9 +516,11 @@ async def test_compaction_preserves_tool_call_pairs_and_provider_role_normalizat
          force=True,
      )
@@ -9097,10 +9174,74 @@ index 89577a0..cdca384 100644
  
      # Anthropic & Gemini must normalize compacted conversation to start with role="user"
      compacted_convo = [
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+index 7c94722..96c9e85 100644
+--- a/tests/test_v0111_ux_models_titles_errors.py
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
+ 
+ 
+ def test_v0111_version_metadata() -> None:
+-    assert __version__ == "0.1.11"
++    assert __version__ == "0.2.1"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.1.11"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.1.11 Highlights" in readme
+     assert "v0.1.11" in readme
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index 01af088..4f71118 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.1.11"
++    assert __version__ == "0.2.1"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.1.11"' in pyproject_text
++    assert 'version = "0.2.1"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index 0e1004a..25dbd1e 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.11"
++    assert __version__ == "0.2.1"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.11"' in pyproject_text
++    assert 'version = "0.2.1"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
 diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
-index 9eb0ed5..0aadd2c 100644
+index 9eb0ed5..d0f97f3 100644
 --- a/tests/test_v014_stats_compact_send_approval.py
 +++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.1.11"
++    assert __version__ == "0.2.1"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.11"' in pyproject_text
++    assert 'version = "0.2.1"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
 @@ -387,7 +387,7 @@ async def test_tui_compact_button_next_to_stop_button_compacts_conversation(tmp_
  
          await pilot.click("#btn-compact")
@@ -9111,9 +9252,23 @@ index 9eb0ed5..0aadd2c 100644
              timeout=5.0,
          )
 diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
-index 20785d8..bc1eb21 100644
+index 20785d8..5be9364 100644
 --- a/tests/test_v015_max_tokens_compact_multiline.py
 +++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.1.11"
++    assert __version__ == "0.2.1"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.11"' in pyproject_text
++    assert 'version = "0.2.1"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
 @@ -227,15 +227,16 @@ async def test_compact_button_works_without_minimum_message_condition(tmp_path:
          Message(role="user", content="Here is a very long specification " * 30),
          Message(role="assistant", content="Detailed design response " * 30),
@@ -9135,3 +9290,70 @@ index 20785d8..bc1eb21 100644
  
      # Manual / forced compaction works immediately without the > keep_recent_messages condition
      compacted, forced_res = await compactor.compact(
+@@ -368,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.1.11" in ver_proc.stdout
++    assert "0.2.1" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index 630b086..5740246 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.1.11"
++    assert __version__ == "0.2.1"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.11"' in pyproject_text
++    assert 'version = "0.2.1"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index ce668d3..d1b1c8b 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,15 +215,15 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.1.11"
++    assert __version__ == "0.2.1"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.1.11"' in pyproject_text
++    assert 'version = "0.2.1"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+-    assert "v0.1.11" in readme_text
++    assert "v0.2.1" in readme_text
+     assert parse_mcp_cli_args("-y @modelcontextprotocol/server-memory") == [
+         "-y",
+         "@modelcontextprotocol/server-memory",
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index 5d70fae..9c6afb2 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,9 +151,9 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.1.11"
+-    assert 'version = "0.1.11"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert "v0.1.11" in (root / "README.md").read_text(encoding="utf-8")
++    assert __version__ == "0.2.1"
++    assert 'version = "0.2.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert "v0.2.1" in (root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+ @pytest.mark.asyncio
