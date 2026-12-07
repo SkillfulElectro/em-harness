@@ -7813,7 +7813,7 @@ index 9271b22..2056cec 100644
 +        else:
 +            self.dismiss(None)
 diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
-index cc0b979..6166e99 100644
+index cc0b979..5df3c9d 100644
 --- a/src/em_harness/tui/widgets.py
 +++ b/src/em_harness/tui/widgets.py
 @@ -190,14 +190,73 @@ class CompactActionButton(Button):
@@ -8075,7 +8075,7 @@ index cc0b979..6166e99 100644
          self._body_widget = Static(
              build_markdown_renderable(self._raw_text, placeholder=self._placeholder),
              classes="msg-body",
-@@ -386,8 +528,79 @@ class MarkdownMessageBox(Vertical):
+@@ -386,15 +528,90 @@ class MarkdownMessageBox(Vertical):
              self._flash_copied()
          return copied
  
@@ -8155,17 +8155,21 @@ index cc0b979..6166e99 100644
 +        """Toggle an inline read-only selectable TextArea for partial text copying or selection editing."""
          if self._raw_view_open:
              self._raw_view_open = False
-             if self._raw_view is not None and self._raw_view.is_mounted:
-@@ -395,6 +608,8 @@ class MarkdownMessageBox(Vertical):
+-            if self._raw_view is not None and self._raw_view.is_mounted:
+-                await self._raw_view.remove()
++            raw_view = self._raw_view
              self._raw_view = None
              if self._select_btn is not None and self._select_btn.is_mounted:
                  self._select_btn.label = "Select Text"
 +            if self._edit_btn is not None and self._edit_btn.is_mounted:
 +                self._edit_btn.label = "Edit"
++            if raw_view is not None and raw_view.is_mounted:
++                raw_view.display = False
++                await raw_view.remove()
              return False
  
          self._raw_view_open = True
-@@ -406,6 +621,8 @@ class MarkdownMessageBox(Vertical):
+@@ -406,6 +623,8 @@ class MarkdownMessageBox(Vertical):
              await self.mount(ta)
          if self._select_btn is not None and self._select_btn.is_mounted:
              self._select_btn.label = "Hide Text"
@@ -8174,7 +8178,7 @@ index cc0b979..6166e99 100644
          try:
              ta.focus()
          except Exception:
-@@ -421,6 +638,14 @@ class MarkdownMessageBox(Vertical):
+@@ -421,6 +640,14 @@ class MarkdownMessageBox(Vertical):
              event.stop()
              await self.toggle_select_view()
              return
@@ -8189,7 +8193,7 @@ index cc0b979..6166e99 100644
  
      def _render_now(self) -> None:
          self._pending_render = False
-@@ -434,48 +659,51 @@ class MarkdownMessageBox(Vertical):
+@@ -434,48 +661,51 @@ class MarkdownMessageBox(Vertical):
                      self._raw_view.load_text(self._raw_text)
                  except Exception:
                      pass
@@ -8205,12 +8209,12 @@ index cc0b979..6166e99 100644
 -        """Append a streamed Markdown token delta with throttled re-rendering."""
 -        safe_delta = sanitize_terminal_text(delta)
 -        if not safe_delta:
+-            return
+-        self._raw_text += safe_delta
+-        if not self.is_mounted:
 +        """Append a streamed Markdown fragment with throttled live rendering."""
 +        if not delta:
              return
--        self._raw_text += safe_delta
--        if not self.is_mounted:
--            return
 -        elapsed = time.monotonic() - self._last_render_at
 +        self._raw_text += sanitize_terminal_text(delta)
 +        now = time.monotonic()
@@ -8260,7 +8264,7 @@ index cc0b979..6166e99 100644
  
      def mark_complete(
          self,
-@@ -483,27 +711,33 @@ class MarkdownMessageBox(Vertical):
+@@ -483,27 +713,33 @@ class MarkdownMessageBox(Vertical):
          final_text: str | None = None,
          subtitle: str | None = None,
          stats: str | None = None,
@@ -8300,7 +8304,7 @@ index cc0b979..6166e99 100644
          border-title-color: #7dd3fc;
          border-title-style: bold;
          border-subtitle-color: #94a3b8;
-@@ -517,6 +751,10 @@ class UserMessageBox(MarkdownMessageBox):
+@@ -517,6 +753,10 @@ class UserMessageBox(MarkdownMessageBox):
          *,
          timestamp: str | None = None,
          stats: str = "",
@@ -8311,7 +8315,7 @@ index cc0b979..6166e99 100644
          **kwargs: Any,
      ) -> None:
          ts = timestamp if timestamp is not None else datetime.now().strftime("%H:%M:%S")
-@@ -526,6 +764,12 @@ class UserMessageBox(MarkdownMessageBox):
+@@ -526,6 +766,12 @@ class UserMessageBox(MarkdownMessageBox):
              subtitle=f" {ts} " if ts else "",
              stats=stats,
              streaming=False,
@@ -8324,7 +8328,7 @@ index cc0b979..6166e99 100644
              **kwargs,
          )
  
-@@ -535,9 +779,9 @@ class ThinkingMessageBox(MarkdownMessageBox):
+@@ -535,9 +781,9 @@ class ThinkingMessageBox(MarkdownMessageBox):
  
      DEFAULT_CSS = """
      ThinkingMessageBox {
@@ -8336,7 +8340,7 @@ index cc0b979..6166e99 100644
          border-title-color: #a5b4fc;
          border-title-style: bold;
          border-subtitle-color: #818cf8;
-@@ -552,6 +796,8 @@ class ThinkingMessageBox(MarkdownMessageBox):
+@@ -552,6 +798,8 @@ class ThinkingMessageBox(MarkdownMessageBox):
          streaming: bool = False,
          subtitle: str = " reasoning ",
          stats: str = "",
@@ -8345,7 +8349,7 @@ index cc0b979..6166e99 100644
          **kwargs: Any,
      ) -> None:
          super().__init__(
-@@ -561,6 +807,10 @@ class ThinkingMessageBox(MarkdownMessageBox):
+@@ -561,6 +809,10 @@ class ThinkingMessageBox(MarkdownMessageBox):
              stats=stats,
              placeholder="_Thinking..._",
              streaming=streaming,
@@ -8356,7 +8360,7 @@ index cc0b979..6166e99 100644
              **kwargs,
          )
  
-@@ -570,10 +820,10 @@ class AssistantResponseBox(MarkdownMessageBox):
+@@ -570,10 +822,10 @@ class AssistantResponseBox(MarkdownMessageBox):
  
      DEFAULT_CSS = """
      AssistantResponseBox {
@@ -8370,7 +8374,7 @@ index cc0b979..6166e99 100644
          border-title-style: bold;
          border-subtitle-color: #94a3b8;
          margin: 0 4 1 0;
-@@ -588,6 +838,9 @@ class AssistantResponseBox(MarkdownMessageBox):
+@@ -588,6 +840,9 @@ class AssistantResponseBox(MarkdownMessageBox):
          streaming: bool = False,
          subtitle: str = "",
          stats: str = "",
@@ -8380,7 +8384,7 @@ index cc0b979..6166e99 100644
          **kwargs: Any,
      ) -> None:
          self._mode_name = sanitize_terminal_text(mode_name)
-@@ -598,6 +851,11 @@ class AssistantResponseBox(MarkdownMessageBox):
+@@ -598,6 +853,11 @@ class AssistantResponseBox(MarkdownMessageBox):
              stats=stats,
              placeholder="_Generating response..._",
              streaming=streaming,
@@ -8392,7 +8396,41 @@ index cc0b979..6166e99 100644
              **kwargs,
          )
  
-@@ -1500,3 +1758,72 @@ class PromptTextArea(ClipboardTextArea):
+@@ -1314,6 +1574,12 @@ class ClipboardInput(Input):
+         else:
+             self.replace(clean, *selection)
+ 
++    def get_component_styles(self, *names: str) -> Any:
++        try:
++            return super().get_component_styles(*names)
++        except KeyError:
++            return super().get_component_styles()
++
+ 
+ class ClipboardTextArea(TextArea):
+     """Multi-line TextArea with full OS + Textual clipboard copy/cut/paste across all modals."""
+@@ -1366,6 +1632,20 @@ class ClipboardTextArea(TextArea):
+             self.move_cursor(result.end_location)
+             self.focus()
+ 
++    def get_component_styles(self, *names: str) -> Any:
++        try:
++            return super().get_component_styles(*names)
++        except KeyError:
++            return super().get_component_styles()
++
++    def render_lines(self, crop: Any) -> list[Any]:
++        if not self.is_mounted or "text-area--gutter" not in getattr(self, "_component_styles", {}):
++            return []
++        try:
++            return super().render_lines(crop)
++        except KeyError:
++            return []
++
+ 
+ class PromptTextArea(ClipboardTextArea):
+     """Multi-line prompt composer supporting code pasting and newline shortcuts.
+@@ -1500,3 +1780,72 @@ class PromptTextArea(ClipboardTextArea):
          if result := self._replace_via_keyboard(clean_text, *self.selection):
              self.move_cursor(result.end_location)
          self._sync_composer_height()
@@ -9315,10 +9353,10 @@ index 0000000..80149aa
 +    assert "Cache:" not in format_message_stats(plain_stats)
 diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
 new file mode 100644
-index 0000000..b63b74e
+index 0000000..2f03452
 --- /dev/null
 +++ b/tests/test_upgrade_conversation_editing.py
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,288 @@
 +"""Offline tests for message-level deletion, text-selection editing, persistence, and TUI integration."""
 +
 +from __future__ import annotations
@@ -9591,6 +9629,22 @@ index 0000000..b63b74e
 +    readme = (repo_root / "README.md").read_text(encoding="utf-8")
 +    assert "### v0.2.1 Highlights" in readme
 +    assert "v0.2.1" in readme
++
++
++def test_detached_clipboard_textarea_and_input_tolerate_cleared_component_styles() -> None:
++    from em_harness.tui.widgets import ClipboardInput, ClipboardTextArea
++
++    ta = ClipboardTextArea("line 1\nline 2", read_only=True, classes="msg-raw-view")
++    inp = ClipboardInput(value="hello")
++
++    # Simulate Textual DOMNode detach clearing _component_styles before a queued
++    # screen compositor refresh executes.
++    ta._component_styles.clear()
++    inp._component_styles.clear()
++
++    assert ta.get_component_styles("text-area--gutter") is not None
++    assert ta.render_lines(None) == []
++    assert inp.get_component_styles("input--cursor") is not None
 diff --git a/tests/test_upgrade_mcp_lifecycle.py b/tests/test_upgrade_mcp_lifecycle.py
 new file mode 100644
 index 0000000..78dcf24
