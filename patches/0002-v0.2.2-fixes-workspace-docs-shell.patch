@@ -1,0 +1,1663 @@
+diff --git a/README.md b/README.md
+index 0980c2f..67fd79b 100644
+--- a/README.md
++++ b/README.md
+@@ -96,7 +96,7 @@ Drop unified diff `.patch` files into `patches/` (for example `patches/0001-my-f
+ ## Releasing via GitHub Actions
+ 
+ Trigger **.github/workflows/release.yml** via `workflow_dispatch` with:
+-- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.2.1`)
++- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.2.2`)
+ - `prerelease`: `false` or `true`
+ 
+ The pipeline applies all `patches/*.patch` files in sorted order, runs the full test suite, builds single-file executables for Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`), bundles `monty` / `monty.exe`, runs `--version` smoke tests, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
+@@ -131,6 +131,13 @@ clipboard utility (such as `wl-paste`/`wl-copy` or `xclip`); terminals may
+ intercept shortcuts before the app receives them. Token counts marked `~` are
+ estimates, not exact billing figures.
+ 
++### v0.2.2 Highlights — Attachment & Chat History Fixes, Easy Workspace Picker, Portable Document Tools & No Shell Timeouts
++- **File Attachment Discovery Fix**: Exported `SUPPORTED_ATTACHMENT_EXTENSIONS` (and compound-suffix helper `is_supported_attachment_path`) from `em_harness.attachments` so the **Attach File** modal (`Ctrl+O`) opens and lists workspace files cleanly without `ImportError`.
++- **Saved Chat History Reload Fix**: Fixed `_rebuild_chat_timeline` to read `msg.tool_name` instead of `msg.name` when restoring saved chat sessions containing tool calls, eliminating `AttributeError` when opening previous chats.
++- **Interactive Workspace Directory Picker**: Added a dedicated `WorkspacePickerModal` (accessible via the top-bar **Workspace** button, `/workspace [path]`, and **Browse...** in **F2 Settings**) plus a quick-select dropdown of discovered directories (current, parent, CWD, Home, sibling & subdirectory folders) with live path filtering.
++- **Built-in Document Tools for Any Agent**: Built-in Word, PowerPoint, Excel, PDF, and local OCR tools can now be enabled/disabled on `agent`, `base`, or any custom mode (individually or via one-click **+ Enable All Doc Tools** / **Disable All Doc Tools** in **F4 Modes**) and enabled directly when creating a new custom agent.
++- **Unbounded Shell Execution (No Timeouts)**: Removed shell command timeouts across `run_shell_tool`, `SHELL_TOOL_DEFINITION`, and **F2 Settings** so long-running builds, tests, and scripts never abort prematurely while remaining instantly cancellable via **Stop** (`Esc`).
++
+ ### v0.2.1 Highlights — UX, Context Engineering & Document Agent Upgrade
+ 
+ - **Modernized OpenCode / KiloCode-inspired TUI & Composer**: Cleaner dark visual hierarchy, message-level top toolbars (**Select Text**, **Edit / Edit Selection**, **Copy Message**, **Delete**), docked composer metadata strip with active mode/model/shortcuts, **Attach File** (`Ctrl+O`), live attachment chips with individual removal, and preserved clipboard workflows.
+diff --git a/pyproject.toml b/pyproject.toml
+index 6b380d6..45e1149 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.2.1"
++version = "0.2.2"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index 04ec6be..454bfd7 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.2.1"
++__version__ = "0.2.2"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/attachments.py b/src/em_harness/attachments.py
+index f5b588b..115d277 100644
+--- a/src/em_harness/attachments.py
++++ b/src/em_harness/attachments.py
+@@ -18,9 +18,10 @@ import io
+ import json
+ from pathlib import Path
+ import secrets
+-from typing import Iterable
++from typing import TYPE_CHECKING, Iterable
+ 
+-from em_harness.llm.base import AttachmentCategory, FileAttachment, Message
++if TYPE_CHECKING:
++    from em_harness.llm.base import AttachmentCategory, FileAttachment, Message
+ from em_harness.security.paths import resolve_within_workspace
+ from em_harness.security.policy import SecurityPolicy
+ from em_harness.security.sanitizer import sanitize_terminal_text
+@@ -90,6 +91,26 @@ OFFICE_EXTENSIONS: dict[str, tuple[str, AttachmentCategory]] = {
+     ),
+ }
+ 
++SUPPORTED_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset(
++    {
++        *IMAGE_EXTENSIONS.keys(),
++        *TEXT_EXTENSIONS.keys(),
++        *OFFICE_EXTENSIONS.keys(),
++    }
++)
++
++
++def is_supported_attachment_path(path: Path) -> bool:
++    """Return True if *path* has a supported attachment extension or compound suffix."""
++    if path.suffix.lower() in SUPPORTED_ATTACHMENT_EXTENSIONS:
++        return True
++    lower_name = path.name.lower()
++    return any(
++        lower_name.endswith(ext)
++        for ext in SUPPORTED_ATTACHMENT_EXTENSIONS
++        if ext.count(".") > 1
++    )
++
+ 
+ class AttachmentError(ValueError):
+     """Base error for invalid, oversized, or unsupported file attachments."""
+@@ -112,6 +133,10 @@ def classify_attachment(path: Path) -> tuple[str, AttachmentCategory]:
+         return OFFICE_EXTENSIONS[ext]
+     if ext in TEXT_EXTENSIONS:
+         return TEXT_EXTENSIONS[ext], "text"
++    lower_name = path.name.lower()
++    for compound_ext, mime in TEXT_EXTENSIONS.items():
++        if compound_ext.count(".") > 1 and lower_name.endswith(compound_ext):
++            return mime, "text"
+     raise UnsupportedAttachmentError(
+         f"Unsupported attachment format '{ext or path.name}'. Supported: "
+         "PNG, JPEG, WEBP, PDF, DOCX, PPTX, XLSX, TXT, MD, CSV, JSON, and source code files."
+@@ -301,6 +326,8 @@ def prepare_attachment(
+     bounded_text, truncated = _bound_text(extracted_raw, max_chars=max_extracted_chars)
+     att_id = f"att_{secrets.token_hex(4)}"
+ 
++    from em_harness.llm.base import FileAttachment
++
+     return FileAttachment(
+         id=att_id,
+         name=resolved.name,
+diff --git a/src/em_harness/config.py b/src/em_harness/config.py
+index caa0d0f..7e6e303 100644
+--- a/src/em_harness/config.py
++++ b/src/em_harness/config.py
+@@ -427,7 +427,10 @@ class HarnessSettings(BaseModel):
+         default="auto_safe",
+         description="Tool approval policy: 'auto_approve', 'auto_safe', or 'always_review'.",
+     )
+-    shell_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
++    shell_timeout_seconds: float | None = Field(
++        default=None,
++        description="Deprecated; shell commands run without a timeout and can be cancelled via Stop.",
++    )
+     tool_timeout_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
+     tool_max_memory_mb: int = Field(default=64, ge=8, le=512)
+     max_scrollback_lines: int = Field(default=500, ge=100, le=5000)
+diff --git a/src/em_harness/modes/builtin.py b/src/em_harness/modes/builtin.py
+index 5634535..55a1371 100644
+--- a/src/em_harness/modes/builtin.py
++++ b/src/em_harness/modes/builtin.py
+@@ -32,8 +32,8 @@ Built-in Filesystem Tools (confined to `${workspace}`):
+   - `get_file_info(path)` / `list_allowed_directories()`
+ 
+ Built-in Shell Tool:
+-  - `shell(command, cwd?, timeout_seconds?)` — run tests, linters, compilers, git status/diff, and scripts
+-    inside `${workspace}` to reproduce issues and verify bug fixes.
++  - `shell(command, cwd?)` — run tests, linters, compilers, git status/diff, and scripts
++    inside `${workspace}` to reproduce issues and verify bug fixes (runs without timeout; cancellable via Stop).
+ 
+ Built-in Web Fetch & MarkItDown Tools (zero MCP servers):
+   - `fetch(url, max_length?, start_index?, timeout_seconds?)` — fetch HTTP(S) URLs and convert HTML or
+@@ -68,8 +68,13 @@ Available tools in customization mode:
+ 
+ Required schemas when creating a new mode or tool:
+   1. `mode.json`:
+-     {"name": "coder", "description": "...", "allowed_capabilities": ["fs:read_workspace", "fs:list_workspace"]}
+-     Valid host capabilities: "fs:read_workspace", "fs:write_workspace", "fs:list_workspace".
++     {"name": "coder", "description": "...", "allowed_capabilities": ["fs:read_workspace", "fs:list_workspace"],
++      "enabled_builtin_tools": ["markitdown", "inspect_document", "create_docx"]}
++     Valid host capabilities: "fs:read_workspace", "fs:write_workspace", "fs:list_workspace", "doc:inspect", "doc:author".
++     Optional `enabled_builtin_tools` may include built-in tools (`markitdown`, `fetch`, `shell`, filesystem tools,
++     and any built-in Document/Presentation/Spreadsheet/PDF/OCR tool such as `inspect_document`, `extract_document_text`,
++     `create_docx`, `read_docx`, `edit_docx`, `create_presentation`, `create_workbook`, `read_pdf`, `ocr_image`, `ocr_pdf`,
++     `extract_scanned_document_text`).
+   2. `system_prompt.md`: Clear instructions for the mode.
+   3. Custom Python tool (requires BOTH files):
+      - `tools/<tool_name>.json`:
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index 24fd7e1..a7ad513 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -285,6 +285,25 @@ class ModeManager:
+             )
+         return self._doc_toolkit
+ 
++    def get_document_tool_names(self) -> list[str]:
++        """Return all built-in Document, Presentation, Spreadsheet, PDF & OCR tool names."""
++        return [td.name for td in self._get_doc_toolkit().get_tool_definitions()]
++
++    def is_default_builtin_tool_for_mode(self, mode_name: str, tool_name: str) -> bool:
++        """Return True when *tool_name* is enabled by default for *mode_name* (controlled via disabled_tools)."""
++        name = mode_name.strip().lower()
++        if name == "agent":
++            return tool_name in {"markitdown", "fetch", "shell"} or tool_name in self._get_fs_toolkit().tool_names
++        if name == "documents":
++            return (
++                tool_name in self._get_doc_toolkit().tool_names
++                or tool_name == "markitdown"
++                or tool_name in _DOCUMENTS_FS_HELPER_TOOLS
++            )
++        if name == "customization":
++            return tool_name in {td.name for td in self._customization_tool_definitions()}
++        return False
++
+     def delete_conversation_message(self, index: int) -> DeleteMessageResult:
+         """Delete an individual message (and dependent tool entries) from active history."""
+         res = delete_message_at(self.conversation, index)
+@@ -522,6 +541,12 @@ class ModeManager:
+             for td in self._get_fs_toolkit().get_tool_definitions():
+                 tool_items.append((td.name, "built-in fs", td.name not in disabled_tools))
+                 seen_tools.add(td.name)
++            # Optional built-in document/presentation/spreadsheet/PDF/OCR tools toggleable on agent mode
++            for td in self._get_doc_toolkit().get_tool_definitions():
++                if td.name not in seen_tools:
++                    is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
++                    tool_items.append((td.name, "built-in doc", is_on))
++                    seen_tools.add(td.name)
+         elif name == "documents":
+             for td in self._get_doc_toolkit().get_tool_definitions():
+                 tool_items.append((td.name, "built-in doc", td.name not in disabled_tools))
+@@ -533,6 +558,17 @@ class ModeManager:
+                 if tname in fs_defs and tname not in seen_tools:
+                     tool_items.append((tname, "built-in fs", tname not in disabled_tools))
+                     seen_tools.add(tname)
++            # Optional built-in tools (fetch, shell, extra fs) toggleable on documents mode
++            for tname in ("fetch", "shell"):
++                if tname not in seen_tools:
++                    is_on = (tname in enabled_builtins) and (tname not in disabled_tools)
++                    tool_items.append((tname, "built-in", is_on))
++                    seen_tools.add(tname)
++            for td in self._get_fs_toolkit().get_tool_definitions():
++                if td.name not in seen_tools:
++                    is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
++                    tool_items.append((td.name, "built-in fs", is_on))
++                    seen_tools.add(td.name)
+         elif name == "customization":
+             for td in self._customization_tool_definitions():
+                 tool_items.append((td.name, "meta-builder", td.name not in disabled_tools))
+@@ -542,7 +578,7 @@ class ModeManager:
+             for tname in sorted(bundle.tools.keys()):
+                 tool_items.append((tname, "custom tool", tname not in disabled_tools))
+                 seen_tools.add(tname)
+-            # Optional built-in tools (markitdown, fetch, shell, filesystem) toggleable without MCP!
++            # Optional built-in tools (markitdown, fetch, shell, filesystem, documents) toggleable without MCP!
+             for tname in ("markitdown", "fetch", "shell"):
+                 if tname not in seen_tools:
+                     is_on = (tname in enabled_builtins) and (tname not in disabled_tools)
+@@ -553,6 +589,11 @@ class ModeManager:
+                     is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
+                     tool_items.append((td.name, "built-in fs", is_on))
+                     seen_tools.add(td.name)
++            for td in self._get_doc_toolkit().get_tool_definitions():
++                if td.name not in seen_tools:
++                    is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
++                    tool_items.append((td.name, "built-in doc", is_on))
++                    seen_tools.add(td.name)
+ 
+         # Active MCP server tools (when inspecting the currently active mode)
+         is_inspecting_active = name == self.active_mode.metadata.name
+@@ -619,10 +660,15 @@ class ModeManager:
+             or f"You are EM Harness running in custom mode '{safe_name}'."
+         )
+         builtins = sorted(set(enabled_builtin_tools or []))
+-        caps = list(allowed_capabilities) if allowed_capabilities is not None else [
+-            "fs:read_workspace",
+-            "fs:list_workspace",
+-        ]
++        if allowed_capabilities is not None:
++            caps = list(allowed_capabilities)
++        else:
++            caps = [
++                "fs:read_workspace",
++                "fs:list_workspace",
++            ]
++            if any(t in self._get_doc_toolkit().tool_names for t in builtins):
++                caps.extend(["doc:inspect", "doc:author"])
+ 
+         mode_dir.mkdir(parents=True, exist_ok=False)
+         metadata = ModeMetadata(
+@@ -1181,6 +1227,11 @@ class ModeManager:
+             _append_if_enabled(SHELL_TOOL_DEFINITION)
+             _append_if_enabled(FETCH_TOOL_DEFINITION)
+             _append_if_enabled(MARKITDOWN_TOOL_DEFINITION)
++            if enabled_builtins:
++                builtin_defs = self._all_builtin_tool_definitions()
++                for tname in sorted(enabled_builtins):
++                    if tname in builtin_defs:
++                        _append_if_enabled(builtin_defs[tname])
+         elif active_name == "documents":
+             for td in self._get_doc_toolkit().get_tool_definitions():
+                 _append_if_enabled(td)
+@@ -1189,6 +1240,11 @@ class ModeManager:
+             for tname in _DOCUMENTS_FS_HELPER_TOOLS:
+                 if tname in fs_defs:
+                     _append_if_enabled(fs_defs[tname])
++            if enabled_builtins:
++                builtin_defs = self._all_builtin_tool_definitions()
++                for tname in sorted(enabled_builtins):
++                    if tname in builtin_defs:
++                        _append_if_enabled(builtin_defs[tname])
+         else:
+             # Custom mode sandboxed Python tools
+             for manifest, _script in self.active_mode.tools.values():
+@@ -1303,12 +1359,15 @@ class ModeManager:
+             return False
+         active_name = self.active_mode.metadata.name
+         if active_name == "agent":
+-            return tool_name not in self._get_doc_toolkit().tool_names
++            if tool_name in self._get_doc_toolkit().tool_names:
++                return tool_name in self.active_mode.metadata.enabled_builtin_tools
++            return True
+         if active_name == "documents":
+             return (
+                 tool_name in self._get_doc_toolkit().tool_names
+                 or tool_name == "markitdown"
+                 or tool_name in _DOCUMENTS_FS_HELPER_TOOLS
++                or tool_name in self.active_mode.metadata.enabled_builtin_tools
+             )
+         return tool_name in self.active_mode.metadata.enabled_builtin_tools
+ 
+@@ -1449,7 +1508,7 @@ class ModeManager:
+         *,
+         tool_timeout_seconds: float = 5.0,
+         tool_max_memory_mb: int = 64,
+-        shell_timeout_seconds: float = 30.0,
++        shell_timeout_seconds: float | None = None,
+         fetch_transport: Any | None = None,
+     ) -> dict[str, Any]:
+         """Execute any tool call asynchronously without blocking the Textual event loop."""
+@@ -1472,7 +1531,6 @@ class ModeManager:
+                     arguments=args,
+                     vault=self.vault,
+                     policy=self.policy,
+-                    default_timeout=shell_timeout_seconds,
+                 )
+             if call.name == "fetch":
+                 return await run_fetch_tool(
+@@ -1499,7 +1557,7 @@ class ModeManager:
+             return await self.mcp_manager.call_tool(
+                 call.name,
+                 args,
+-                timeout=max(shell_timeout_seconds, 30.0),
++                timeout=max(shell_timeout_seconds, 30.0) if shell_timeout_seconds is not None else 30.0,
+             )
+ 
+         return await asyncio.to_thread(
+@@ -1515,7 +1573,7 @@ class ModeManager:
+         provider: LLMProvider,
+         tool_timeout_seconds: float = 5.0,
+         tool_max_memory_mb: int = 64,
+-        shell_timeout_seconds: float = 30.0,
++        shell_timeout_seconds: float | None = None,
+         max_rounds: int = MAX_AGENT_TOOL_ROUNDS,
+         stream: bool = False,
+         approval_policy: ApprovalPolicy | Callable[[], ApprovalPolicy] = "auto_safe",
+diff --git a/src/em_harness/tools/shell.py b/src/em_harness/tools/shell.py
+index 69a16fd..fcd2e6f 100644
+--- a/src/em_harness/tools/shell.py
++++ b/src/em_harness/tools/shell.py
+@@ -22,8 +22,8 @@ SHELL_TOOL_DEFINITION = ToolDefinition(
+     name="shell",
+     description=(
+         "Execute a shell command inside the canonical workspace directory so the agent can run tests, "
+-        "linters, compilers, git checks, and inspect bugs. Supports optional 'cwd' (within workspace) "
+-        "and 'timeout_seconds' (1-300)."
++        "linters, compilers, git checks, and inspect bugs. Supports optional 'cwd' (within workspace). "
++        "Runs without a timeout and can be cancelled anytime via Stop."
+     ),
+     input_schema={
+         "type": "object",
+@@ -33,12 +33,6 @@ SHELL_TOOL_DEFINITION = ToolDefinition(
+                 "type": "string",
+                 "description": "Optional working directory relative to workspace (defaults to workspace root)",
+             },
+-            "timeout_seconds": {
+-                "type": "number",
+-                "minimum": 1,
+-                "maximum": 300,
+-                "description": "Command timeout in seconds (default 30)",
+-            },
+         },
+         "required": ["command"],
+     },
+@@ -113,9 +107,10 @@ async def run_shell_tool(
+     arguments: dict[str, Any],
+     vault: SecretVault,
+     policy: SecurityPolicy | None = None,
+-    default_timeout: float = 30.0,
++    default_timeout: float | None = None,
+ ) -> dict[str, Any]:
+-    """Run a shell command asynchronously inside `${workspace}` with clean Stop cancellation."""
++    """Run a shell command asynchronously inside `${workspace}` without a timeout (cancellable via Stop)."""
++    del default_timeout  # Shell commands run without timeouts; kept only for signature compatibility.
+     command = str(arguments.get("command", "")).strip()
+     if not command:
+         raise ValueError("'command' cannot be empty.")
+@@ -127,12 +122,6 @@ async def run_shell_tool(
+     if not target_cwd.is_dir():
+         raise NotADirectoryError(f"Working directory does not exist: {raw_cwd}")
+ 
+-    raw_timeout = arguments.get("timeout_seconds", default_timeout)
+-    try:
+-        timeout = max(1.0, min(300.0, float(raw_timeout)))
+-    except (TypeError, ValueError) as exc:
+-        raise ValueError("'timeout_seconds' must be a number between 1 and 300.") from exc
+-
+     spawn_kwargs: dict[str, Any] = {
+         "cwd": str(target_cwd),
+         "stdout": asyncio.subprocess.PIPE,
+@@ -162,14 +151,7 @@ async def run_shell_tool(
+                     await asyncio.gather(out_task, err_task, return_exceptions=True)
+                 raise
+ 
+-        (stdout_bytes, out_overflow), (stderr_bytes, err_overflow), _rc = await asyncio.wait_for(
+-            _collect(), timeout=timeout
+-        )
+-    except TimeoutError:
+-        timed_out = True
+-        await _terminate_process(proc)
+-        stdout_bytes = b""
+-        stderr_bytes = f"Command timed out after {timeout:.1f}s.".encode()
++        (stdout_bytes, out_overflow), (stderr_bytes, err_overflow), _rc = await _collect()
+     except asyncio.CancelledError:
+         await _terminate_process(proc)
+         raise
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index f071d10..1b52bc7 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -369,6 +369,7 @@ class EMHarnessApp(App[None]):
+             yield Static(self._format_status_bar(), id="status-bar", markup=False)
+             with Horizontal(id="action-bar"):
+                 yield Button("F2 Settings", id="btn-settings")
++                yield Button("Workspace", id="btn-workspace")
+                 yield Button("F3 Secrets", id="btn-secrets")
+                 yield Button("F4 Modes", id="btn-modes")
+                 yield Button("F5 Chats", id="btn-chats")
+@@ -1033,6 +1034,8 @@ class EMHarnessApp(App[None]):
+         bid = event.button.id
+         if bid == "btn-settings":
+             self.action_open_settings()
++        elif bid == "btn-workspace":
++            self.action_open_workspace()
+         elif bid == "btn-secrets":
+             self.action_open_secrets()
+         elif bid == "btn-modes":
+@@ -1203,6 +1206,34 @@ class EMHarnessApp(App[None]):
+ 
+         self.push_screen(SettingsModal(self.settings, self.workspace, vault=self.vault), callback=_after_save)
+ 
++    def _apply_workspace(self, new_ws: Path) -> None:
++        canon = new_ws.resolve()
++        if canon == self.workspace:
++            self._append_notice(
++                f"[workspace] Already using workspace: {sanitize_terminal_text(str(canon))}",
++                level="info",
++            )
++            return
++        self.workspace = canon
++        self.mode_manager.set_workspace(canon)
++        if self._pending_attachments:
++            self._pending_attachments.clear()
++            self._refresh_attachment_tray()
++        self._append_notice(
++            f"[workspace] Switched workspace to: {sanitize_terminal_text(str(canon))}",
++            level="success",
++        )
++        self._refresh_status_bar()
++
++    def action_open_workspace(self) -> None:
++        from em_harness.tui.modals import WorkspacePickerModal
++
++        def _after_pick(picked: Path | None) -> None:
++            if picked is not None:
++                self._apply_workspace(picked)
++
++        self.push_screen(WorkspacePickerModal(self.workspace), callback=_after_pick)
++
+     def action_open_secrets(self) -> None:
+         from em_harness.tui.modals import SecretsModal
+ 
+@@ -1322,7 +1353,7 @@ class EMHarnessApp(App[None]):
+                         edited=msg.edited,
+                     )
+             elif msg.role == "tool":
+-                tname = sanitize_terminal_text(msg.name or "tool")
++                tname = sanitize_terminal_text(msg.tool_name or "tool")
+                 preview = sanitize_terminal_text(msg.content[:140])
+                 self._append_notice(f"[tool:{tname}] {preview}", level="tool")
+         self._refresh_context_bar()
+@@ -2202,7 +2233,6 @@ class EMHarnessApp(App[None]):
+                 provider=provider,
+                 tool_timeout_seconds=self.settings.tool_timeout_seconds,
+                 tool_max_memory_mb=self.settings.tool_max_memory_mb,
+-                shell_timeout_seconds=self.settings.shell_timeout_seconds,
+                 stream=stream_mode,
+                 approval_policy=lambda: self.settings.approval_policy,
+                 approval_callback=self._request_tool_approval,
+@@ -2366,7 +2396,7 @@ class EMHarnessApp(App[None]):
+         if cmd == "/help":
+             self._append_notice(
+                 "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
+-                "/settings | /provider [list|use <id> [model]] | /model [model_id] | /secrets | /modes | /mode <base|agent|documents|customization|...> | "
++                "/settings | /workspace [path] | /provider [list|use <id> [model]] | /model [model_id] | /secrets | /modes | /mode <base|agent|documents|customization|...> | "
+                 "/attach [path] | /detach [idx|all] | /attachments | /edit <idx> <new text> | /delete <idx> | "
+                 "/chats | /new | /rename <title> | /thinking [on|off|show|hide|low|medium|high] | /compact | "
+                 "/context <tokens> | /review | /history | /rollback <sha> | /unload | /clear | /quit",
+@@ -2422,6 +2452,20 @@ class EMHarnessApp(App[None]):
+             self._refresh_status_bar()
+         elif cmd == "/settings":
+             self.action_open_settings()
++        elif cmd == "/workspace":
++            raw_ws = cmd_line[len(parts[0]) :].strip()
++            if not raw_ws:
++                self.action_open_workspace()
++                return
++            try:
++                from em_harness.security.paths import canonicalize_workspace
++
++                self._apply_workspace(canonicalize_workspace(raw_ws))
++            except Exception as exc:
++                self._append_notice(
++                    f"[workspace] Invalid directory: {sanitize_terminal_text(str(exc))}",
++                    level="error",
++                )
+         elif cmd == "/provider":
+             if len(parts) < 2:
+                 self.action_open_settings()
+diff --git a/src/em_harness/tui/approval_format.py b/src/em_harness/tui/approval_format.py
+index 7498e4f..0e329e0 100644
+--- a/src/em_harness/tui/approval_format.py
++++ b/src/em_harness/tui/approval_format.py
+@@ -251,8 +251,6 @@ def format_tool_approval_markdown(
+         cwd = _clean(args.get("cwd", ""), vault) if args.get("cwd") else "Workspace root (${workspace})"
+         lines.append("### Run Shell Command")
+         lines.append(f"- **Working Directory**: {_inline_code(cwd)}")
+-        if args.get("timeout_seconds") is not None:
+-            lines.append(f"- **Timeout**: {_format_scalar(args['timeout_seconds'], vault)}s")
+         lines.append("")
+         lines.append("**Command:**")
+         preview, omitted = _truncate_preview(cmd)
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index 2056cec..06bfbaa 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -87,6 +87,171 @@ def _clear_select_options(sel: Select[Any]) -> None:
+                 pass
+ 
+ 
++_COMMON_WORKSPACE_DIR_NAMES: tuple[str, ...] = (
++    "Projects",
++    "projects",
++    "workspace",
++    "workspaces",
++    "code",
++    "dev",
++    "repos",
++    "src",
++    "work",
++    "Documents",
++    "Desktop",
++    "Downloads",
++)
++
++
++def _format_workspace_option_label(path: Path, tag: str = "") -> str:
++    """Build a concise, readable label for a candidate workspace directory."""
++    try:
++        home = Path.home().resolve()
++        rel = path.relative_to(home)
++        display = "~" if str(rel) == "." else f"~/{rel}"
++    except Exception:
++        display = str(path)
++    if len(display) > 64:
++        display = "..." + display[-61:]
++    prefix = f"[{tag}] " if tag else ""
++    return sanitize_terminal_text(f"{prefix}{display}")
++
++
++def discover_workspace_options(
++    current_workspace: Path,
++    *,
++    max_options: int = 30,
++) -> list[tuple[str, str]]:
++    """Discover existing directories near the current workspace, CWD, and Home for easy picking."""
++    options: list[tuple[str, str]] = []
++    seen: set[str] = set()
++
++    def _add(candidate: Path, tag: str = "") -> None:
++        if len(options) >= max_options:
++            return
++        try:
++            resolved = candidate.expanduser().resolve()
++            if not resolved.is_dir():
++                return
++        except Exception:
++            return
++        key = str(resolved)
++        if key in seen:
++            return
++        seen.add(key)
++        options.append((_format_workspace_option_label(resolved, tag), key))
++
++    cur = current_workspace.expanduser().resolve()
++    _add(cur, "current")
++    if cur.parent != cur:
++        _add(cur.parent, "parent")
++
++    try:
++        _add(Path.cwd(), "cwd")
++    except Exception:
++        pass
++
++    try:
++        home = Path.home().resolve()
++        _add(home, "home")
++    except Exception:
++        home = None
++
++    # Sibling directories next to current workspace (common for multi-repo folders)
++    try:
++        if cur.parent != cur and cur.parent.is_dir():
++            for child in sorted(cur.parent.iterdir(), key=lambda p: p.name.lower()):
++                if len(options) >= max_options:
++                    break
++                if child.name.startswith("."):
++                    continue
++                if child.is_dir():
++                    _add(child, "sibling")
++    except Exception:
++        pass
++
++    # Common workspace roots under Home
++    if home is not None:
++        for dirname in _COMMON_WORKSPACE_DIR_NAMES:
++            if len(options) >= max_options:
++                break
++            cand = home / dirname
++            if cand.is_dir():
++                _add(cand, "home")
++
++    # Direct subdirectories inside current workspace
++    try:
++        if cur.is_dir():
++            for child in sorted(cur.iterdir(), key=lambda p: p.name.lower()):
++                if len(options) >= max_options:
++                    break
++                if child.name.startswith("."):
++                    continue
++                if child.is_dir():
++                    _add(child, "subdir")
++    except Exception:
++        pass
++
++    return options
++
++
++def list_directory_suggestions(
++    raw_input: str,
++    fallback_dir: Path,
++    *,
++    max_entries: int = 40,
++) -> tuple[Path, list[tuple[str, str]]]:
++    """Return ``(base_dir, [(label, full_path_str), ...])`` matching the user's current input."""
++    text = raw_input.strip()
++    if not text:
++        base_dir = fallback_dir.expanduser().resolve()
++        prefix = ""
++    else:
++        expanded = Path(text).expanduser()
++        if not expanded.is_absolute():
++            expanded = fallback_dir.expanduser().resolve() / expanded
++        try:
++            if expanded.is_dir():
++                base_dir = expanded.resolve()
++                prefix = ""
++            else:
++                parent = expanded.parent
++                if parent.is_dir():
++                    base_dir = parent.resolve()
++                    prefix = expanded.name.lower()
++                else:
++                    base_dir = fallback_dir.expanduser().resolve()
++                    prefix = ""
++        except Exception:
++            base_dir = fallback_dir.expanduser().resolve()
++            prefix = ""
++
++    entries: list[tuple[str, str]] = []
++    if not prefix and base_dir.parent != base_dir:
++        entries.append((f"[..]  {sanitize_terminal_text(str(base_dir.parent))}", str(base_dir.parent)))
++
++    try:
++        children = sorted(base_dir.iterdir(), key=lambda p: (p.name.startswith("."), p.name.lower()))
++        for child in children:
++            if len(entries) >= max_entries:
++                break
++            try:
++                if not child.is_dir():
++                    continue
++            except Exception:
++                continue
++            if prefix and not child.name.lower().startswith(prefix):
++                continue
++            if not prefix and child.name.startswith("."):
++                continue
++            resolved_child = child.resolve()
++            entries.append((f"[dir] {sanitize_terminal_text(child.name)}/", str(resolved_child)))
++    except Exception:
++        pass
++
++    return base_dir, entries
++
++
+ class ModeSwitchModal(ModalScreen[bool]):
+     """Protected modal requiring explicit user approval before switching modes."""
+ 
+@@ -364,6 +529,14 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+         margin-top: 1;
+         align-vertical: middle;
+     }
++    .workspace-input-row {
++        height: auto;
++        align-vertical: middle;
++    }
++    .workspace-input-row Input {
++        width: 1fr;
++        margin-right: 1;
++    }
+     #settings-error {
+         color: #fca5a5;
+         height: auto;
+@@ -563,11 +736,21 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                     allow_blank=False,
+                     id="set-approval-policy",
+                 )
+-                yield Static("Shell Command Timeout (seconds)", classes="field-label")
+-                yield Input(value=str(self._settings.shell_timeout_seconds), id="set-shell-timeout")
+-
+-                yield Static("Workspace Directory (${workspace})", classes="field-label")
+-                yield Input(value=str(self._workspace), id="set-workspace")
++                yield Static("Workspace Directory (${workspace}) — pick below, browse folders, or type a path", classes="field-label")
++                with Horizontal(classes="workspace-input-row"):
++                    yield Input(value=str(self._workspace), id="set-workspace")
++                    yield Button("Browse...", id="btn-browse-workspace", variant="primary")
++                ws_options = discover_workspace_options(self._workspace)
++                ws_values = {val for _lbl, val in ws_options}
++                ws_current = str(self._workspace.resolve())
++                ws_select_kwargs: dict[str, Any] = {
++                    "allow_blank": True,
++                    "prompt": "Quick select an available workspace directory...",
++                    "id": "set-workspace-quick",
++                }
++                if ws_current in ws_values:
++                    ws_select_kwargs["value"] = ws_current
++                yield Select(ws_options, **ws_select_kwargs)
+                 yield Static("Sandbox Timeout (seconds) / Max Memory (MiB)", classes="field-label")
+                 with Horizontal():
+                     yield Input(value=str(self._settings.tool_timeout_seconds), id="set-tool-timeout")
+@@ -923,6 +1106,10 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             info = self._discovered_by_id.get(chosen)
+             if info is not None:
+                 self._apply_discovered_model_to_inputs(info)
++        elif sid == "set-workspace-quick":
++            chosen_ws = str(event.value).strip()
++            if chosen_ws:
++                self.query_one("#set-workspace", Input).value = chosen_ws
+ 
+     def action_cancel_modal(self) -> None:
+         self.dismiss(None)
+@@ -1065,13 +1252,37 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             self._load_profile_into_inputs(prof)
+             return
+ 
++        if bid == "btn-browse-workspace":
++            raw_ws = self.query_one("#set-workspace", Input).value.strip()
++            try:
++                start_dir = canonicalize_workspace(raw_ws) if raw_ws else self._workspace
++            except Exception:
++                start_dir = self._workspace
++
++            def _after_browse(picked: Path | None) -> None:
++                if picked is None:
++                    return
++                picked_str = str(picked.resolve())
++                self.query_one("#set-workspace", Input).value = picked_str
++                try:
++                    sel = self.query_one("#set-workspace-quick", Select)
++                    opts = discover_workspace_options(picked)
++                    with sel.prevent(Select.Changed):
++                        sel.set_options(opts)
++                        if any(val == picked_str for _lbl, val in opts):
++                            sel.value = picked_str
++                except NoMatches:
++                    pass
++
++            self.app.push_screen(WorkspacePickerModal(start_dir), callback=_after_browse)
++            return
++
+         if bid != "save":
+             return
+ 
+         try:
+             active_prof = self._capture_current_profile_from_inputs(strict=True)
+             approval_policy = str(self.query_one("#set-approval-policy", Select).value)
+-            shell_timeout = float(self.query_one("#set-shell-timeout", Input).value.strip())
+             workspace_raw = self.query_one("#set-workspace", Input).value.strip()
+             canon_ws = canonicalize_workspace(workspace_raw)
+             tool_timeout = float(self.query_one("#set-tool-timeout", Input).value.strip())
+@@ -1090,7 +1301,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 model_context_windows=new_windows,
+                 default_mode=self._settings.default_mode,
+                 approval_policy=approval_policy,  # type: ignore[arg-type]
+-                shell_timeout_seconds=shell_timeout,
++                shell_timeout_seconds=None,
+                 tool_timeout_seconds=tool_timeout,
+                 tool_max_memory_mb=tool_mem,
+                 max_scrollback_lines=scrollback,
+@@ -1498,6 +1709,14 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 Static("filesystem  (built-in workspace read/write/search tools)", classes="toggle-label"),
+                 classes="toggle-row",
+             ),
++            Horizontal(
++                Switch(value=False, id="create-tool-documents"),
++                Static(
++                    "documents   (Word, PowerPoint, Excel, PDF & local offline OCR tools)",
++                    classes="toggle-label",
++                ),
++                classes="toggle-row",
++            ),
+         ]
+ 
+     def _build_editor_widgets(self) -> list[Any]:
+@@ -1552,6 +1771,15 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+         if not non_mcp_tools:
+             widgets.append(Static("No built-in or custom tools registered for this mode.", classes="mode-submeta"))
+         else:
++            has_doc_tools = any(src == "built-in doc" for _tn, src, _on in non_mcp_tools)
++            if has_doc_tools:
++                widgets.append(
++                    Horizontal(
++                        Button("+ Enable All Doc Tools", id="btn-enable-all-doc-tools", variant="primary"),
++                        Button("Disable All Doc Tools", id="btn-disable-all-doc-tools", variant="default"),
++                        classes="inline-add-row",
++                    )
++                )
+             for idx, (tool_name, source_tag, is_enabled) in enumerate(non_mcp_tools):
+                 sw_id = f"tool-sw--{idx}"
+                 self._tool_switch_map[sw_id] = (tool_name, source_tag)
+@@ -1884,13 +2112,17 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+ 
+         disabled_tools: list[str] = []
+         enabled_builtins: list[str] = []
+-        is_agent_or_custom_builtin = inv.name in ("agent", "customization")
+         for sw_id, (tool_name, source_tag) in self._tool_switch_map.items():
+             try:
+                 is_on = bool(self.query_one(f"#{sw_id}", Switch).value)
+             except NoMatches:
+                 continue
+-            if not is_agent_or_custom_builtin and source_tag.startswith("built-in"):
++            is_default_builtin = (
++                self._mode_manager.is_default_builtin_tool_for_mode(inv.name, tool_name)
++                if hasattr(self._mode_manager, "is_default_builtin_tool_for_mode")
++                else inv.name in ("agent", "customization")
++            )
++            if source_tag.startswith("built-in") and not is_default_builtin:
+                 if is_on:
+                     enabled_builtins.append(tool_name)
+             else:
+@@ -2040,6 +2272,11 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 enabled_builtins.append("shell")
+             if bool(self.query_one("#create-tool-filesystem", Switch).value):
+                 enabled_builtins.extend(sorted(self._mode_manager._get_fs_toolkit().tool_names))
++            try:
++                if bool(self.query_one("#create-tool-documents", Switch).value):
++                    enabled_builtins.extend(sorted(self._mode_manager._get_doc_toolkit().tool_names))
++            except NoMatches:
++                pass
+             try:
+                 created = self._mode_manager.create_mode(
+                     name,
+@@ -2077,6 +2314,22 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 self._set_status(f"Cannot delete '{target}': {exc}")
+             return
+ 
++        if bid in ("btn-enable-all-doc-tools", "btn-disable-all-doc-tools"):
++            target_state = bid == "btn-enable-all-doc-tools"
++            toggled = 0
++            for sw_id, (_tname, src) in self._tool_switch_map.items():
++                if src == "built-in doc":
++                    try:
++                        self.query_one(f"#{sw_id}", Switch).value = target_state
++                        toggled += 1
++                    except NoMatches:
++                        continue
++            action_word = "Enabled" if target_state else "Disabled"
++            self._set_status(
++                f"{action_word} all {toggled} built-in document tool(s) — click Save Mode to apply."
++            )
++            return
++
+         if bid == "btn-save-mode":
+             try:
+                 self._save_current_editor()
+@@ -2859,8 +3112,12 @@ class AttachFileModal(ModalScreen[str | None]):
+         self._candidate_files = self._discover_workspace_files()
+ 
+     def _discover_workspace_files(self) -> list[str]:
+-        from em_harness.attachments import SUPPORTED_ATTACHMENT_EXTENSIONS
++        from em_harness.attachments import (
++            SUPPORTED_ATTACHMENT_EXTENSIONS,
++            is_supported_attachment_path,
++        )
+ 
++        _ = SUPPORTED_ATTACHMENT_EXTENSIONS
+         skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".pytest_cache"}
+         found: list[str] = []
+         try:
+@@ -2869,7 +3126,7 @@ class AttachFileModal(ModalScreen[str | None]):
+                     break
+                 if any(part in skip_dirs for part in item.parts):
+                     continue
+-                if item.is_file() and item.suffix.lower() in SUPPORTED_ATTACHMENT_EXTENSIONS:
++                if item.is_file() and is_supported_attachment_path(item):
+                     try:
+                         rel = str(item.relative_to(self._workspace))
+                     except ValueError:
+@@ -2924,3 +3181,203 @@ class AttachFileModal(ModalScreen[str | None]):
+             self.dismiss(val or None)
+         else:
+             self.dismiss(None)
++
++
++
++class WorkspacePickerModal(ModalScreen[Path | None]):
++    """Interactive workspace directory picker with quick locations, live folder browsing, and path suggestions."""
++
++    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
++
++    DEFAULT_CSS = """
++    WorkspacePickerModal {
++        align: center middle;
++        background: rgba(8, 13, 25, 0.88);
++    }
++    #ws-dialog {
++        width: 92;
++        max-width: 94%;
++        height: auto;
++        max-height: 88%;
++        background: #0f172a;
++        border: heavy #38bdf8;
++        padding: 1 2;
++    }
++    #ws-title {
++        color: #f8fafc;
++        text-style: bold;
++        margin-bottom: 0;
++    }
++    #ws-hint {
++        color: #94a3b8;
++        margin-bottom: 1;
++    }
++    #ws-quick-row {
++        height: auto;
++        margin-bottom: 1;
++        align-vertical: middle;
++    }
++    #ws-quick-row Button {
++        margin-right: 1;
++    }
++    #ws-quick-select {
++        margin-bottom: 1;
++    }
++    #ws-path-input {
++        margin-bottom: 1;
++    }
++    #ws-browsing-label {
++        color: #7dd3fc;
++        margin-bottom: 0;
++    }
++    #ws-dir-list {
++        height: 12;
++        border: round #1e293b;
++        background: #090e1a;
++        margin-bottom: 1;
++    }
++    #ws-error {
++        color: #fca5a5;
++        height: auto;
++        margin-bottom: 1;
++    }
++    #ws-actions {
++        height: auto;
++        align-horizontal: right;
++    }
++    #ws-actions Button {
++        margin-left: 1;
++    }
++    """
++
++    def __init__(self, current_workspace: Path) -> None:
++        super().__init__()
++        self._current_workspace = current_workspace.expanduser().resolve()
++        self._quick_options = discover_workspace_options(self._current_workspace)
++        self._browsing_dir, self._dir_entries = list_directory_suggestions(
++            str(self._current_workspace),
++            self._current_workspace,
++        )
++        self._syncing = False
++
++    def compose(self) -> ComposeResult:
++        with Vertical(id="ws-dialog"):
++            yield Static("Select Workspace Directory (${workspace})", id="ws-title", markup=False)
++            yield Static(
++                "Choose a quick location, browse subdirectories below, or type a path to filter available folders.",
++                id="ws-hint",
++                markup=False,
++            )
++            with Horizontal(id="ws-quick-row"):
++                yield Button("Up (..)", id="btn-ws-up")
++                yield Button("Home (~)", id="btn-ws-home")
++                yield Button("Current (cwd)", id="btn-ws-cwd")
++            ws_values = {val for _lbl, val in self._quick_options}
++            cur_str = str(self._current_workspace)
++            quick_kwargs: dict[str, Any] = {
++                "allow_blank": True,
++                "prompt": "Jump to an available workspace location...",
++                "id": "ws-quick-select",
++            }
++            if cur_str in ws_values:
++                quick_kwargs["value"] = cur_str
++            yield Select(self._quick_options, **quick_kwargs)
++            yield Input(
++                value=cur_str,
++                placeholder="Type or paste a directory path (shows matching folders below)",
++                id="ws-path-input",
++            )
++            yield Static(
++                f"Available directories in {sanitize_terminal_text(str(self._browsing_dir))}:",
++                id="ws-browsing-label",
++                markup=False,
++            )
++            with ListView(id="ws-dir-list"):
++                for label, _path_str in self._dir_entries:
++                    yield ListItem(Static(label, markup=False))
++            yield Static("", id="ws-error", markup=False)
++            with Horizontal(id="ws-actions"):
++                yield Button("Cancel", id="btn-ws-cancel")
++                yield Button("Select Workspace", id="btn-ws-select", variant="success")
++
++    def on_mount(self) -> None:
++        try:
++            self.query_one("#ws-path-input", Input).focus()
++        except Exception:
++            pass
++
++    def action_cancel(self) -> None:
++        self.dismiss(None)
++
++    async def _refresh_directory_list(self, raw_path: str) -> None:
++        base_dir, entries = list_directory_suggestions(raw_path, self._current_workspace)
++        self._browsing_dir = base_dir
++        self._dir_entries = entries
++        try:
++            self.query_one("#ws-browsing-label", Static).update(
++                f"Available directories in {sanitize_terminal_text(str(base_dir))}:"
++            )
++            lv = self.query_one("#ws-dir-list", ListView)
++            await lv.clear()
++            for label, _path_str in entries:
++                await lv.append(ListItem(Static(label, markup=False)))
++        except NoMatches:
++            pass
++
++    async def _set_input_path(self, target_path: str) -> None:
++        self._syncing = True
++        try:
++            self.query_one("#ws-path-input", Input).value = target_path
++            self.query_one("#ws-error", Static).update("")
++        except NoMatches:
++            pass
++        finally:
++            self._syncing = False
++        await self._refresh_directory_list(target_path)
++
++    def _confirm_current_path(self) -> None:
++        raw = self.query_one("#ws-path-input", Input).value.strip()
++        try:
++            canon = canonicalize_workspace(raw)
++        except Exception as exc:
++            self.query_one("#ws-error", Static).update(
++                f"Invalid workspace directory: {sanitize_terminal_text(str(exc))}"
++            )
++            return
++        self.dismiss(canon)
++
++    async def on_input_changed(self, event: Any) -> None:
++        if self._syncing:
++            return
++        if getattr(event, "input", None) is not None and event.input.id == "ws-path-input":
++            self.query_one("#ws-error", Static).update("")
++            await self._refresh_directory_list(event.value)
++
++    def on_input_submitted(self, event: Any) -> None:
++        if getattr(event, "input", None) is not None and event.input.id == "ws-path-input":
++            self._confirm_current_path()
++
++    async def on_select_changed(self, event: Select.Changed) -> None:
++        if event.select.id != "ws-quick-select" or _is_blank_select_value(event.value):
++            return
++        await self._set_input_path(str(event.value))
++
++    async def on_list_view_selected(self, event: ListView.Selected) -> None:
++        idx = event.list_view.index
++        if idx is not None and 0 <= idx < len(self._dir_entries):
++            _label, path_str = self._dir_entries[idx]
++            await self._set_input_path(path_str)
++
++    async def on_button_pressed(self, event: Button.Pressed) -> None:
++        bid = event.button.id or ""
++        if bid == "btn-ws-cancel":
++            self.dismiss(None)
++        elif bid == "btn-ws-select":
++            self._confirm_current_path()
++        elif bid == "btn-ws-up":
++            cur = self._browsing_dir
++            await self._set_input_path(str(cur.parent if cur.parent != cur else cur))
++        elif bid == "btn-ws-home":
++            await self._set_input_path(str(Path.home().resolve()))
++        elif bid == "btn-ws-cwd":
++            await self._set_input_path(str(Path.cwd().resolve()))
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 6457187..4723c9b 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.2.1"
++    assert __version__ == "0.2.2"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.2.1"' in pyproject_text
++    assert 'version = "0.2.2"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.2.1" in app._format_status_bar()
++        assert "v0.2.2" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
+index 00d6480..ff82e55 100644
+--- a/tests/test_upgrade_conversation_editing.py
++++ b/tests/test_upgrade_conversation_editing.py
+@@ -278,11 +278,11 @@ def test_release_version_bumped_to_v021() -> None:
+     from em_harness import __version__
+ 
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.2.1"
+-    assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.2.2"
++    assert 'version = "0.2.2"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.1 Highlights" in readme
+-    assert "v0.2.1" in readme
++    assert "v0.2.2" in readme
+ 
+ 
+ def test_detached_clipboard_textarea_and_input_tolerate_cleared_component_styles() -> None:
+diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
+index a1594c5..9661029 100644
+--- a/tests/test_v0110_audit_fixes.py
++++ b/tests/test_v0110_audit_fixes.py
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.2.1"
++    assert __version__ == "0.2.2"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.2.2"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+index 96c9e85..0ffc3b7 100644
+--- a/tests/test_v0111_ux_models_titles_errors.py
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
+ 
+ 
+ def test_v0111_version_metadata() -> None:
+-    assert __version__ == "0.2.1"
++    assert __version__ == "0.2.2"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.2.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.2.2"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.1.11 Highlights" in readme
+     assert "v0.1.11" in readme
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index ebc6215..730cf50 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.2.1"
++    assert __version__ == "0.2.2"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.2.1"' in pyproject_text
++    assert 'version = "0.2.2"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index 25dbd1e..b406585 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.2.1"
++    assert __version__ == "0.2.2"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.2.1"' in pyproject_text
++    assert 'version = "0.2.2"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index d0f97f3..84f634b 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.2.1"
++    assert __version__ == "0.2.2"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.2.1"' in pyproject_text
++    assert 'version = "0.2.2"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index 5be9364..6111a36 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.2.1"
++    assert __version__ == "0.2.2"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.2.1"' in pyproject_text
++    assert 'version = "0.2.2"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -369,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.2.1" in ver_proc.stdout
++    assert "0.2.2" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index 5740246..4f21bd0 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.2.1"
++    assert __version__ == "0.2.2"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.2.1"' in pyproject_text
++    assert 'version = "0.2.2"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index d1b1c8b..8c111e9 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,15 +215,15 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.2.1"
++    assert __version__ == "0.2.2"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.2.1"' in pyproject_text
++    assert 'version = "0.2.2"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+-    assert "v0.2.1" in readme_text
++    assert "v0.2.2" in readme_text
+     assert parse_mcp_cli_args("-y @modelcontextprotocol/server-memory") == [
+         "-y",
+         "@modelcontextprotocol/server-memory",
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index 9c6afb2..eda5ed1 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,9 +151,9 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.2.1"
+-    assert 'version = "0.2.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert "v0.2.1" in (root / "README.md").read_text(encoding="utf-8")
++    assert __version__ == "0.2.2"
++    assert 'version = "0.2.2"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert "v0.2.2" in (root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
+new file mode 100644
+index 0000000..f6fc343
+--- /dev/null
++++ b/tests/test_v022_fixes_and_features.py
+@@ -0,0 +1,326 @@
++"""Regression & feature tests for EM Harness v0.2.2.
++
++Covers:
++  1. SUPPORTED_ATTACHMENT_EXTENSIONS export & AttachFileModal file discovery (no ImportError).
++  2. Opening previous chat sessions containing tool messages (msg.tool_name, no AttributeError).
++  3. Easy workspace directory selection (discover_workspace_options, list_directory_suggestions,
++     WorkspacePickerModal, SettingsModal quick-select/browse, and /workspace slash command).
++  4. Built-in document tools addable to existing agents (agent/base/custom) and selectable when
++     creating new custom agents.
++  5. Unbounded shell execution without timeouts while preserving Stop cancellation & legacy config loading.
++  6. Release version v0.2.2 consistency.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from pathlib import Path
++import sys
++
++import pytest
++from textual.widgets import Button, Input, Select, Switch
++
++from em_harness import __version__
++from em_harness.attachments import (
++    IMAGE_EXTENSIONS,
++    OFFICE_EXTENSIONS,
++    SUPPORTED_ATTACHMENT_EXTENSIONS,
++    TEXT_EXTENSIONS,
++    classify_attachment,
++    is_supported_attachment_path,
++)
++from em_harness.config import HarnessSettings
++from em_harness.llm.base import Message, ToolCall
++from em_harness.modes.manager import ModeManager
++from em_harness.security.secrets import SecretVault
++from em_harness.tools.documents import ALL_DOCUMENT_TOOLS
++from em_harness.tools.shell import SHELL_TOOL_DEFINITION, run_shell_tool
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.modals import (
++    AttachFileModal,
++    ModePickerModal,
++    SettingsModal,
++    WorkspacePickerModal,
++    discover_workspace_options,
++    list_directory_suggestions,
++)
++from em_harness.versioning.git_store import DulwichConfigStore
++
++
++def test_release_version_bumped_to_v022() -> None:
++    repo_root = Path(__file__).resolve().parent.parent
++    assert __version__ == "0.2.2"
++    assert 'version = "0.2.2"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    readme = (repo_root / "README.md").read_text(encoding="utf-8")
++    assert "### v0.2.2 Highlights" in readme
++    assert "v0.2.2" in readme
++
++
++def test_supported_attachment_extensions_and_attach_modal_discovery(tmp_path: Path) -> None:
++    expected = set(IMAGE_EXTENSIONS) | set(TEXT_EXTENSIONS) | set(OFFICE_EXTENSIONS)
++    assert set(SUPPORTED_ATTACHMENT_EXTENSIONS) == expected
++
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    (ws / "notes.md").write_text("# Notes\n", encoding="utf-8")
++    (ws / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\n")
++    (ws / ".env.example").write_text("KEY=value\n", encoding="utf-8")
++    (ws / "binary.exe").write_bytes(b"MZ")
++
++    assert is_supported_attachment_path(ws / "notes.md") is True
++    assert is_supported_attachment_path(ws / ".env.example") is True
++    assert is_supported_attachment_path(ws / "binary.exe") is False
++    assert classify_attachment(ws / ".env.example") == ("text/plain", "text")
++
++    modal = AttachFileModal(ws)
++    assert "notes.md" in modal._candidate_files
++    assert "diagram.png" in modal._candidate_files
++    assert ".env.example" in modal._candidate_files
++    assert "binary.exe" not in modal._candidate_files
++
++
++@pytest.mark.asyncio
++async def test_open_previous_chat_with_tool_messages_succeeds(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    sid = app.history_store.create_session(mode="agent").session_id
++    app.history_store.append_message(
++        sid,
++        Message(id="u1", role="user", content="Run workspace check"),
++        mode="agent",
++    )
++    app.history_store.append_message(
++        sid,
++        Message(
++            id="t1",
++            role="tool",
++            tool_call_id="tc_1",
++            tool_name="shell",
++            content='{"exit_code": 0, "stdout": "ok"}',
++        ),
++        mode="agent",
++    )
++    app.history_store.append_message(
++        sid,
++        Message(id="a1", role="assistant", content="All checks passed."),
++        mode="agent",
++    )
++
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++        app._load_chat_session(sid)
++        await pilot.pause()
++
++        assert app.active_session_id == sid
++        assert len(app.mode_manager.conversation) == 3
++        assert app.mode_manager.conversation[1].tool_name == "shell"
++
++
++def test_workspace_option_discovery_and_live_directory_suggestions(tmp_path: Path) -> None:
++    parent = tmp_path / "projects"
++    alpha = parent / "alpha"
++    beta = parent / "beta-app"
++    sub = alpha / "packages"
++    for d in (alpha, beta, sub):
++        d.mkdir(parents=True)
++
++    options = discover_workspace_options(alpha)
++    paths = [val for _label, val in options]
++    assert str(alpha.resolve()) in paths
++    assert str(parent.resolve()) in paths
++    assert str(beta.resolve()) in paths
++    assert str(sub.resolve()) in paths
++
++    # Exact directory lists parent + visible subdirs
++    base_dir, entries = list_directory_suggestions(str(parent), alpha)
++    assert base_dir == parent.resolve()
++    entry_paths = [val for _lbl, val in entries]
++    assert str(alpha.resolve()) in entry_paths
++    assert str(beta.resolve()) in entry_paths
++
++    # Partial prefix filters available matching subdirectories
++    prefix_base, filtered = list_directory_suggestions(str(parent / "be"), alpha)
++    assert prefix_base == parent.resolve()
++    assert [val for _lbl, val in filtered] == [str(beta.resolve())]
++
++
++@pytest.mark.asyncio
++async def test_tui_workspace_picker_settings_and_slash_command(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    ws1 = tmp_path / "ws_one"
++    ws2 = tmp_path / "ws_two"
++    ws1.mkdir()
++    ws2.mkdir()
++
++    app = EMHarnessApp(workspace=ws1, harness_home=harness_home)
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++
++        # 1. Open WorkspacePickerModal directly via top-bar button
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++        app.screen.query_one("#ws-path-input", Input).value = str(ws2)
++        await pilot.click("#btn-ws-select")
++        await pilot.pause()
++        assert app.workspace == ws2.resolve()
++        assert app.mode_manager.workspace == ws2.resolve()
++
++        # 2. Switch back via /workspace <path>
++        await app._handle_slash_command(f"/workspace {ws1}")
++        await pilot.pause()
++        assert app.workspace == ws1.resolve()
++
++        # 3. SettingsModal exposes quick workspace selector + Browse button and NO shell timeout input
++        await pilot.click("#btn-settings")
++        await pilot.pause()
++        assert isinstance(app.screen, SettingsModal)
++        assert len(app.screen.query("#set-shell-timeout")) == 0
++        assert app.screen.query_one("#btn-browse-workspace", Button) is not None
++        quick = app.screen.query_one("#set-workspace-quick", Select)
++        assert quick is not None
++        await pilot.click("#cancel")
++        await pilot.pause()
++
++
++@pytest.mark.asyncio
++async def test_doc_tools_can_be_added_to_agent_and_new_custom_modes(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++    (workspace / "brief.txt").write_text("Quarterly summary text.", encoding="utf-8")
++
++    vault = SecretVault(fallback_path=tmp_path / "vault.json", use_keyring=False)
++    store = DulwichConfigStore(harness_home)
++    manager = ModeManager(
++        harness_home=harness_home, workspace=workspace, vault=vault, git_store=store
++    )
++
++    # 1. Agent mode inventory exposes built-in doc tools (OFF by default) and allows enabling them
++    agent_inv = manager.get_mode_inventory("agent")
++    agent_doc_entries = {t: on for t, src, on in agent_inv.tools if src == "built-in doc"}
++    assert "inspect_document" in agent_doc_entries
++    assert "create_docx" in agent_doc_entries
++    assert agent_doc_entries["inspect_document"] is False
++
++    manager.update_mode_config("agent", enabled_builtin_tools=["inspect_document", "create_docx"])
++    await manager.switch_mode("agent", user_approved=True)
++    agent_tool_names = {td.name for td in manager.get_available_tools()}
++    assert "inspect_document" in agent_tool_names
++    assert "create_docx" in agent_tool_names
++    assert "shell" in agent_tool_names
++
++    # Executing an enabled doc tool inside agent mode succeeds
++    inspect_res = await manager.execute_tool_call_async(
++        ToolCall(id="tc_doc1", name="inspect_document", arguments={"path": "brief.txt"})
++    )
++    assert inspect_res["path"] == "brief.txt"
++
++    # 2. Creating a new custom agent with doc tools enabled works and executes doc tools
++    created = manager.create_mode(
++        "doc-coder",
++        description="Coding agent with document tools",
++        system_prompt="You build software and generate reports.",
++        enabled_builtin_tools=sorted(ALL_DOCUMENT_TOOLS),
++    )
++    assert "doc:inspect" in created.metadata.allowed_capabilities
++    assert "doc:author" in created.metadata.allowed_capabilities
++    await manager.switch_mode("doc-coder", user_approved=True)
++    custom_tools = {td.name for td in manager.get_available_tools()}
++    assert ALL_DOCUMENT_TOOLS.issubset(custom_tools)
++
++    custom_res = await manager.execute_tool_call_async(
++        ToolCall(id="tc_doc2", name="inspect_document", arguments={"path": "brief.txt"})
++    )
++    assert custom_res["path"] == "brief.txt"
++
++
++@pytest.mark.asyncio
++async def test_tui_modes_modal_create_and_bulk_enable_doc_tools(tmp_path: Path) -> None:
++    harness_home = tmp_path / ".em-harness"
++    workspace = tmp_path / "ws"
++    workspace.mkdir()
++
++    app = EMHarnessApp(workspace=workspace, harness_home=harness_home)
++    async with app.run_test(size=(145, 44)) as pilot:
++        await pilot.pause()
++        await pilot.click("#btn-modes")
++        await pilot.pause()
++        assert isinstance(app.screen, ModePickerModal)
++
++        # 1. Create a new custom agent with the built-in documents switch toggled ON
++        await pilot.click("#btn-create-mode")
++        await pilot.pause()
++        app.screen.query_one("#create-mode-name", Input).value = "report-agent"
++        app.screen.query_one("#create-mode-desc", Input).value = "Agent with doc tools"
++        sw = app.screen.query_one("#create-tool-documents", Switch)
++        sw.scroll_visible(animate=False)
++        sw.value = True
++        await pilot.click("#btn-confirm-create")
++        await pilot.pause()
++
++        loaded = app.mode_manager.load_mode("report-agent")
++        assert ALL_DOCUMENT_TOOLS.issubset(set(loaded.metadata.enabled_builtin_tools))
++
++        # 2. Switch editor to built-in 'agent' mode and bulk-enable all doc tools in one click
++        await pilot.click("#select-mode--agent")
++        await pilot.pause()
++        app.screen.query_one("#btn-enable-all-doc-tools", Button).scroll_visible(animate=False)
++        await pilot.pause()
++        await pilot.click("#btn-enable-all-doc-tools")
++        await pilot.pause()
++        await pilot.click("#btn-save-mode")
++        await pilot.pause()
++
++        agent_bundle = app.mode_manager.load_mode("agent")
++        assert ALL_DOCUMENT_TOOLS.issubset(set(agent_bundle.metadata.enabled_builtin_tools))
++        assert "shell" not in agent_bundle.metadata.disabled_tools
++
++        await pilot.click("#close")
++        await pilot.pause()
++
++
++@pytest.mark.asyncio
++async def test_shell_tool_has_no_timeout_and_legacy_settings_still_validate(tmp_path: Path) -> None:
++    # Tool schema has no timeout_seconds field
++    assert "timeout_seconds" not in SHELL_TOOL_DEFINITION.input_schema["properties"]
++
++    # Legacy settings.json containing shell_timeout_seconds still parses cleanly
++    legacy = HarnessSettings.model_validate({"shell_timeout_seconds": 30.0})
++    assert legacy.shell_timeout_seconds == 30.0
++    fresh = HarnessSettings()
++    assert fresh.shell_timeout_seconds is None
++
++    # Running a command longer than a tiny legacy timeout_seconds value does NOT time out
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    vault = SecretVault(fallback_path=tmp_path / "vault.json", use_keyring=False)
++    py = f'"{sys.executable}"'
++    res = await run_shell_tool(
++        workspace=ws,
++        arguments={
++            "command": f"{py} -c \"import time; time.sleep(0.25); print('finished')\"",
++            "timeout_seconds": 0.05,
++        },
++        vault=vault,
++        default_timeout=0.05,
++    )
++    assert res["exit_code"] == 0
++    assert res["timed_out"] is False
++    assert "finished" in res["stdout"]
++
++    # Cancellation via Stop still terminates long-running commands cleanly
++    task = asyncio.create_task(
++        run_shell_tool(
++            workspace=ws,
++            arguments={"command": f"{py} -c \"import time; time.sleep(30)\""},
++            vault=vault,
++        )
++    )
++    await asyncio.sleep(0.1)
++    task.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await task
