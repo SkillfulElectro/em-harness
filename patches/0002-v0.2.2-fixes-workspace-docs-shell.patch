@@ -525,10 +525,10 @@ index 7498e4f..0e329e0 100644
          lines.append("**Command:**")
          preview, omitted = _truncate_preview(cmd)
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index 2056cec..06bfbaa 100644
+index 2056cec..c576dee 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
-@@ -87,6 +87,171 @@ def _clear_select_options(sel: Select[Any]) -> None:
+@@ -87,6 +87,179 @@ def _clear_select_options(sel: Select[Any]) -> None:
                  pass
  
  
@@ -560,6 +560,14 @@ index 2056cec..06bfbaa 100644
 +        display = "..." + display[-61:]
 +    prefix = f"[{tag}] " if tag else ""
 +    return sanitize_terminal_text(f"{prefix}{display}")
++
++
++def _format_browsing_label(path: Path) -> str:
++    """Format the browsing directory header so it stays on a single line across OS temp paths."""
++    display = sanitize_terminal_text(str(path))
++    if len(display) > 54:
++        display = "..." + display[-51:]
++    return f"Available directories in {display}:"
 +
 +
 +def discover_workspace_options(
@@ -700,7 +708,7 @@ index 2056cec..06bfbaa 100644
  class ModeSwitchModal(ModalScreen[bool]):
      """Protected modal requiring explicit user approval before switching modes."""
  
-@@ -364,6 +529,14 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -364,6 +537,14 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
          margin-top: 1;
          align-vertical: middle;
      }
@@ -715,7 +723,15 @@ index 2056cec..06bfbaa 100644
      #settings-error {
          color: #fca5a5;
          height: auto;
-@@ -563,11 +736,21 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -393,6 +574,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+         ]
+         self._selected_profile_id: str = self._settings.get_active_provider().id
+         self._syncing_fields: bool = False
++        self._last_quick_workspace: str | None = None
+         self._discovered_models: list[DiscoveredModel] = []
+         self._discovered_by_id: dict[str, DiscoveredModel] = {}
+         self._fetch_models_task: asyncio.Task[None] | None = None
+@@ -563,11 +745,22 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                      allow_blank=False,
                      id="set-approval-policy",
                  )
@@ -738,22 +754,39 @@ index 2056cec..06bfbaa 100644
 +                }
 +                if ws_current in ws_values:
 +                    ws_select_kwargs["value"] = ws_current
++                    self._last_quick_workspace = ws_current
 +                yield Select(ws_options, **ws_select_kwargs)
                  yield Static("Sandbox Timeout (seconds) / Max Memory (MiB)", classes="field-label")
                  with Horizontal():
                      yield Input(value=str(self._settings.tool_timeout_seconds), id="set-tool-timeout")
-@@ -923,6 +1106,10 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -923,6 +1116,11 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
              info = self._discovered_by_id.get(chosen)
              if info is not None:
                  self._apply_discovered_model_to_inputs(info)
 +        elif sid == "set-workspace-quick":
 +            chosen_ws = str(event.value).strip()
-+            if chosen_ws:
++            if chosen_ws and chosen_ws != self._last_quick_workspace:
++                self._last_quick_workspace = chosen_ws
 +                self.query_one("#set-workspace", Input).value = chosen_ws
  
      def action_cancel_modal(self) -> None:
          self.dismiss(None)
-@@ -1065,13 +1252,37 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -930,8 +1128,12 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+     def on_input_changed(self, event: Any) -> None:
+         if self._syncing_fields:
+             return
+-        if getattr(event, "input", None) is not None and event.input.id in ("set-model", "set-context-window"):
+-            self._refresh_max_tokens_placeholder()
++        inp = getattr(event, "input", None)
++        if inp is not None:
++            if inp.id in ("set-model", "set-context-window"):
++                self._refresh_max_tokens_placeholder()
++            elif inp.id == "set-workspace":
++                self._last_quick_workspace = None
+ 
+     def on_button_pressed(self, event: Button.Pressed) -> None:
+         bid = event.button.id
+@@ -1065,13 +1267,40 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
              self._load_profile_into_inputs(prof)
              return
  
@@ -776,6 +809,9 @@ index 2056cec..06bfbaa 100644
 +                        sel.set_options(opts)
 +                        if any(val == picked_str for _lbl, val in opts):
 +                            sel.value = picked_str
++                            self._last_quick_workspace = picked_str
++                        else:
++                            self._last_quick_workspace = None
 +                except NoMatches:
 +                    pass
 +
@@ -792,7 +828,7 @@ index 2056cec..06bfbaa 100644
              workspace_raw = self.query_one("#set-workspace", Input).value.strip()
              canon_ws = canonicalize_workspace(workspace_raw)
              tool_timeout = float(self.query_one("#set-tool-timeout", Input).value.strip())
-@@ -1090,7 +1301,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+@@ -1090,7 +1319,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                  model_context_windows=new_windows,
                  default_mode=self._settings.default_mode,
                  approval_policy=approval_policy,  # type: ignore[arg-type]
@@ -801,7 +837,7 @@ index 2056cec..06bfbaa 100644
                  tool_timeout_seconds=tool_timeout,
                  tool_max_memory_mb=tool_mem,
                  max_scrollback_lines=scrollback,
-@@ -1498,6 +1709,14 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -1498,6 +1727,14 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
                  Static("filesystem  (built-in workspace read/write/search tools)", classes="toggle-label"),
                  classes="toggle-row",
              ),
@@ -816,7 +852,7 @@ index 2056cec..06bfbaa 100644
          ]
  
      def _build_editor_widgets(self) -> list[Any]:
-@@ -1552,6 +1771,15 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -1552,6 +1789,15 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
          if not non_mcp_tools:
              widgets.append(Static("No built-in or custom tools registered for this mode.", classes="mode-submeta"))
          else:
@@ -832,7 +868,7 @@ index 2056cec..06bfbaa 100644
              for idx, (tool_name, source_tag, is_enabled) in enumerate(non_mcp_tools):
                  sw_id = f"tool-sw--{idx}"
                  self._tool_switch_map[sw_id] = (tool_name, source_tag)
-@@ -1884,13 +2112,17 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -1884,13 +2130,17 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
  
          disabled_tools: list[str] = []
          enabled_builtins: list[str] = []
@@ -852,7 +888,7 @@ index 2056cec..06bfbaa 100644
                  if is_on:
                      enabled_builtins.append(tool_name)
              else:
-@@ -2040,6 +2272,11 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -2040,6 +2290,11 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
                  enabled_builtins.append("shell")
              if bool(self.query_one("#create-tool-filesystem", Switch).value):
                  enabled_builtins.extend(sorted(self._mode_manager._get_fs_toolkit().tool_names))
@@ -864,7 +900,7 @@ index 2056cec..06bfbaa 100644
              try:
                  created = self._mode_manager.create_mode(
                      name,
-@@ -2077,6 +2314,22 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -2077,6 +2332,22 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
                  self._set_status(f"Cannot delete '{target}': {exc}")
              return
  
@@ -887,7 +923,7 @@ index 2056cec..06bfbaa 100644
          if bid == "btn-save-mode":
              try:
                  self._save_current_editor()
-@@ -2859,8 +3112,12 @@ class AttachFileModal(ModalScreen[str | None]):
+@@ -2859,8 +3130,12 @@ class AttachFileModal(ModalScreen[str | None]):
          self._candidate_files = self._discover_workspace_files()
  
      def _discover_workspace_files(self) -> list[str]:
@@ -901,7 +937,7 @@ index 2056cec..06bfbaa 100644
          skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".pytest_cache"}
          found: list[str] = []
          try:
-@@ -2869,7 +3126,7 @@ class AttachFileModal(ModalScreen[str | None]):
+@@ -2869,7 +3144,7 @@ class AttachFileModal(ModalScreen[str | None]):
                      break
                  if any(part in skip_dirs for part in item.parts):
                      continue
@@ -910,7 +946,7 @@ index 2056cec..06bfbaa 100644
                      try:
                          rel = str(item.relative_to(self._workspace))
                      except ValueError:
-@@ -2924,3 +3181,203 @@ class AttachFileModal(ModalScreen[str | None]):
+@@ -2924,3 +3199,219 @@ class AttachFileModal(ModalScreen[str | None]):
              self.dismiss(val or None)
          else:
              self.dismiss(None)
@@ -930,8 +966,9 @@ index 2056cec..06bfbaa 100644
 +    #ws-dialog {
 +        width: 92;
 +        max-width: 94%;
-+        height: auto;
-+        max-height: 88%;
++        height: 88%;
++        min-height: 24;
++        max-height: 40;
 +        background: #0f172a;
 +        border: heavy #38bdf8;
 +        padding: 1 2;
@@ -964,18 +1001,20 @@ index 2056cec..06bfbaa 100644
 +        margin-bottom: 0;
 +    }
 +    #ws-dir-list {
-+        height: 12;
++        height: 1fr;
++        min-height: 4;
 +        border: round #1e293b;
 +        background: #090e1a;
-+        margin-bottom: 1;
++        margin-bottom: 0;
 +    }
 +    #ws-error {
 +        color: #fca5a5;
 +        height: auto;
-+        margin-bottom: 1;
++        margin-bottom: 0;
 +    }
 +    #ws-actions {
 +        height: auto;
++        margin-top: 1;
 +        align-horizontal: right;
 +    }
 +    #ws-actions Button {
@@ -992,12 +1031,13 @@ index 2056cec..06bfbaa 100644
 +            self._current_workspace,
 +        )
 +        self._syncing = False
++        self._last_quick_value: str | None = None
 +
 +    def compose(self) -> ComposeResult:
 +        with Vertical(id="ws-dialog"):
 +            yield Static("Select Workspace Directory (${workspace})", id="ws-title", markup=False)
 +            yield Static(
-+                "Choose a quick location, browse subdirectories below, or type a path to filter available folders.",
++                "Pick a quick location, click a folder below, or type a path.",
 +                id="ws-hint",
 +                markup=False,
 +            )
@@ -1014,6 +1054,7 @@ index 2056cec..06bfbaa 100644
 +            }
 +            if cur_str in ws_values:
 +                quick_kwargs["value"] = cur_str
++                self._last_quick_value = cur_str
 +            yield Select(self._quick_options, **quick_kwargs)
 +            yield Input(
 +                value=cur_str,
@@ -1021,7 +1062,7 @@ index 2056cec..06bfbaa 100644
 +                id="ws-path-input",
 +            )
 +            yield Static(
-+                f"Available directories in {sanitize_terminal_text(str(self._browsing_dir))}:",
++                _format_browsing_label(self._browsing_dir),
 +                id="ws-browsing-label",
 +                markup=False,
 +            )
@@ -1048,7 +1089,7 @@ index 2056cec..06bfbaa 100644
 +        self._dir_entries = entries
 +        try:
 +            self.query_one("#ws-browsing-label", Static).update(
-+                f"Available directories in {sanitize_terminal_text(str(base_dir))}:"
++                _format_browsing_label(base_dir)
 +            )
 +            lv = self.query_one("#ws-dir-list", ListView)
 +            await lv.clear()
@@ -1083,6 +1124,7 @@ index 2056cec..06bfbaa 100644
 +        if self._syncing:
 +            return
 +        if getattr(event, "input", None) is not None and event.input.id == "ws-path-input":
++            self._last_quick_value = None
 +            self.query_one("#ws-error", Static).update("")
 +            await self._refresh_directory_list(event.value)
 +
@@ -1091,14 +1133,21 @@ index 2056cec..06bfbaa 100644
 +            self._confirm_current_path()
 +
 +    async def on_select_changed(self, event: Select.Changed) -> None:
-+        if event.select.id != "ws-quick-select" or _is_blank_select_value(event.value):
++        if self._syncing or event.select.id != "ws-quick-select" or _is_blank_select_value(event.value):
 +            return
-+        await self._set_input_path(str(event.value))
++        if event.select.value != event.value:
++            return
++        chosen = str(event.value)
++        if chosen == self._last_quick_value:
++            return
++        self._last_quick_value = chosen
++        await self._set_input_path(chosen)
 +
 +    async def on_list_view_selected(self, event: ListView.Selected) -> None:
 +        idx = event.list_view.index
 +        if idx is not None and 0 <= idx < len(self._dir_entries):
 +            _label, path_str = self._dir_entries[idx]
++            self._last_quick_value = None
 +            await self._set_input_path(path_str)
 +
 +    async def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -1108,11 +1157,14 @@ index 2056cec..06bfbaa 100644
 +        elif bid == "btn-ws-select":
 +            self._confirm_current_path()
 +        elif bid == "btn-ws-up":
++            self._last_quick_value = None
 +            cur = self._browsing_dir
 +            await self._set_input_path(str(cur.parent if cur.parent != cur else cur))
 +        elif bid == "btn-ws-home":
++            self._last_quick_value = None
 +            await self._set_input_path(str(Path.home().resolve()))
 +        elif bid == "btn-ws-cwd":
++            self._last_quick_value = None
 +            await self._set_input_path(str(Path.cwd().resolve()))
 diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
 index 6457187..4723c9b 100644
@@ -1331,10 +1383,10 @@ index 9c6afb2..eda5ed1 100644
  @pytest.mark.asyncio
 diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
 new file mode 100644
-index 0000000..f6fc343
+index 0000000..a768121
 --- /dev/null
 +++ b/tests/test_v022_fixes_and_features.py
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,329 @@
 +"""Regression & feature tests for EM Harness v0.2.2.
 +
 +Covers:
@@ -1500,6 +1552,9 @@ index 0000000..f6fc343
 +        await pilot.click("#btn-workspace")
 +        await pilot.pause()
 +        assert isinstance(app.screen, WorkspacePickerModal)
++        dlg_region = app.screen.query_one("#ws-dialog").region
++        btn_region = app.screen.query_one("#btn-ws-select", Button).region
++        assert btn_region.bottom <= dlg_region.bottom
 +        app.screen.query_one("#ws-path-input", Input).value = str(ws2)
 +        await pilot.click("#btn-ws-select")
 +        await pilot.pause()
@@ -1530,7 +1585,7 @@ index 0000000..f6fc343
 +    workspace.mkdir()
 +    (workspace / "brief.txt").write_text("Quarterly summary text.", encoding="utf-8")
 +
-+    vault = SecretVault(fallback_path=tmp_path / "vault.json", use_keyring=False)
++    vault = SecretVault(fallback_path=tmp_path / "vault" / "secrets.json", use_keyring=False)
 +    store = DulwichConfigStore(harness_home)
 +    manager = ModeManager(
 +        harness_home=harness_home, workspace=workspace, vault=vault, git_store=store
@@ -1634,7 +1689,7 @@ index 0000000..f6fc343
 +    # Running a command longer than a tiny legacy timeout_seconds value does NOT time out
 +    ws = tmp_path / "ws"
 +    ws.mkdir()
-+    vault = SecretVault(fallback_path=tmp_path / "vault.json", use_keyring=False)
++    vault = SecretVault(fallback_path=tmp_path / "vault" / "secrets.json", use_keyring=False)
 +    py = f'"{sys.executable}"'
 +    res = await run_shell_tool(
 +        workspace=ws,
