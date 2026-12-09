@@ -1484,7 +1484,7 @@ index 0000000..4ac78af
 +        gc.collect()
 +        return report
 diff --git a/src/em_harness/runtime/memory.py b/src/em_harness/runtime/memory.py
-index 760a62e..8c5dbfa 100644
+index 760a62e..41bcee2 100644
 --- a/src/em_harness/runtime/memory.py
 +++ b/src/em_harness/runtime/memory.py
 @@ -1,29 +1,27 @@
@@ -1533,7 +1533,29 @@ index 760a62e..8c5dbfa 100644
              from ctypes import wintypes
  
              class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-@@ -84,11 +81,53 @@ def get_process_rss_mb() -> float:
+@@ -64,10 +61,17 @@ def get_process_rss_mb() -> float:
+             counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
+             windll = getattr(ctypes, "windll", None)
+             if windll is not None:
+-                handle = windll.kernel32.GetCurrentProcess()
+-                if windll.psapi.GetProcessMemoryInfo(
+-                    handle, ctypes.byref(counters), counters.cb
+-                ):
++                get_proc = windll.kernel32.GetCurrentProcess
++                get_proc.restype = wintypes.HANDLE
++                get_mem = windll.psapi.GetProcessMemoryInfo
++                get_mem.argtypes = [
++                    wintypes.HANDLE,
++                    ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
++                    wintypes.DWORD,
++                ]
++                get_mem.restype = wintypes.BOOL
++                handle = get_proc()
++                if get_mem(handle, ctypes.byref(counters), counters.cb):
+                     return round(counters.WorkingSetSize / (1024 * 1024), 2)
+         except Exception:
+             pass
+@@ -84,11 +88,60 @@ def get_process_rss_mb() -> float:
          return 0.0
  
  
@@ -1549,10 +1571,17 @@ index 760a62e..8c5dbfa 100644
 +            return False
 +    if os.name == "nt":
 +        try:
++            from ctypes import wintypes
++
 +            windll = getattr(ctypes, "windll", None)
 +            if windll is not None:
-+                handle = windll.kernel32.GetCurrentProcess()
-+                return bool(windll.psapi.EmptyWorkingSet(handle))
++                get_proc = windll.kernel32.GetCurrentProcess
++                get_proc.restype = wintypes.HANDLE
++                empty_ws = windll.psapi.EmptyWorkingSet
++                empty_ws.argtypes = [wintypes.HANDLE]
++                empty_ws.restype = wintypes.BOOL
++                handle = get_proc()
++                return bool(empty_ws(handle))
 +        except Exception:
 +            return False
 +    return False
@@ -1589,7 +1618,7 @@ index 760a62e..8c5dbfa 100644
  
      def prune_old_thinking(self, messages: list[Message]) -> int:
          """Drop verbose reasoning traces from older in-memory turns (disk history retains them)."""
-@@ -108,12 +147,25 @@ class MemoryManager:
+@@ -108,12 +161,25 @@ class MemoryManager:
          mode_manager: Any | None = None,
          messages: list[Message] | None = None,
          extra_releasers: list[tuple[str, Any]] | None = None,
@@ -1617,7 +1646,7 @@ index 760a62e..8c5dbfa 100644
  
          if extra_releasers:
              for label, fn in extra_releasers:
-@@ -125,9 +177,47 @@ class MemoryManager:
+@@ -125,9 +191,47 @@ class MemoryManager:
  
          trimmed = self.prune_old_thinking(messages) if messages is not None else 0
          collected = gc.collect()
@@ -5216,7 +5245,7 @@ index 1b52bc7..2767c68 100644
              if len(parts) < 2:
                  self.action_open_settings()
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index c576dee..96b4cf4 100644
+index c576dee..c9b4146 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
 @@ -360,6 +360,15 @@ class DiffApprovalModal(ModalScreen[bool]):
@@ -5235,6 +5264,127 @@ index c576dee..96b4cf4 100644
                  if self.review.mcp_warnings:
                      yield Static("MCP SECURITY WARNINGS:", markup=False)
                      for warning in self.review.mcp_warnings:
+@@ -575,6 +584,8 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+         self._selected_profile_id: str = self._settings.get_active_provider().id
+         self._syncing_fields: bool = False
+         self._last_quick_workspace: str | None = None
++        self._initial_quick_workspace: str | None = None
++        self._initial_quick_workspace_consumed: bool = False
+         self._discovered_models: list[DiscoveredModel] = []
+         self._discovered_by_id: dict[str, DiscoveredModel] = {}
+         self._fetch_models_task: asyncio.Task[None] | None = None
+@@ -760,6 +771,7 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 if ws_current in ws_values:
+                     ws_select_kwargs["value"] = ws_current
+                     self._last_quick_workspace = ws_current
++                    self._initial_quick_workspace = ws_current
+                 yield Select(ws_options, **ws_select_kwargs)
+                 yield Static("Sandbox Timeout (seconds) / Max Memory (MiB)", classes="field-label")
+                 with Horizontal():
+@@ -1118,9 +1130,19 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 self._apply_discovered_model_to_inputs(info)
+         elif sid == "set-workspace-quick":
+             chosen_ws = str(event.value).strip()
++            if (
++                not self._initial_quick_workspace_consumed
++                and self._initial_quick_workspace is not None
++                and chosen_ws == self._initial_quick_workspace
++            ):
++                self._initial_quick_workspace_consumed = True
++                return
++            self._initial_quick_workspace_consumed = True
+             if chosen_ws and chosen_ws != self._last_quick_workspace:
+                 self._last_quick_workspace = chosen_ws
+-                self.query_one("#set-workspace", Input).value = chosen_ws
++                ws_input = self.query_one("#set-workspace", Input)
++                with ws_input.prevent(Input.Changed):
++                    ws_input.value = chosen_ws
+ 
+     def action_cancel_modal(self) -> None:
+         self.dismiss(None)
+@@ -1133,7 +1155,8 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             if inp.id in ("set-model", "set-context-window"):
+                 self._refresh_max_tokens_placeholder()
+             elif inp.id == "set-workspace":
+-                self._last_quick_workspace = None
++                if event.value.strip() != (self._last_quick_workspace or ""):
++                    self._last_quick_workspace = None
+ 
+     def on_button_pressed(self, event: Button.Pressed) -> None:
+         bid = event.button.id
+@@ -3281,6 +3304,9 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+         )
+         self._syncing = False
+         self._last_quick_value: str | None = None
++        self._initial_quick_value: str | None = None
++        self._initial_quick_consumed: bool = False
++        self._last_input_value: str = str(self._current_workspace)
+ 
+     def compose(self) -> ComposeResult:
+         with Vertical(id="ws-dialog"):
+@@ -3304,6 +3330,7 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+             if cur_str in ws_values:
+                 quick_kwargs["value"] = cur_str
+                 self._last_quick_value = cur_str
++                self._initial_quick_value = cur_str
+             yield Select(self._quick_options, **quick_kwargs)
+             yield Input(
+                 value=cur_str,
+@@ -3342,15 +3369,20 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+             )
+             lv = self.query_one("#ws-dir-list", ListView)
+             await lv.clear()
+-            for label, _path_str in entries:
+-                await lv.append(ListItem(Static(label, markup=False)))
++            if entries:
++                await lv.extend(
++                    [ListItem(Static(label, markup=False)) for label, _path_str in entries]
++                )
+         except NoMatches:
+             pass
+ 
+     async def _set_input_path(self, target_path: str) -> None:
+         self._syncing = True
++        self._last_input_value = target_path
+         try:
+-            self.query_one("#ws-path-input", Input).value = target_path
++            ws_input = self.query_one("#ws-path-input", Input)
++            with ws_input.prevent(Input.Changed):
++                ws_input.value = target_path
+             self.query_one("#ws-error", Static).update("")
+         except NoMatches:
+             pass
+@@ -3373,8 +3405,14 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+         if self._syncing:
+             return
+         if getattr(event, "input", None) is not None and event.input.id == "ws-path-input":
++            if event.value == self._last_input_value:
++                return
++            self._last_input_value = event.value
+             self._last_quick_value = None
+-            self.query_one("#ws-error", Static).update("")
++            try:
++                self.query_one("#ws-error", Static).update("")
++            except NoMatches:
++                pass
+             await self._refresh_directory_list(event.value)
+ 
+     def on_input_submitted(self, event: Any) -> None:
+@@ -3387,6 +3425,14 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+         if event.select.value != event.value:
+             return
+         chosen = str(event.value)
++        if (
++            not self._initial_quick_consumed
++            and self._initial_quick_value is not None
++            and chosen == self._initial_quick_value
++        ):
++            self._initial_quick_consumed = True
++            return
++        self._initial_quick_consumed = True
+         if chosen == self._last_quick_value:
+             return
+         self._last_quick_value = chosen
 diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
 index 09077d2..7d0f5d6 100644
 --- a/src/em_harness/tui/widgets.py
