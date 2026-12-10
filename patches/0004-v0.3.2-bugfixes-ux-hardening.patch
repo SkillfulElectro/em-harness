@@ -1,0 +1,1512 @@
+diff --git a/scripts/apply_patches.py b/scripts/apply_patches.py
+index 9c87797..23a7483 100644
+--- a/scripts/apply_patches.py
++++ b/scripts/apply_patches.py
+@@ -4,8 +4,11 @@
+ from __future__ import annotations
+ 
+ import argparse
++import re
++import shutil
+ import subprocess
+ import sys
++import tempfile
+ from pathlib import Path
+ 
+ 
+@@ -55,11 +58,11 @@ def apply_single_patch(
+ 
+     patch_arg = str(patch_file)
+ 
+-    # Try exact match first, then EOL-tolerant fallback (handles LF patches on Windows CRLF checkouts
+-    # without loosening leading Python indentation).
++    # Try exact match first, then whitespace-tolerant fallback (handles LF patches on Windows CRLF
++    # checkouts; note `git apply` uses `--ignore-space-change`, not `--ignore-space-at-eol`).
+     flag_variants = [
+         ["--whitespace=nowarn"],
+-        ["--ignore-space-at-eol", "--whitespace=nowarn"],
++        ["--ignore-space-change", "--whitespace=nowarn"],
+     ]
+ 
+     last_stderr = ""
+@@ -102,6 +105,56 @@ def apply_all_patches(
+     mode_label = "Checking" if check_only else "Applying"
+     print(f"{mode_label} {len(patches)} patch(es) from {patches_dir}:")
+ 
++    if check_only and len(patches) > 1:
++        # Stacked patches often edit the same files sequentially. Validate them by applying
++        # sequentially inside an isolated temporary staging copy of the touched files so the
++        # real working tree is never modified.
++        touched_paths: set[Path] = set()
++        header_re = re.compile(
++            r"^(?:--- a/|\+\+\+ b/|rename from |copy from )(.+?)(?:\t.*)?$"
++        )
++        diff_git_re = re.compile(r"^diff --git a/(.+?) b/(.+)$")
++        for pf in patches:
++            content = pf.read_text(encoding="utf-8", errors="replace")
++            if not content.strip():
++                raise ValueError(f"Patch file is empty: {pf.name}")
++            for raw_line in content.splitlines():
++                m_git = diff_git_re.match(raw_line)
++                if m_git:
++                    for rel_str in (m_git.group(1), m_git.group(2)):
++                        rel = Path(rel_str.strip('"'))
++                        if not rel.is_absolute() and ".." not in rel.parts:
++                            touched_paths.add(rel)
++                    continue
++                m_hdr = header_re.match(raw_line)
++                if m_hdr:
++                    rel_str = m_hdr.group(1).strip('"')
++                    if rel_str != "/dev/null":
++                        rel = Path(rel_str)
++                        if not rel.is_absolute() and ".." not in rel.parts:
++                            touched_paths.add(rel)
++
++        with tempfile.TemporaryDirectory(prefix="em_patch_check_") as tmp_dir:
++            stage_root = Path(tmp_dir)
++            for rel in touched_paths:
++                src = repo_root / rel
++                if src.is_file():
++                    dst = stage_root / rel
++                    dst.parent.mkdir(parents=True, exist_ok=True)
++                    shutil.copy2(src, dst)
++            for patch_file in patches:
++                status = apply_single_patch(
++                    stage_root,
++                    patch_file,
++                    check_only=False,
++                    skip_applied=skip_applied,
++                )
++                reported = "checked" if status == "applied" else status
++                print(f"  [{reported}] {patch_file.name}")
++                if reported == "checked":
++                    applied_names.append(patch_file.name)
++        return applied_names
++
+     for patch_file in patches:
+         status = apply_single_patch(
+             repo_root,
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index eb04c1d..664ed8c 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -386,10 +386,31 @@ class ModeManager:
+         return any((t in doc_names and t not in disabled) for t in target.metadata.enabled_builtin_tools)
+ 
+     def set_workspace(self, new_workspace: Path) -> None:
+-        """Update canonical workspace and unload stale sandbox runner."""
++        """Update canonical workspace and unload stale sandbox/OCI/eval runners."""
+         self.workspace = new_workspace.resolve()
+         self.mcp_manager.workspace = self.workspace
+         self._sandbox_runner = None
++        self._eval_gate = None
++        if self._rootfs_runner is not None:
++            active_img = self._workspace_image
++            mount_mode = getattr(self._rootfs_runner, "mount_mode", "isolated")
++            idle_timeout = getattr(self._rootfs_runner, "idle_timeout_seconds", 30.0)
++            allow_net = getattr(self._rootfs_runner, "allow_network", False)
++            try:
++                self._rootfs_runner.close(delete_upperdir=True)
++            except Exception:
++                pass
++            self._rootfs_runner = None
++            if active_img:
++                try:
++                    self.set_workspace_image(
++                        active_img,
++                        mount_mode=mount_mode,
++                        idle_timeout_seconds=idle_timeout,
++                        allow_network=allow_net,
++                    )
++                except Exception:
++                    self._rootfs_runner = None
+         if self._fs_toolkit is not None:
+             self._fs_toolkit.set_workspace(self.workspace)
+         if self._doc_toolkit is not None:
+@@ -1926,6 +1947,7 @@ class ModeManager:
+                                     ),
+                                     tool_call_id=remaining_call.id,
+                                     tool_name=remaining_call.name,
++                                    id=new_message_id(),
+                                 )
+                                 self.conversation.append(cancel_msg)
+                                 if on_message_appended:
+@@ -1951,6 +1973,7 @@ class ModeManager:
+                             content=json.dumps(outcome, ensure_ascii=False),
+                             tool_call_id=call.id,
+                             tool_name=call.name,
++                            id=new_message_id(),
+                         )
+                         self.conversation.append(tool_msg)
+                         if on_message_appended:
+diff --git a/src/em_harness/tools/fetch.py b/src/em_harness/tools/fetch.py
+index df56517..2367d93 100644
+--- a/src/em_harness/tools/fetch.py
++++ b/src/em_harness/tools/fetch.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import io
++import ipaddress
+ import mimetypes
+ from pathlib import PurePosixPath
+ from typing import Any
+@@ -111,6 +112,15 @@ def _assert_not_metadata_url(url: str) -> None:
+     host = (parsed.hostname or "").strip().lower().rstrip(".")
+     if host in _CLOUD_METADATA_HOSTS:
+         raise ValueError(f"Access to cloud metadata endpoint '{host}' is blocked.")
++    # Also block link-local IPs (169.254.0.0/16, fe80::/10) and IPv4-mapped IPv6 metadata forms
++    bare_host = host.split("%", 1)[0]
++    try:
++        ip_obj = ipaddress.ip_address(bare_host)
++    except ValueError:
++        return
++    mapped = getattr(ip_obj, "ipv4_mapped", None)
++    if ip_obj.is_link_local or (mapped is not None and mapped.is_link_local):
++        raise ValueError(f"Access to link-local / cloud metadata address '{host}' is blocked.")
+ 
+ 
+ async def _read_bounded_http_body(response: httpx.Response, max_bytes: int) -> bytes:
+diff --git a/src/em_harness/tools/shell.py b/src/em_harness/tools/shell.py
+index 2835924..ca28edb 100644
+--- a/src/em_harness/tools/shell.py
++++ b/src/em_harness/tools/shell.py
+@@ -121,13 +121,13 @@ async def run_shell_tool(
+     if rootfs_runner is not None:
+         res = await rootfs_runner.execute(command, cwd=raw_cwd)
+         return {
+-            "command": res.command,
+-            "cwd": res.cwd,
++            "command": sanitize_terminal_text(vault.redact(str(res.command))),
++            "cwd": sanitize_terminal_text(str(res.cwd)),
+             "exit_code": res.exit_code,
+             "timed_out": False,
+             "truncated": res.truncated,
+-            "stdout": res.stdout,
+-            "stderr": res.stderr,
++            "stdout": sanitize_terminal_text(vault.redact(str(res.stdout))),
++            "stderr": sanitize_terminal_text(vault.redact(str(res.stderr))),
+             "workspace_image": res.image_name,
+             "runtime_backend": res.backend,
+         }
+@@ -167,7 +167,7 @@ async def run_shell_tool(
+                 raise
+ 
+         (stdout_bytes, out_overflow), (stderr_bytes, err_overflow), _rc = await _collect()
+-    except asyncio.CancelledError:
++    except BaseException:
+         await _terminate_process(proc)
+         raise
+ 
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index 2767c68..58e18d3 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -117,6 +117,8 @@ class EMHarnessApp(App[None]):
+         border-bottom: solid #1e293b;
+         padding: 0 1;
+         align-vertical: middle;
++        overflow-x: auto;
++        scrollbar-size-horizontal: 0;
+     }
+     #model-context-bar {
+         height: auto;
+@@ -137,7 +139,8 @@ class EMHarnessApp(App[None]):
+     }
+     #action-bar Button {
+         margin-right: 1;
+-        min-width: 8;
++        min-width: 6;
++        padding: 0 1;
+     }
+     #thinking-banner {
+         height: auto;
+@@ -200,6 +203,8 @@ class EMHarnessApp(App[None]):
+         padding: 0 2;
+         margin-top: 1;
+         background: #0b111e;
++        overflow-x: auto;
++        scrollbar-size-horizontal: 0;
+         display: none;
+     }
+     #composer-attachments.has-attachments {
+@@ -319,6 +324,7 @@ class EMHarnessApp(App[None]):
+             git_store=self.git_store,
+         )
+         self._auto_reclaim_timer: Any | None = None
++        self._workspace_image_init_error: str | None = None
+         chosen_img = initial_workspace_image
+         if chosen_img is None and self.settings.workspace_backend == "oci":
+             chosen_img = self.settings.workspace_image
+@@ -330,8 +336,10 @@ class EMHarnessApp(App[None]):
+                     idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                     allow_network=False,
+                 )
+-            except Exception:
+-                pass
++            except Exception as exc:
++                self._workspace_image_init_error = sanitize_terminal_text(
++                    self.vault.redact(f"{chosen_img}: {exc}")
++                )
+         if initial_mode:
+             target = initial_mode.strip().lower()
+             if target != self.mode_manager.active_mode.metadata.name:
+@@ -385,27 +393,34 @@ class EMHarnessApp(App[None]):
+         with Vertical():
+             yield Static(self._format_status_bar(), id="status-bar", markup=False)
+             with Horizontal(id="action-bar"):
+-                yield Button("F2 Settings", id="btn-settings")
+-                yield Button("Workspace", id="btn-workspace")
+-                yield Button("F3 Secrets", id="btn-secrets")
+-                yield Button("F4 Modes", id="btn-modes")
+-                yield Button("F5 Chats", id="btn-chats")
+-                yield Button("F6 Review", id="btn-review")
++                yield Button("F2 Settings", id="btn-settings", tooltip="Providers, models, workspace & limits [F2]")
++                yield Button("Workspace", id="btn-workspace", tooltip="Switch active ${workspace} directory")
++                yield Button("F3 Secrets", id="btn-secrets", tooltip="Manage vaulted API keys & secrets [F3]")
++                yield Button("F4 Modes", id="btn-modes", tooltip="Switch or configure modes, tools, skills & MCPs [F4]")
++                yield Button("F5 Chats", id="btn-chats", tooltip="Browse, open, or start chat sessions [F5]")
++                yield Button("F6 Review", id="btn-review", tooltip="Review & commit staged customization diffs [F6]")
+                 yield Button(
+                     self._stream_button_label(),
+                     id="btn-stream",
+                     variant="success" if self.settings.llm.stream_enabled else "default",
++                    tooltip="Toggle live response streaming [F7]",
+                 )
+                 yield Button(
+                     self._approval_button_label(),
+                     id="btn-approval",
+                     variant=self._approval_button_variant(),  # type: ignore[arg-type]
++                    tooltip="Change tool approval policy [F8]",
++                )
++                yield Button(
++                    "Think",
++                    id="btn-thinking",
++                    variant="success" if self.settings.llm.show_thinking else "default",
++                    tooltip="Toggle reasoning block visibility [Ctrl+T]",
+                 )
+-                yield Button("Think", id="btn-thinking")
+-                yield Button("Git", id="btn-git")
+-                yield Button("Unload", id="btn-unload")
++                yield Button("Git", id="btn-git", tooltip="View & rollback Dulwich config history [Ctrl+G]")
++                yield Button("Unload", id="btn-unload", tooltip="Release idle runtimes & trim RAM [Ctrl+U]")
+             yield Static(self._format_model_context_bar(), id="model-context-bar", markup=False)
+-            yield Static("", id="thinking-banner")
++            yield Static("", id="thinking-banner", markup=False)
+             yield ChatScroll(id="chat-scroll")
+             with Vertical(id="composer-dock"):
+                 with Horizontal(id="composer-meta-bar"):
+@@ -546,6 +561,7 @@ class EMHarnessApp(App[None]):
+         def _after_pick(chosen_path: str | None) -> None:
+             if chosen_path:
+                 self.attach_file(chosen_path)
++            self._restore_composer_focus()
+ 
+         self.push_screen(AttachFileModal(self.workspace), callback=_after_pick)
+ 
+@@ -640,6 +656,12 @@ class EMHarnessApp(App[None]):
+         approval_btn.label = self._approval_button_label()
+         approval_btn.variant = self._approval_button_variant()  # type: ignore[assignment]
+ 
++        try:
++            think_btn = self.query_one("#btn-thinking", Button)
++            think_btn.variant = "success" if self.settings.llm.show_thinking else "default"
++        except NoMatches:
++            pass
++
+         stop_btn = self.query_one("#btn-stop", Button)
+         has_input = False
+         try:
+@@ -841,8 +863,22 @@ class EMHarnessApp(App[None]):
+         if report is not None and (report.unloaded_subsystems or report.thinking_turns_trimmed):
+             self._refresh_status_bar()
+ 
++    def _restore_composer_focus(self) -> None:
++        if not self.is_running:
++            return
++        try:
++            self.query_one("#prompt-input", PromptTextArea).focus()
++        except NoMatches:
++            pass
++
+     def on_mount(self) -> None:
+         self._refresh_status_bar()
++        if self._workspace_image_init_error:
++            self._append_notice(
++                f"[oci] Could not initialize workspace image ({self._workspace_image_init_error}). Using host workspace.",
++                level="warning",
++            )
++            self._workspace_image_init_error = None
+         if self.active_session_id:
+             self._load_chat_session(self.active_session_id)
+         if self.mode_manager._enabled_mcp_servers(self.mode_manager.active_mode):
+@@ -858,6 +894,14 @@ class EMHarnessApp(App[None]):
+         self.query_one("#prompt-input", PromptTextArea).focus()
+ 
+     async def on_unmount(self) -> None:
++        if self._thinking_timer is not None:
++            try:
++                self._thinking_timer.stop()
++            except Exception:
++                pass
++            self._thinking_timer = None
++        if self._pending_approval_future is not None and not self._pending_approval_future.done():
++            self._pending_approval_future.set_result(False)
+         if self._auto_reclaim_timer is not None:
+             try:
+                 self._auto_reclaim_timer.stop()
+@@ -904,10 +948,17 @@ class EMHarnessApp(App[None]):
+         filled = int(round(ratio * width))
+         return ("█" * filled) + ("░" * (width - filled))
+ 
+-    def _format_model_context_bar(self, *, extra_output_tokens: int = 0) -> str:
++    def _format_model_context_bar(
++        self,
++        *,
++        extra_output_tokens: int = 0,
++        chat_context: tuple[int, int | None, bool] | None = None,
++    ) -> str:
+         """Format the chat header directly below the options buttons (provider/model/mode + tokens/context % filled)."""
+-        used, window, is_estimated = self._current_chat_context(
+-            extra_output_tokens=extra_output_tokens
++        used, window, is_estimated = (
++            chat_context
++            if chat_context is not None
++            else self._current_chat_context(extra_output_tokens=extra_output_tokens)
+         )
+         prefix = "~" if is_estimated else ""
+         if window is not None and window > 0:
+@@ -939,13 +990,28 @@ class EMHarnessApp(App[None]):
+             f"Context Window Used: {usage_str}  [{meter}]{cache_part}{chat_part}"
+         )
+ 
+-    def _refresh_context_bar(self, *, extra_output_tokens: int = 0) -> None:
++    def _refresh_context_bar(
++        self,
++        *,
++        extra_output_tokens: int = 0,
++        chat_context: tuple[int, int | None, bool] | None = None,
++    ) -> None:
+         if not self.is_running:
+             return
+         try:
+             bar = self.query_one("#model-context-bar", Static)
+-            used, window, _ = self._current_chat_context(extra_output_tokens=extra_output_tokens)
+-            bar.update(self._format_model_context_bar(extra_output_tokens=extra_output_tokens))
++            ctx = (
++                chat_context
++                if chat_context is not None
++                else self._current_chat_context(extra_output_tokens=extra_output_tokens)
++            )
++            used, window, _ = ctx
++            bar.update(
++                self._format_model_context_bar(
++                    extra_output_tokens=extra_output_tokens,
++                    chat_context=ctx,
++                )
++            )
+             bar.remove_class("ctx-warn", "ctx-critical")
+             if window is not None and window > 0:
+                 ratio = used / window
+@@ -953,11 +1019,17 @@ class EMHarnessApp(App[None]):
+                     bar.add_class("ctx-critical")
+                 elif ratio >= 0.70:
+                     bar.add_class("ctx-warn")
+-            self.query_one("#status-bar", Static).update(self._format_status_bar())
++            self.query_one("#status-bar", Static).update(
++                self._format_status_bar(chat_context=ctx)
++            )
+         except NoMatches:
+             pass
+ 
+-    def _format_status_bar(self) -> str:
++    def _format_status_bar(
++        self,
++        *,
++        chat_context: tuple[int, int | None, bool] | None = None,
++    ) -> str:
+         mode = sanitize_terminal_text(self.mode_manager.active_mode.metadata.name)
+         mcp_count = self.mode_manager.mcp_manager.active_count
+         disabled_tools = set(self.mode_manager.active_mode.metadata.disabled_tools)
+@@ -976,7 +1048,9 @@ class EMHarnessApp(App[None]):
+             mcp_label = f"MCP: {mcp_count} ({total_mcp_tools}t)"
+         else:
+             mcp_label = f"MCP: {mcp_count} ({enabled_mcp_tools}/{total_mcp_tools}t)"
+-        used, window, is_est = self._current_chat_context()
++        used, window, is_est = (
++            chat_context if chat_context is not None else self._current_chat_context()
++        )
+         ctx_short = format_chat_context_usage(used, window, estimated=is_est)
+         active_prof = self.settings.get_active_provider()
+         provider = (
+@@ -1002,8 +1076,8 @@ class EMHarnessApp(App[None]):
+             return
+         self._refresh_composer_meta()
+         try:
+-            self.query_one("#status-bar", Static).update(self._format_status_bar())
+-            self._refresh_context_bar()
++            ctx = self._current_chat_context()
++            self._refresh_context_bar(chat_context=ctx)
+             self._sync_action_buttons()
+         except NoMatches:
+             pass
+@@ -1279,13 +1353,17 @@ class EMHarnessApp(App[None]):
+         def _after_pick(picked: Path | None) -> None:
+             if picked is not None:
+                 self._apply_workspace(picked)
++            self._restore_composer_focus()
+ 
+         self.push_screen(WorkspacePickerModal(self.workspace), callback=_after_pick)
+ 
+     def action_open_secrets(self) -> None:
+         from em_harness.tui.modals import SecretsModal
+ 
+-        self.push_screen(SecretsModal(self.vault))
++        self.push_screen(
++            SecretsModal(self.vault),
++            callback=lambda _res: self._restore_composer_focus(),
++        )
+ 
+     async def _sync_after_mode_changes(self, result: dict[str, Any]) -> None:
+         if result.get("active_modified") or result.get("deleted_active"):
+@@ -1520,9 +1598,16 @@ class EMHarnessApp(App[None]):
+         dep_indices = find_dependent_delete_indices(conv, idx)
+         dependent_count = max(0, len(dep_indices) - 1)
+ 
++        target_id = target.id
++
+         def _after_confirm(confirmed: bool | None) -> None:
+             if confirmed:
+-                self.delete_message_at_index(idx)
++                resolved = self._resolve_conversation_index(
++                    message_id=target_id, message_index=idx
++                )
++                if resolved is not None:
++                    self.delete_message_at_index(resolved)
++            self._restore_composer_focus()
+ 
+         self.push_screen(
+             ConfirmDeleteMessageModal(
+@@ -1556,16 +1641,22 @@ class EMHarnessApp(App[None]):
+         target = conv[idx]
+         downstream_count = max(0, len(conv) - idx - 1)
+ 
++        target_id = target.id
++
+         def _after_edit(result: dict[str, Any] | None) -> None:
+-            if not result:
+-                return
+-            self.edit_message_at_index(
+-                idx,
+-                str(result.get("text", "")),
+-                selection_start=result.get("selection_start"),
+-                selection_end=result.get("selection_end"),
+-                truncate_downstream=bool(result.get("truncate_downstream", True)),
+-            )
++            if result:
++                resolved = self._resolve_conversation_index(
++                    message_id=target_id, message_index=idx
++                )
++                if resolved is not None:
++                    self.edit_message_at_index(
++                        resolved,
++                        str(result.get("text", "")),
++                        selection_start=result.get("selection_start"),
++                        selection_end=result.get("selection_end"),
++                        truncate_downstream=bool(result.get("truncate_downstream", True)),
++                    )
++            self._restore_composer_focus()
+ 
+         self.push_screen(
+             EditMessageModal(
+@@ -1814,6 +1905,9 @@ class EMHarnessApp(App[None]):
+                 tools=self.mode_manager.get_available_tools(),
+                 on_progress=_on_compact_progress,
+             )
++        except asyncio.CancelledError:
++            activity_box.mark_failed("[compact] Cancelled.")
++            raise
+         except Exception as exc:
+             err_msg = sanitize_terminal_text(
+                 self.vault.redact(
+@@ -2330,8 +2424,16 @@ class EMHarnessApp(App[None]):
+                     content=partial_content,
+                     thinking=partial_thinking,
+                     stats=partial_stats,
++                    id=new_message_id(),
+                 )
+                 self.mode_manager.conversation.append(partial_msg)
++                partial_idx = len(self.mode_manager.conversation) - 1
++                if round_response_box is not None:
++                    round_response_box.message_id = partial_msg.id
++                    round_response_box.message_index = partial_idx
++                if round_thinking_box is not None:
++                    round_thinking_box.message_id = partial_msg.id
++                    round_thinking_box.message_index = partial_idx
+                 self._persist_message_if_allowed(partial_msg)
+             if self.is_running:
+                 try:
+@@ -2422,7 +2524,9 @@ class EMHarnessApp(App[None]):
+                     self.active_session_id = None
+                     self._active_chat_title = ""
+                     self._pending_title_session_id = None
+-                    self._pending_title_user_text = "" 
++                    self._pending_title_user_text = ""
++                    if self._pending_attachments:
++                        self.clear_pending_attachments()
+                     self._clear_chat_view()
+                     self._append_notice(
+                         "[isolated] Conversation history wiped upon entering customization mode.",
+@@ -2452,8 +2556,9 @@ class EMHarnessApp(App[None]):
+         if cmd == "/help":
+             self._append_notice(
+                 "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
+-                "/settings | /workspace [path] | /provider [list|use <id> [model]] | /model [model_id] | /secrets | /modes | /mode <base|agent|documents|customization|...> | "
+-                "/attach [path] | /detach [idx|all] | /attachments | /edit <idx> <new text> | /delete <idx> | "
++                "/settings | /workspace [path] | /workspace-image [image|host] | /provider [list|use <id> [model]] | "
++                "/model [model_id] | /secrets | /modes | /mode <base|agent|documents|explorer|customization|...> | "
++                "/eval [mode] | /attach [path] | /detach [idx|all] | /attachments | /edit <idx> <new text> | /delete <idx> | "
+                 "/chats | /new | /rename <title> | /thinking [on|off|show|hide|low|medium|high] | /compact | "
+                 "/context <tokens> | /review | /history | /rollback <sha> | /unload | /clear | /quit",
+                 level="info",
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index c9b4146..f4189e5 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import json
++import os
+ from pathlib import Path
+ from typing import Any, Literal
+ 
+@@ -1335,18 +1336,20 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             if active_entry is not None and active_entry.context_window_tokens is not None:
+                 new_windows[active_entry.model_id] = active_entry.context_window_tokens
+ 
+-            new_settings = HarnessSettings(
+-                llm=active_prof.to_provider_settings(custom_registry=new_windows),
+-                providers=[p.model_copy(deep=True) for p in self._profiles],
+-                active_provider_id=active_prof.id,
+-                model_context_windows=new_windows,
+-                default_mode=self._settings.default_mode,
+-                approval_policy=approval_policy,  # type: ignore[arg-type]
+-                shell_timeout_seconds=None,
+-                tool_timeout_seconds=tool_timeout,
+-                tool_max_memory_mb=tool_mem,
+-                max_scrollback_lines=scrollback,
+-                max_in_memory_thinking_turns=self._settings.max_in_memory_thinking_turns,
++            new_settings = HarnessSettings.model_validate(
++                self._settings.model_copy(
++                    update={
++                        "llm": active_prof.to_provider_settings(custom_registry=new_windows),
++                        "providers": [p.model_copy(deep=True) for p in self._profiles],
++                        "active_provider_id": active_prof.id,
++                        "model_context_windows": new_windows,
++                        "approval_policy": approval_policy,
++                        "shell_timeout_seconds": None,
++                        "tool_timeout_seconds": tool_timeout,
++                        "tool_max_memory_mb": tool_mem,
++                        "max_scrollback_lines": scrollback,
++                    }
++                ).model_dump()
+             )
+         except Exception as exc:
+             err.update(f"Validation error: {sanitize_terminal_text(str(exc))}")
+@@ -1367,15 +1370,17 @@ class SecretsModal(ModalScreen[bool]):
+     #sec-box {
+         width: 78;
+         max-width: 95%;
+-        max-height: 85%;
++        height: 90%;
++        max-height: 28;
+         background: #0f172a;
+         border: heavy #38bdf8;
+         padding: 1 2;
+     }
+     #sec-list-scroll {
+-        height: 10;
++        height: 1fr;
++        min-height: 4;
+         border: solid #334155;
+-        padding: 1;
++        padding: 0 1;
+         margin: 1 0;
+     }
+     #sec-list {
+@@ -1383,13 +1388,23 @@ class SecretsModal(ModalScreen[bool]):
+     }
+     #sec-status {
+         color: #86efac;
++        height: auto;
+         margin-top: 1;
+     }
++    #sec-status.status-warn {
++        color: #fcd34d;
++    }
++    #sec-status.status-error {
++        color: #fda4af;
++    }
+     #sec-actions {
+         margin-top: 1;
+         height: auto;
+         align-horizontal: right;
+     }
++    #sec-actions Button {
++        margin-left: 1;
++    }
+     """
+ 
+     def __init__(self, vault: SecretVault) -> None:
+@@ -1419,51 +1434,88 @@ class SecretsModal(ModalScreen[bool]):
+                 yield Button("Delete Key", id="delete", variant="error")
+                 yield Button("Close", id="close")
+ 
++    def on_mount(self) -> None:
++        try:
++            self.query_one("#sec-key", Input).focus()
++        except NoMatches:
++            pass
++
++    def _set_status(self, message: str, *, kind: str = "ok") -> None:
++        status = self.query_one("#sec-status", Static)
++        status.remove_class("status-warn", "status-error")
++        if kind == "warn":
++            status.add_class("status-warn")
++        elif kind == "error":
++            status.add_class("status-error")
++        status.update(message)
++
++    def _save_secret_from_inputs(self) -> None:
++        key = self.query_one("#sec-key", Input).value.strip()
++        val = self.query_one("#sec-val", Input).value
++        self._pending_delete_key = None
++        if not key or not val:
++            self._set_status("Both secret key name and value are required.", kind="error")
++            return
++        try:
++            self._vault.set_secret(key, val)
++            self.query_one("#sec-val", Input).value = ""
++            self.query_one("#sec-list", Static).update(self._render_keys())
++            safe_key = sanitize_terminal_text(key)
++            self._set_status(
++                f"Stored secret '{safe_key}' securely. Reference as ${{secret:{safe_key}}}.",
++                kind="ok",
++            )
++        except Exception as exc:
++            self._set_status(
++                f"Error: {sanitize_terminal_text(self._vault.redact(str(exc)))}",
++                kind="error",
++            )
++
+     def action_cancel_modal(self) -> None:
+         self.dismiss(True)
+ 
++    def on_input_submitted(self, event: Any) -> None:
++        if event.input.id == "sec-key":
++            try:
++                self.query_one("#sec-val", Input).focus()
++            except NoMatches:
++                pass
++        elif event.input.id == "sec-val":
++            self._save_secret_from_inputs()
++
+     def on_button_pressed(self, event: Button.Pressed) -> None:
+         if event.button.id == "close":
+             self.dismiss(True)
+             return
+-        key = self.query_one("#sec-key", Input).value.strip()
+-        val = self.query_one("#sec-val", Input).value
+-        status = self.query_one("#sec-status", Static)
+-
+         if event.button.id == "save":
+-            self._pending_delete_key = None
+-            if not key or not val:
+-                status.update("Both secret key name and value are required.")
+-                return
+-            try:
+-                self._vault.set_secret(key, val)
+-                self.query_one("#sec-val", Input).value = ""
+-                self.query_one("#sec-list", Static).update(self._render_keys())
+-                safe_key = sanitize_terminal_text(key)
+-                status.update(
+-                    f"Stored secret '{safe_key}' securely. Reference as ${{secret:{safe_key}}}."
+-                )
+-            except Exception as exc:
+-                status.update(f"Error: {sanitize_terminal_text(self._vault.redact(str(exc)))}")
++            self._save_secret_from_inputs()
+         elif event.button.id == "delete":
++            key = self.query_one("#sec-key", Input).value.strip()
+             if not key:
+                 self._pending_delete_key = None
+-                status.update("Enter the secret key name to delete.")
++                self._set_status("Enter the secret key name to delete.", kind="error")
+                 return
+             safe_key = sanitize_terminal_text(key)
+             if self._pending_delete_key != key:
+                 self._pending_delete_key = key
+-                status.update(
+-                    f"Click 'Delete Key' again to confirm permanently deleting '{safe_key}'."
++                self._set_status(
++                    f"Click 'Delete Key' again to confirm permanently deleting '{safe_key}'.",
++                    kind="warn",
+                 )
+                 return
+             self._pending_delete_key = None
+             try:
+                 removed = self._vault.delete_secret(key)
+                 self.query_one("#sec-list", Static).update(self._render_keys())
+-                status.update(f"Deleted '{safe_key}'." if removed else f"Key '{safe_key}' not found.")
++                self._set_status(
++                    f"Deleted '{safe_key}'." if removed else f"Key '{safe_key}' not found.",
++                    kind="ok" if removed else "warn",
++                )
+             except Exception as exc:
+-                status.update(f"Error: {sanitize_terminal_text(self._vault.redact(str(exc)))}")
++                self._set_status(
++                    f"Error: {sanitize_terminal_text(self._vault.redact(str(exc)))}",
++                    kind="error",
++                )
+ 
+ 
+ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+@@ -1501,7 +1553,9 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+         width: 100%;
+     }
+     #modes-list-pane {
+-        width: 44;
++        width: 38%;
++        min-width: 26;
++        max-width: 44;
+         height: 100%;
+         border: solid #1e293b;
+         background: #0b1120;
+@@ -2674,22 +2728,27 @@ class ApprovalPolicyModal(ModalScreen[ApprovalPolicy | None]):
+     #approval-box {
+         width: 84;
+         max-width: 95%;
+-        height: auto;
+-        max-height: 85%;
++        height: 92%;
++        max-height: 36;
+         background: #0f172a;
+         border: heavy #38bdf8;
+         padding: 1 2;
+     }
++    #approval-scroll {
++        height: 1fr;
++        min-height: 6;
++        margin-top: 1;
++    }
+     .policy-row {
+         height: auto;
+         margin-top: 1;
+-        padding: 1;
++        padding: 0 1;
+         border: solid #1e293b;
+         background: #111c33;
+     }
+     .policy-desc {
+         color: #cbd5e1;
+-        margin-top: 1;
++        margin-top: 0;
+     }
+     #approval-actions {
+         margin-top: 1;
+@@ -2713,19 +2772,20 @@ class ApprovalPolicyModal(ModalScreen[ApprovalPolicy | None]):
+                 f"TOOL APPROVAL POLICY (CURRENT: {APPROVAL_POLICY_LABELS[self._current_policy]})",
+                 markup=False,
+             )
+-            for policy_key, variant in options:
+-                active = " [ACTIVE]" if policy_key == self._current_policy else ""
+-                with Vertical(classes="policy-row"):
+-                    yield Button(
+-                        f"{APPROVAL_POLICY_LABELS[policy_key]}{active}",
+-                        id=f"policy-{policy_key}",
+-                        variant=variant,
+-                    )
+-                    yield Static(
+-                        APPROVAL_POLICY_DESCRIPTIONS[policy_key],
+-                        classes="policy-desc",
+-                        markup=False,
+-                    )
++            with VerticalScroll(id="approval-scroll"):
++                for policy_key, variant in options:
++                    active = " [ACTIVE]" if policy_key == self._current_policy else ""
++                    with Vertical(classes="policy-row"):
++                        yield Button(
++                            f"{APPROVAL_POLICY_LABELS[policy_key]}{active}",
++                            id=f"policy-{policy_key}",
++                            variant=variant,
++                        )
++                        yield Static(
++                            APPROVAL_POLICY_DESCRIPTIONS[policy_key],
++                            classes="policy-desc",
++                            markup=False,
++                        )
+             with Horizontal(id="approval-actions"):
+                 yield Button("Cancel", id="cancel")
+ 
+@@ -2983,8 +3043,8 @@ class EditMessageModal(ModalScreen[dict[str, Any] | None]):
+     #edit-msg-dialog {
+         width: 84;
+         max-width: 94%;
+-        height: auto;
+-        max-height: 90%;
++        height: 88%;
++        max-height: 28;
+         padding: 1 2;
+         background: #0f172a;
+         border: round #38bdf8;
+@@ -3004,7 +3064,7 @@ class EditMessageModal(ModalScreen[dict[str, Any] | None]):
+         border-left: thick #334155;
+     }
+     #edit-msg-editor {
+-        height: 12;
++        height: 1fr;
+         min-height: 5;
+         width: 100%;
+         border: round #334155;
+@@ -3114,8 +3174,8 @@ class AttachFileModal(ModalScreen[str | None]):
+     #attach-dialog {
+         width: 78;
+         max-width: 92%;
+-        height: auto;
+-        max-height: 85%;
++        height: 88%;
++        max-height: 26;
+         padding: 1 2;
+         background: #0f172a;
+         border: round #38bdf8;
+@@ -3133,7 +3193,8 @@ class AttachFileModal(ModalScreen[str | None]):
+         margin-bottom: 1;
+     }
+     #attach-list {
+-        height: 12;
++        height: 1fr;
++        min-height: 4;
+         border: round #1e293b;
+         background: #090e1a;
+         margin-bottom: 1;
+@@ -3151,6 +3212,7 @@ class AttachFileModal(ModalScreen[str | None]):
+         super().__init__()
+         self._workspace = workspace.resolve()
+         self._candidate_files = self._discover_workspace_files()
++        self._filtered_files: list[str] = list(self._candidate_files)
+ 
+     def _discover_workspace_files(self) -> list[str]:
+         from em_harness.attachments import (
+@@ -3159,20 +3221,34 @@ class AttachFileModal(ModalScreen[str | None]):
+         )
+ 
+         _ = SUPPORTED_ATTACHMENT_EXTENSIONS
+-        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".pytest_cache"}
++        skip_dirs = {
++            ".git",
++            "node_modules",
++            "__pycache__",
++            ".venv",
++            "venv",
++            "dist",
++            "build",
++            ".pytest_cache",
++            ".mypy_cache",
++            ".ruff_cache",
++        }
+         found: list[str] = []
+         try:
+-            for item in sorted(self._workspace.rglob("*")):
+-                if len(found) >= 40:
+-                    break
+-                if any(part in skip_dirs for part in item.parts):
+-                    continue
+-                if item.is_file() and is_supported_attachment_path(item):
+-                    try:
+-                        rel = str(item.relative_to(self._workspace))
+-                    except ValueError:
+-                        continue
+-                    found.append(rel)
++            for dirpath, dirnames, filenames in os.walk(self._workspace):
++                # Prune ignored directories in-place before descending to prevent UI freezes
++                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
++                parent = Path(dirpath)
++                for fname in sorted(filenames):
++                    if len(found) >= 80:
++                        return found
++                    item = parent / fname
++                    if item.is_file() and is_supported_attachment_path(item):
++                        try:
++                            rel = str(item.relative_to(self._workspace))
++                        except ValueError:
++                            continue
++                        found.append(rel)
+         except Exception:
+             pass
+         return found
+@@ -3186,11 +3262,11 @@ class AttachFileModal(ModalScreen[str | None]):
+                 markup=False,
+             )
+             yield ClipboardInput(
+-                placeholder="Enter relative workspace path (e.g. docs/spec.pdf or chart.png)",
++                placeholder="Type to filter or enter relative workspace path (e.g. docs/spec.pdf)",
+                 id="attach-path-input",
+             )
+             with ListView(id="attach-list"):
+-                for rel in self._candidate_files:
++                for rel in self._filtered_files:
+                     yield ListItem(Static(sanitize_terminal_text(rel), markup=False))
+             with Horizontal(id="attach-actions"):
+                 yield Button("Cancel", id="btn-attach-cancel")
+@@ -3205,11 +3281,30 @@ class AttachFileModal(ModalScreen[str | None]):
+     def action_cancel(self) -> None:
+         self.dismiss(None)
+ 
++    async def on_input_changed(self, event: Any) -> None:
++        if getattr(event.input, "id", None) != "attach-path-input":
++            return
++        query = str(event.value or "").strip().lower()
++        if not query:
++            matched = list(self._candidate_files)
++        else:
++            matched = [rel for rel in self._candidate_files if query in rel.lower()]
++        if matched == self._filtered_files:
++            return
++        self._filtered_files = matched
++        try:
++            lv = self.query_one("#attach-list", ListView)
++            await lv.clear()
++            for rel in self._filtered_files:
++                await lv.append(ListItem(Static(sanitize_terminal_text(rel), markup=False)))
++        except NoMatches:
++            pass
++
+     def on_list_view_selected(self, event: ListView.Selected) -> None:
+         idx = event.list_view.index
+-        if idx is not None and 0 <= idx < len(self._candidate_files):
++        if idx is not None and 0 <= idx < len(self._filtered_files):
+             inp = self.query_one("#attach-path-input", ClipboardInput)
+-            inp.value = self._candidate_files[idx]
++            inp.value = self._filtered_files[idx]
+ 
+     def on_input_submitted(self, event: Input.Submitted) -> None:
+         val = event.value.strip()
+@@ -3238,9 +3333,9 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+     #ws-dialog {
+         width: 92;
+         max-width: 94%;
+-        height: 88%;
+-        min-height: 24;
+-        max-height: 40;
++        height: 92%;
++        min-height: 16;
++        max-height: 94%;
+         background: #0f172a;
+         border: heavy #38bdf8;
+         padding: 1 2;
+@@ -3250,30 +3345,34 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+         text-style: bold;
+         margin-bottom: 0;
+     }
++    #ws-body-scroll {
++        height: 1fr;
++        min-height: 6;
++    }
+     #ws-hint {
+         color: #94a3b8;
+-        margin-bottom: 1;
++        margin-bottom: 0;
+     }
+     #ws-quick-row {
+         height: auto;
+-        margin-bottom: 1;
++        margin-bottom: 0;
+         align-vertical: middle;
+     }
+     #ws-quick-row Button {
+         margin-right: 1;
+     }
+     #ws-quick-select {
+-        margin-bottom: 1;
++        margin-bottom: 0;
+     }
+     #ws-path-input {
+-        margin-bottom: 1;
++        margin-bottom: 0;
+     }
+     #ws-browsing-label {
+         color: #7dd3fc;
+         margin-bottom: 0;
+     }
+     #ws-dir-list {
+-        height: 1fr;
++        height: 8;
+         min-height: 4;
+         border: round #1e293b;
+         background: #090e1a;
+@@ -3311,40 +3410,41 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+     def compose(self) -> ComposeResult:
+         with Vertical(id="ws-dialog"):
+             yield Static("Select Workspace Directory (${workspace})", id="ws-title", markup=False)
+-            yield Static(
+-                "Pick a quick location, click a folder below, or type a path.",
+-                id="ws-hint",
+-                markup=False,
+-            )
+-            with Horizontal(id="ws-quick-row"):
+-                yield Button("Up (..)", id="btn-ws-up")
+-                yield Button("Home (~)", id="btn-ws-home")
+-                yield Button("Current (cwd)", id="btn-ws-cwd")
+-            ws_values = {val for _lbl, val in self._quick_options}
+-            cur_str = str(self._current_workspace)
+-            quick_kwargs: dict[str, Any] = {
+-                "allow_blank": True,
+-                "prompt": "Jump to an available workspace location...",
+-                "id": "ws-quick-select",
+-            }
+-            if cur_str in ws_values:
+-                quick_kwargs["value"] = cur_str
+-                self._last_quick_value = cur_str
+-                self._initial_quick_value = cur_str
+-            yield Select(self._quick_options, **quick_kwargs)
+-            yield Input(
+-                value=cur_str,
+-                placeholder="Type or paste a directory path (shows matching folders below)",
+-                id="ws-path-input",
+-            )
+-            yield Static(
+-                _format_browsing_label(self._browsing_dir),
+-                id="ws-browsing-label",
+-                markup=False,
+-            )
+-            with ListView(id="ws-dir-list"):
+-                for label, _path_str in self._dir_entries:
+-                    yield ListItem(Static(label, markup=False))
++            with VerticalScroll(id="ws-body-scroll"):
++                yield Static(
++                    "Pick a quick location, click a folder below, or type a path.",
++                    id="ws-hint",
++                    markup=False,
++                )
++                with Horizontal(id="ws-quick-row"):
++                    yield Button("Up (..)", id="btn-ws-up")
++                    yield Button("Home (~)", id="btn-ws-home")
++                    yield Button("Current (cwd)", id="btn-ws-cwd")
++                ws_values = {val for _lbl, val in self._quick_options}
++                cur_str = str(self._current_workspace)
++                quick_kwargs: dict[str, Any] = {
++                    "allow_blank": True,
++                    "prompt": "Jump to an available workspace location...",
++                    "id": "ws-quick-select",
++                }
++                if cur_str in ws_values:
++                    quick_kwargs["value"] = cur_str
++                    self._last_quick_value = cur_str
++                    self._initial_quick_value = cur_str
++                yield Select(self._quick_options, **quick_kwargs)
++                yield Input(
++                    value=cur_str,
++                    placeholder="Type or paste a directory path (shows matching folders below)",
++                    id="ws-path-input",
++                )
++                yield Static(
++                    _format_browsing_label(self._browsing_dir),
++                    id="ws-browsing-label",
++                    markup=False,
++                )
++                with ListView(id="ws-dir-list"):
++                    for label, _path_str in self._dir_entries:
++                        yield ListItem(Static(label, markup=False))
+             yield Static("", id="ws-error", markup=False)
+             with Horizontal(id="ws-actions"):
+                 yield Button("Cancel", id="btn-ws-cancel")
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index 7d0f5d6..41572a7 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -1566,6 +1566,15 @@ class ClipboardInput(Input):
+             write_system_clipboard(selected)
+         self.delete_selection()
+ 
++    def _insert_or_replace_selection(self, clean: str) -> None:
++        selection = self.selection
++        if selection.is_empty:
++            self.insert_text_at_cursor(clean)
++        else:
++            lo = min(selection.start, selection.end)
++            hi = max(selection.start, selection.end)
++            self.replace(clean, lo, hi)
++
+     def action_paste(self) -> None:
+         raw = read_system_clipboard()
+         if not raw:
+@@ -1576,8 +1585,7 @@ class ClipboardInput(Input):
+         clean = _normalize_single_line_paste(raw)
+         if not clean:
+             return
+-        start, end = self.selection
+-        self.replace(clean, start, end)
++        self._insert_or_replace_selection(clean)
+ 
+     def _on_paste(self, event: events.Paste) -> None:
+         event.stop()
+@@ -1585,11 +1593,7 @@ class ClipboardInput(Input):
+         clean = _normalize_single_line_paste(event.text)
+         if not clean:
+             return
+-        selection = self.selection
+-        if selection.is_empty:
+-            self.insert_text_at_cursor(clean)
+-        else:
+-            self.replace(clean, *selection)
++        self._insert_or_replace_selection(clean)
+ 
+     def get_component_styles(self, *names: str) -> Any:
+         try:
+@@ -1744,8 +1748,14 @@ class PromptTextArea(ClipboardTextArea):
+         return True
+ 
+     def _sync_composer_height(self) -> None:
+-        line_count = max(1, self.text.count("\n") + 1)
+-        target_height = min(self.MAX_HEIGHT, max(self.MIN_HEIGHT, line_count + 2))
++        explicit_lines = max(1, self.text.count("\n") + 1)
++        wrapped_lines = explicit_lines
++        if self.is_mounted:
++            wrapped_doc = getattr(self, "wrapped_document", None)
++            wrapped_h = getattr(wrapped_doc, "height", None)
++            if isinstance(wrapped_h, int) and wrapped_h > wrapped_lines:
++                wrapped_lines = wrapped_h
++        target_height = min(self.MAX_HEIGHT, max(self.MIN_HEIGHT, wrapped_lines + 2))
+         self.styles.height = target_height
+ 
+     def on_mount(self) -> None:
+@@ -1754,6 +1764,12 @@ class PromptTextArea(ClipboardTextArea):
+     def _on_text_area_changed(self, event: TextArea.Changed) -> None:
+         self._sync_composer_height()
+ 
++    def _has_pending_attachments(self) -> bool:
++        try:
++            return bool(getattr(self.app, "_pending_attachments", None))
++        except Exception:
++            return False
++
+     async def _on_key(self, event: events.Key) -> None:
+         if self.read_only:
+             return
+@@ -1761,7 +1777,7 @@ class PromptTextArea(ClipboardTextArea):
+         if key == "enter":
+             event.stop()
+             event.prevent_default()
+-            if self.text.strip():
++            if self.text.strip() or self._has_pending_attachments():
+                 self.post_message(self.Submitted(self, self.text))
+             return
+         if key in self._NEWLINE_KEYS:
+diff --git a/tests/test_v032_bugfixes_and_ux.py b/tests/test_v032_bugfixes_and_ux.py
+new file mode 100644
+index 0000000..32610b2
+--- /dev/null
++++ b/tests/test_v032_bugfixes_and_ux.py
+@@ -0,0 +1,302 @@
++"""Regression tests for v0.3.2 bug fixes, security hardening, and TUI UI/UX improvements."""
++
++from __future__ import annotations
++
++import asyncio
++import importlib.util
++import shutil
++import subprocess
++from pathlib import Path
++
++import pytest
++from em_harness.config import HarnessSettings, save_settings
++from em_harness.llm.base import LLMProvider, LLMResponse, StreamChunk
++from em_harness.security.secrets import SecretVault
++from em_harness.tools.fetch import _assert_not_metadata_url
++from em_harness.tools.shell import run_shell_tool
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.modals import (
++    ApprovalPolicyModal,
++    AttachFileModal,
++    EditMessageModal,
++    ModePickerModal,
++    SecretsModal,
++    SettingsModal,
++    WorkspacePickerModal,
++)
++from em_harness.tui.widgets import AssistantResponseBox, ClipboardInput, PromptTextArea
++from textual.widgets import Button, ListView, Static
++
++
++def _load_patch_runner():
++    script_path = Path(__file__).resolve().parent.parent / "scripts" / "apply_patches.py"
++    spec = importlib.util.spec_from_file_location("apply_patches_v032", script_path)
++    assert spec is not None and spec.loader is not None
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++@pytest.mark.skipif(shutil.which("git") is None, reason="git binary not available")
++def test_apply_patches_check_only_supports_stacked_patches(tmp_path: Path) -> None:
++    mod = _load_patch_runner()
++    repo = tmp_path / "repo"
++    repo.mkdir()
++    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
++    target = repo / "app.txt"
++    target.write_text("alpha\n", encoding="utf-8")
++
++    patches_dir = repo / "patches"
++    patches_dir.mkdir()
++    (patches_dir / "0001-first.patch").write_text(
++        "--- a/app.txt\n+++ b/app.txt\n@@ -1 +1,2 @@\n alpha\n+beta\n",
++        encoding="utf-8",
++    )
++    (patches_dir / "0002-second.patch").write_text(
++        "--- a/app.txt\n+++ b/app.txt\n@@ -1,2 +1,3 @@\n alpha\n beta\n+gamma\n",
++        encoding="utf-8",
++    )
++
++    checked = mod.apply_all_patches(repo, patches_dir, check_only=True)
++    assert checked == ["0001-first.patch", "0002-second.patch"]
++    # Working tree remains untouched during --check
++    assert target.read_text(encoding="utf-8") == "alpha\n"
++
++
++def test_fetch_blocks_ipv4_mapped_and_link_local_metadata_addresses() -> None:
++    with pytest.raises(ValueError, match="blocked"):
++        _assert_not_metadata_url("http://[::ffff:169.254.169.254]/latest/meta-data/")
++    with pytest.raises(ValueError, match="blocked"):
++        _assert_not_metadata_url("http://169.254.1.10/secret")
++    with pytest.raises(ValueError, match="blocked"):
++        _assert_not_metadata_url("http://[fe80::1]/metadata")
++    # Normal URLs remain allowed
++    _assert_not_metadata_url("https://example.com/docs")
++
++
++@pytest.mark.asyncio
++async def test_shell_tool_redacts_rootfs_runner_output(tmp_path: Path) -> None:
++    vault = SecretVault(fallback_path=tmp_path / "vault.json", use_keyring=False)
++    vault.set_secret("DEMO_SECRET", "super-secret-token-9999")
++
++    class _FakeResult:
++        command = "echo super-secret-token-9999"
++        cwd = "/workspace"
++        exit_code = 0
++        truncated = False
++        stdout = "output: \x1b[31msuper-secret-token-9999\x1b[0m"
++        stderr = ""
++        image_name = "ubuntu:24.04"
++        backend = "fake"
++
++    class _FakeRunner:
++        async def execute(self, command: str, cwd: str = ".") -> _FakeResult:
++            return _FakeResult()
++
++    res = await run_shell_tool(
++        workspace=tmp_path,
++        arguments={"command": "echo super-secret-token-9999"},
++        vault=vault,
++        rootfs_runner=_FakeRunner(),
++    )
++    assert "super-secret-token-9999" not in res["stdout"]
++    assert "super-secret-token-9999" not in res["command"]
++    assert "\x1b" not in res["stdout"]
++    assert "[REDACTED_SECRET]" in res["stdout"]
++
++
++@pytest.mark.asyncio
++async def test_settings_modal_preserves_oci_and_memory_fields(tmp_path: Path) -> None:
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    home = tmp_path / "home"
++    initial = HarnessSettings(
++        workspace_backend="oci",
++        workspace_image="alpine:3.20",
++        workspace_mount_mode="bind",
++        sandbox_idle_timeout_seconds=120.0,
++        auto_memory_reclaim_enabled=False,
++        auto_memory_reclaim_interval_seconds=60.0,
++    )
++    save_settings(initial, harness_home=home)
++
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++    async with app.run_test(size=(120, 36)) as pilot:
++        await pilot.pause()
++        app.action_open_settings()
++        await pilot.pause()
++        assert isinstance(app.screen, SettingsModal)
++        await pilot.click("#save")
++        await pilot.pause()
++
++        assert app.settings.workspace_backend == "oci"
++        assert app.settings.workspace_image == "alpine:3.20"
++        assert app.settings.workspace_mount_mode == "bind"
++        assert app.settings.sandbox_idle_timeout_seconds == 120.0
++        assert app.settings.auto_memory_reclaim_enabled is False
++        assert app.settings.auto_memory_reclaim_interval_seconds == 60.0
++
++
++@pytest.mark.asyncio
++async def test_modals_and_action_bar_unclipped_on_80x24_terminal(tmp_path: Path) -> None:
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    (ws / "alpha.py").write_text("print('a')\n", encoding="utf-8")
++    (ws / "beta.md").write_text("# beta\n", encoding="utf-8")
++    home = tmp_path / "home"
++
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++    async with app.run_test(size=(80, 24)) as pilot:
++        await pilot.pause()
++
++        # Action bar allows horizontal scrolling so narrow terminals don't lose buttons
++        action_bar = app.query_one("#action-bar")
++        assert action_bar.styles.overflow_x == "auto"
++
++        # ApprovalPolicyModal Cancel button stays visible inside 80x24
++        app.action_open_approval_policy()
++        await pilot.pause()
++        assert isinstance(app.screen, ApprovalPolicyModal)
++        assert app.screen.query_one("#cancel", Button).region.bottom <= 24
++        app.screen.dismiss(None)
++        await pilot.pause()
++
++        # WorkspacePickerModal Select button stays visible inside 80x24
++        app.action_open_workspace()
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++        assert app.screen.query_one("#btn-ws-select", Button).region.bottom <= 24
++        app.screen.dismiss(None)
++        await pilot.pause()
++
++        # SecretsModal Save button stays visible, focuses #sec-key, and uses semantic error class
++        app.action_open_secrets()
++        await pilot.pause()
++        assert isinstance(app.screen, SecretsModal)
++        assert app.screen.query_one("#save", Button).region.bottom <= 24
++        assert app.focused is app.screen.query_one("#sec-key", ClipboardInput)
++        await pilot.click("#save")
++        await pilot.pause()
++        assert app.screen.query_one("#sec-status", Static).has_class("status-error")
++        app.screen.dismiss(True)
++        await pilot.pause()
++
++        # AttachFileModal stays visible AND filters files live as the user types
++        app.action_attach_file()
++        await pilot.pause()
++        assert isinstance(app.screen, AttachFileModal)
++        assert app.screen.query_one("#btn-attach-confirm", Button).region.bottom <= 24
++        inp = app.screen.query_one("#attach-path-input", ClipboardInput)
++        inp.value = "beta"
++        await pilot.pause()
++        lv = app.screen.query_one("#attach-list", ListView)
++        assert len(lv.children) == 1
++        app.screen.dismiss(None)
++        await pilot.pause()
++
++        # ModePickerModal gives editor pane adequate width on 80-col terminal
++        app.action_open_modes()
++        await pilot.pause()
++        assert isinstance(app.screen, ModePickerModal)
++        assert app.screen.query_one("#mode-detail-scroll").region.width >= 35
++        app.screen.dismiss(None)
++        await pilot.pause()
++
++        # EditMessageModal with selection context keeps Save button visible inside 80x24
++        app.push_screen(
++            EditMessageModal(role="user", full_text="hello world", selection_start=0, selection_end=5)
++        )
++        await pilot.pause()
++        assert app.screen.query_one("#btn-edit-save", Button).region.bottom <= 24
++        app.screen.dismiss(None)
++        await pilot.pause()
++
++        # Focus returns to composer after closing modals
++        assert app.focused is app.query_one("#prompt-input", PromptTextArea)
++
++
++@pytest.mark.asyncio
++async def test_attachment_only_enter_submits_and_stopped_partial_message_deletable(
++    tmp_path: Path,
++) -> None:
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    (ws / "sample.txt").write_text("sample content\n", encoding="utf-8")
++    home = tmp_path / "home"
++
++    entered = asyncio.Event()
++    release = asyncio.Event()
++
++    class _SlowStreamProvider(LLMProvider):
++        def build_request(self, *, system_prompt, messages, tools=None):
++            return ("http://localhost/chat", {}, {})
++
++        def parse_response(self, data):
++            return LLMResponse(content="done")
++
++        async def complete(self, *, system_prompt, messages, tools=None):
++            return LLMResponse(content="done")
++
++        async def stream_complete(
++            self, *, system_prompt, messages, tools=None, on_chunk=None
++        ):
++            if on_chunk is not None:
++                on_chunk(StreamChunk(kind="content", text="Partial streamed reply"))
++            entered.set()
++            await release.wait()
++            return LLMResponse(content="Partial streamed reply")
++
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++    app.settings.llm.model = "gpt-4o"
++    app.settings.llm.stream_enabled = True
++    app._create_llm_provider = lambda: _SlowStreamProvider(  # type: ignore[method-assign]
++        base_url="http://localhost", model="gpt-4o", api_key=""
++    )
++
++    async with app.run_test(size=(120, 36)) as pilot:
++        await pilot.pause()
++        # Thinking banner safely disables Rich markup even with brackets in model/phase
++        app._set_thinking_banner(True, phase="Running [bold]tool[/bold]")
++        await pilot.pause()
++        app._set_thinking_banner(False)
++
++        # Stage attachment with empty prompt and press Enter -> should submit!
++        att = app.attach_file("sample.txt")
++        assert att is not None
++        composer = app.query_one("#prompt-input", PromptTextArea)
++        composer.focus()
++        assert composer.value == ""
++        await pilot.press("enter")
++
++        await asyncio.wait_for(entered.wait(), timeout=5.0)
++        await pilot.pause()
++        # Cancel generation mid-stream
++        app.action_stop_generation()
++        await pilot.pause()
++
++        # Partial assistant message should have a valid id and be linked to the UI box
++        assistant_msgs = [m for m in app.mode_manager.conversation if m.role == "assistant"]
++        assert len(assistant_msgs) == 1
++        assert assistant_msgs[0].id
++        boxes = list(app.query(AssistantResponseBox))
++        assert len(boxes) == 1
++        assert boxes[0].message_id == assistant_msgs[0].id
++        assert boxes[0].message_index is not None
++
++        # Deleting that stopped assistant message succeeds cleanly
++        assert app.delete_message_at_index(boxes[0].message_index) is True
++        assert all(m.role != "assistant" for m in app.mode_manager.conversation)
++
++
++def test_mode_manager_set_workspace_resets_eval_gate(tmp_path: Path) -> None:
++    ws1 = tmp_path / "ws1"
++    ws2 = tmp_path / "ws2"
++    ws1.mkdir()
++    ws2.mkdir()
++    home = tmp_path / "home"
++    app = EMHarnessApp(workspace=ws1, harness_home=home)
++    gate1 = app.mode_manager.get_eval_gate()
++    assert gate1.workspace == ws1.resolve()
++    app.mode_manager.set_workspace(ws2)
++    gate2 = app.mode_manager.get_eval_gate()
++    assert gate2.workspace == ws2.resolve()
