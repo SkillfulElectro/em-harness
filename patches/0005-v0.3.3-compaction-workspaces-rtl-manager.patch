@@ -580,10 +580,10 @@ index 41bcee2..2140295 100644
                  if fn():
 diff --git a/src/em_harness/runtime/team_manager.py b/src/em_harness/runtime/team_manager.py
 new file mode 100644
-index 0000000..0e7950a
+index 0000000..3f0680a
 --- /dev/null
 +++ b/src/em_harness/runtime/team_manager.py
-@@ -0,0 +1,624 @@
+@@ -0,0 +1,653 @@
 +"""Boss / Manager Multi-Agent Orchestrator running multiple agents on the SAME workspace.
 +
 +Design guarantees:
@@ -628,8 +628,17 @@ index 0000000..0e7950a
 +    return datetime.now(UTC).replace(microsecond=0).isoformat()
 +
 +
-+def _normalize_rel_path(raw_path: str) -> str:
-+    cleaned = str(raw_path or ".").replace("\\", "/").strip()
++def _normalize_rel_path(raw_path: str, workspace_root: Path | None = None) -> str:
++    text = str(raw_path or ".").strip()
++    if workspace_root is not None and text:
++        try:
++            candidate = Path(text)
++            if candidate.is_absolute():
++                rel = candidate.resolve(strict=False).relative_to(workspace_root.resolve(strict=False))
++                text = rel.as_posix()
++        except Exception:
++            pass
++    cleaned = text.replace("\\", "/").strip()
 +    while cleaned.startswith("./"):
 +        cleaned = cleaned[2:]
 +    return cleaned.lstrip("/") or "."
@@ -638,13 +647,22 @@ index 0000000..0e7950a
 +class WorkspaceLockTable:
 +    """Coordinates per-path locks and file-edit ownership across agents on the same workspace."""
 +
-+    def __init__(self) -> None:
++    def __init__(self, workspace_root_getter: Callable[[], Path] | None = None) -> None:
 +        self._locks: dict[str, asyncio.Lock] = {}
 +        self._last_writer: dict[str, str] = {}
 +        self._write_history: list[dict[str, str]] = []
++        self._workspace_root_getter = workspace_root_getter
++
++    def _current_workspace_root(self) -> Path | None:
++        if self._workspace_root_getter is None:
++            return None
++        try:
++            return self._workspace_root_getter()
++        except Exception:
++            return None
 +
 +    def lock_for(self, rel_path: str) -> asyncio.Lock:
-+        key = _normalize_rel_path(rel_path)
++        key = _normalize_rel_path(rel_path, self._current_workspace_root())
 +        lock = self._locks.get(key)
 +        if lock is None:
 +            lock = asyncio.Lock()
@@ -653,7 +671,7 @@ index 0000000..0e7950a
 +
 +    def record_write(self, agent_id: str, rel_path: str) -> str | None:
 +        """Record a file write by ``agent_id`` and return a conflict warning if another agent edited it."""
-+        key = _normalize_rel_path(rel_path)
++        key = _normalize_rel_path(rel_path, self._current_workspace_root())
 +        prev = self._last_writer.get(key)
 +        self._last_writer[key] = agent_id
 +        self._write_history.append({"ts": _utc_iso(), "agent_id": agent_id, "path": key})
@@ -725,7 +743,13 @@ index 0000000..0e7950a
 +
 +    def __init__(self, parent_manager: Any) -> None:
 +        self._parent = parent_manager
-+        self.locks = WorkspaceLockTable()
++        self.locks = WorkspaceLockTable(
++            workspace_root_getter=lambda: (
++                parent_manager.effective_workspace()
++                if hasattr(parent_manager, "effective_workspace")
++                else parent_manager.workspace
++            )
++        )
 +        self._records: dict[str, ManagedAgentRecord] = {}
 +        self._tasks: dict[str, asyncio.Task[None]] = {}
 +        self._on_status_change: Callable[[ManagedAgentRecord], None] | None = None
@@ -1033,12 +1057,17 @@ index 0000000..0e7950a
 +                def _on_tool_event(tool_name: str, outcome: dict[str, Any]) -> None:
 +                    # Track file writes across agents sharing the workspace
 +                    write_path = None
-+                    if tool_name in {"write_file", "edit_file", "create_directory", "delete_file"}:
++                    if tool_name in {"write_file", "append_file", "edit_file", "create_directory", "delete_file"}:
 +                        write_path = outcome.get("path") or outcome.get("file")
-+                    elif tool_name in {"move_file"}:
++                    elif tool_name in {"move_file", "copy_file"}:
 +                        write_path = outcome.get("destination") or outcome.get("path")
 +                    if isinstance(write_path, str) and write_path.strip():
-+                        norm = _normalize_rel_path(write_path)
++                        ws_root = (
++                            child_manager.effective_workspace()
++                            if child_manager is not None and hasattr(child_manager, "effective_workspace")
++                            else self._parent.workspace
++                        )
++                        norm = _normalize_rel_path(write_path, ws_root)
 +                        if norm not in record.touched_files:
 +                            record.touched_files.append(norm)
 +                        warn = self.locks.record_write(record.agent_id, norm)
@@ -3072,9 +3101,18 @@ index 0000000..b85ed51
 +    "shape_arabic_persian",
 +]
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index f4189e5..a8a1d9d 100644
+index f4189e5..30669bc 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
+@@ -14,7 +14,7 @@ from textual.binding import Binding
+ from textual.containers import Horizontal, Vertical, VerticalScroll
+ from textual.css.query import NoMatches
+ from textual.screen import ModalScreen
+-from textual.widgets import Button, Label, ListItem, ListView, Select, Static, Switch
++from textual.widgets import Button, Checkbox, Label, ListItem, ListView, Select, Static, Switch
+ 
+ from em_harness.config import (
+     DEFAULT_ENDPOINTS,
 @@ -57,6 +57,7 @@ from em_harness.security.approval import (
  )
  from em_harness.security.paths import canonicalize_workspace
@@ -3173,7 +3211,7 @@ index f4189e5..a8a1d9d 100644
          elif bid.startswith("del--"):
              sid = bid[len("del--") :]
              if self._pending_delete_id != sid:
-@@ -3320,19 +3357,18 @@ class AttachFileModal(ModalScreen[str | None]):
+@@ -3320,25 +3357,24 @@ class AttachFileModal(ModalScreen[str | None]):
  
  
  
@@ -3192,42 +3230,66 @@ index f4189e5..a8a1d9d 100644
      #ws-dialog {
 -        width: 92;
 -        max-width: 94%;
-+        width: 94;
+-        height: 92%;
++        width: 96;
 +        max-width: 95%;
-         height: 92%;
++        height: 94%;
          min-height: 16;
-         max-height: 94%;
-@@ -3372,12 +3408,36 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+-        max-height: 94%;
++        max-height: 96%;
+         background: #0f172a;
+         border: heavy #38bdf8;
+-        padding: 1 2;
++        padding: 0 2;
+     }
+     #ws-title {
+         color: #f8fafc;
+@@ -3372,12 +3408,50 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
          margin-bottom: 0;
      }
      #ws-dir-list {
 -        height: 8;
-+        height: 7;
-         min-height: 4;
+-        min-height: 4;
++        height: 4;
++        min-height: 3;
          border: round #1e293b;
          background: #090e1a;
-+        margin-bottom: 1;
-+    }
+         margin-bottom: 0;
+     }
 +    #ws-virtual-section {
 +        height: auto;
 +        border: round #1e3a5f;
 +        background: #0b1324;
-+        padding: 1;
-+        margin-top: 1;
++        padding: 0 1;
++        margin-top: 0;
 +    }
 +    #ws-virtual-title {
 +        color: #7dd3fc;
 +        text-style: bold;
-         margin-bottom: 0;
-     }
++        margin-bottom: 0;
++    }
 +    #ws-virtual-status {
 +        color: #cbd5e1;
-+        margin-bottom: 1;
++        margin-bottom: 0;
 +    }
 +    .ws-virtual-row {
 +        height: auto;
-+        margin-bottom: 1;
++        margin-bottom: 0;
 +        align-vertical: middle;
++    }
++    .ws-virtual-row Input {
++        width: 1fr;
++        margin-right: 1;
++    }
++    .ws-virtual-row Select {
++        width: 1fr;
++        margin-right: 1;
++    }
++    #ws-import-path {
++        width: 2fr;
++    }
++    #ws-import-name {
++        width: 1fr;
 +    }
 +    .ws-virtual-row Button {
 +        margin-right: 1;
@@ -3235,7 +3297,16 @@ index f4189e5..a8a1d9d 100644
      #ws-error {
          color: #fca5a5;
          height: auto;
-@@ -3393,9 +3453,23 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+@@ -3385,7 +3459,7 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+     }
+     #ws-actions {
+         height: auto;
+-        margin-top: 1;
++        margin-top: 0;
+         align-horizontal: right;
+     }
+     #ws-actions Button {
+@@ -3393,9 +3467,23 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
      }
      """
  
@@ -3260,7 +3331,7 @@ index f4189e5..a8a1d9d 100644
          self._quick_options = discover_workspace_options(self._current_workspace)
          self._browsing_dir, self._dir_entries = list_directory_suggestions(
              str(self._current_workspace),
-@@ -3409,10 +3483,10 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+@@ -3409,10 +3497,10 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
  
      def compose(self) -> ComposeResult:
          with Vertical(id="ws-dialog"):
@@ -3273,7 +3344,7 @@ index f4189e5..a8a1d9d 100644
                      id="ws-hint",
                      markup=False,
                  )
-@@ -3445,6 +3519,73 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+@@ -3445,6 +3533,73 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
                  with ListView(id="ws-dir-list"):
                      for label, _path_str in self._dir_entries:
                          yield ListItem(Static(label, markup=False))
@@ -3304,40 +3375,40 @@ index f4189e5..a8a1d9d 100644
 +                            )
 +                    if self._available_oci_images:
 +                        img_opts = [(img, img) for img in self._available_oci_images]
-+                        yield Select(
-+                            img_opts,
-+                            allow_blank=True,
-+                            prompt="Select an existing local OCI image...",
-+                            id="ws-oci-image-select",
-+                        )
 +                        with Horizontal(classes="ws-virtual-row"):
++                            yield Select(
++                                img_opts,
++                                allow_blank=True,
++                                prompt="Select an existing local OCI image...",
++                                id="ws-oci-image-select",
++                            )
 +                            yield Button("Attach Selected Image", id="btn-ws-use-image")
 +                    yield Static(
-+                        "Import your own Docker/OCI image (.tar / .tar.gz from `docker save` or OCI layout):",
++                        "Import Docker/OCI image (.tar / .tar.gz from `docker save` or OCI layout):",
 +                        markup=False,
 +                    )
-+                    yield Input(
-+                        value="",
-+                        placeholder="/path/to/my-image.tar or .tar.gz",
-+                        id="ws-import-path",
-+                    )
-+                    yield Input(
-+                        value="",
-+                        placeholder="Optional image name:tag (e.g. my-dev:latest)",
-+                        id="ws-import-name",
-+                    )
 +                    with Horizontal(classes="ws-virtual-row"):
++                        yield Input(
++                            value="",
++                            placeholder="/path/to/my-image.tar or .tar.gz",
++                            id="ws-import-path",
++                        )
++                        yield Input(
++                            value="",
++                            placeholder="Optional name:tag",
++                            id="ws-import-name",
++                        )
 +                        yield Button("Import & Use Image", id="btn-ws-import-image", variant="success")
 +                    yield Static(
 +                        "Export active virtual workspace (Docker-loadable .tar + SHA256SUMS):",
 +                        markup=False,
 +                    )
-+                    yield Input(
-+                        value=self._default_export_path,
-+                        placeholder="/path/to/exported-workspace.tar",
-+                        id="ws-export-path",
-+                    )
 +                    with Horizontal(classes="ws-virtual-row"):
++                        yield Input(
++                            value=self._default_export_path,
++                            placeholder="/path/to/exported-workspace.tar",
++                            id="ws-export-path",
++                        )
 +                        yield Button(
 +                            "Export Virtual Workspace",
 +                            id="btn-ws-export-oci",
@@ -3347,7 +3418,7 @@ index f4189e5..a8a1d9d 100644
              yield Static("", id="ws-error", markup=False)
              with Horizontal(id="ws-actions"):
                  yield Button("Cancel", id="btn-ws-cancel")
-@@ -3561,3 +3702,252 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+@@ -3561,3 +3716,252 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
          elif bid == "btn-ws-cwd":
              self._last_quick_value = None
              await self._set_input_path(str(Path.cwd().resolve()))
@@ -3757,10 +3828,10 @@ index 41572a7..49a0077 100644
      def value(self) -> str:
          """Backwards-compatible text accessor mirroring Textual Input.value."""
 diff --git a/tests/test_rsi_gates.py b/tests/test_rsi_gates.py
-index 7542f63..fee1759 100644
+index 7542f63..9007836 100644
 --- a/tests/test_rsi_gates.py
 +++ b/tests/test_rsi_gates.py
-@@ -36,7 +36,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+@@ -36,10 +36,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
  
  
  def test_five_module_mode_metadata_and_version_zero_new_deps() -> None:
@@ -3768,12 +3839,16 @@ index 7542f63..fee1759 100644
 +    assert __version__ == "0.3.3"
      repo_root = Path(__file__).resolve().parent.parent
      pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-     assert 'version = "0.3.1"' in pyproject_text
+-    assert 'version = "0.3.1"' in pyproject_text
++    assert 'version = "0.3.3"' in pyproject_text
+     # Ensure zero Docker/container/extra third-party deps were added
+     assert "docker" not in pyproject_text.lower()
+     assert "podman" not in pyproject_text.lower()
 diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
-index 466f4c3..5a9dbf8 100644
+index 466f4c3..1372eeb 100644
 --- a/tests/test_streaming_and_tui.py
 +++ b/tests/test_streaming_and_tui.py
-@@ -33,7 +33,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
  
  
  def test_release_version_is_0_1_4() -> None:
@@ -3782,63 +3857,88 @@ index 466f4c3..5a9dbf8 100644
      pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
          encoding="utf-8"
      )
+-    assert 'version = "0.3.1"' in pyproject_text
++    assert 'version = "0.3.3"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.3.1" in app._format_status_bar()
++        assert "v0.3.3" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
 diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
-index 29fea96..a27327f 100644
+index 29fea96..2c4eaeb 100644
 --- a/tests/test_upgrade_conversation_editing.py
 +++ b/tests/test_upgrade_conversation_editing.py
-@@ -278,7 +278,7 @@ def test_release_version_bumped_to_v021() -> None:
+@@ -278,8 +278,8 @@ def test_release_version_bumped_to_v021() -> None:
      from em_harness import __version__
  
      repo_root = Path(__file__).resolve().parent.parent
 -    assert __version__ == "0.3.1"
+-    assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
 +    assert __version__ == "0.3.3"
-     assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.3"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
      readme = (repo_root / "README.md").read_text(encoding="utf-8")
      assert "### v0.2.1 Highlights" in readme
+     assert "v0.3.1" in readme
 diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
-index 7b7ec14..d610c72 100644
+index 7b7ec14..25cd725 100644
 --- a/tests/test_v0110_audit_fixes.py
 +++ b/tests/test_v0110_audit_fixes.py
-@@ -71,7 +71,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
  
  
  def test_v0110_version_metadata() -> None:
 -    assert __version__ == "0.3.1"
 +    assert __version__ == "0.3.3"
      repo_root = Path(__file__).resolve().parent.parent
-     assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.3"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
      assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
 diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
-index e92f314..292febc 100644
+index e92f314..399b5b2 100644
 --- a/tests/test_v0111_ux_models_titles_errors.py
 +++ b/tests/test_v0111_ux_models_titles_errors.py
-@@ -51,7 +51,7 @@ from em_harness.tui.widgets import (
+@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
  
  
  def test_v0111_version_metadata() -> None:
 -    assert __version__ == "0.3.1"
 +    assert __version__ == "0.3.3"
      repo_root = Path(__file__).resolve().parent.parent
-     assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.3"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
      readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.1.11 Highlights" in readme
+     assert "v0.1.11" in readme
 diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
-index 346701d..d8129ff 100644
+index 346701d..ea37a47 100644
 --- a/tests/test_v012_agent_and_tui.py
 +++ b/tests/test_v012_agent_and_tui.py
-@@ -61,7 +61,7 @@ EXPECTED_MCP_FS_TOOLS = {
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
  
  
  def test_version_is_0_1_2(tmp_path: Path) -> None:
 -    assert __version__ == "0.3.1"
 +    assert __version__ == "0.3.3"
      pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-     assert 'version = "0.3.1"' in pyproject_text
+-    assert 'version = "0.3.1"' in pyproject_text
++    assert 'version = "0.3.3"' in pyproject_text
  
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
 diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
-index 20ceac6..195301f 100644
+index 20ceac6..30ca32c 100644
 --- a/tests/test_v013_ux_and_providers.py
 +++ b/tests/test_v013_ux_and_providers.py
-@@ -44,7 +44,7 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
  
  
  def test_release_version_is_0_1_4() -> None:
@@ -3847,11 +3947,16 @@ index 20ceac6..195301f 100644
      pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
          encoding="utf-8"
      )
+-    assert 'version = "0.3.1"' in pyproject_text
++    assert 'version = "0.3.3"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
 diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
-index 5084768..2771099 100644
+index 5084768..a23c688 100644
 --- a/tests/test_v014_stats_compact_send_approval.py
 +++ b/tests/test_v014_stats_compact_send_approval.py
-@@ -194,7 +194,7 @@ class _GatedStreamingProvider(LLMProvider):
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
  
  
  def test_release_version_is_0_1_4() -> None:
@@ -3860,11 +3965,16 @@ index 5084768..2771099 100644
      pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
          encoding="utf-8"
      )
+-    assert 'version = "0.3.1"' in pyproject_text
++    assert 'version = "0.3.3"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
 diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
-index 9ed1365..fd20d28 100644
+index 9ed1365..67684bf 100644
 --- a/tests/test_v015_max_tokens_compact_multiline.py
 +++ b/tests/test_v015_max_tokens_compact_multiline.py
-@@ -78,7 +78,7 @@ class _EchoProvider(LLMProvider):
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
  
  
  def test_release_version_is_0_1_5() -> None:
@@ -3873,11 +3983,25 @@ index 9ed1365..fd20d28 100644
      pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
          encoding="utf-8"
      )
+-    assert 'version = "0.3.1"' in pyproject_text
++    assert 'version = "0.3.3"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -369,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.3.1" in ver_proc.stdout
++    assert "0.3.3" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
 diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
-index cc36c92..d46f3eb 100644
+index cc36c92..faadd4e 100644
 --- a/tests/test_v016_context_modes_markitdown_tui.py
 +++ b/tests/test_v016_context_modes_markitdown_tui.py
-@@ -98,7 +98,7 @@ class _MultiTurnUsageProvider(LLMProvider):
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
  
  
  def test_release_version_is_0_1_6() -> None:
@@ -3886,11 +4010,16 @@ index cc36c92..d46f3eb 100644
      pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
          encoding="utf-8"
      )
+-    assert 'version = "0.3.1"' in pyproject_text
++    assert 'version = "0.3.3"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
 diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
-index 42d1f64..0a6132c 100644
+index 42d1f64..5c93454 100644
 --- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
 +++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
-@@ -215,7 +215,7 @@ class _ToolInspectorLLM(LLMProvider):
+@@ -215,11 +215,11 @@ class _ToolInspectorLLM(LLMProvider):
  def test_release_version_is_0_1_7() -> None:
      from em_harness.mcp.client import parse_mcp_cli_args
  
@@ -3899,18 +4028,25 @@ index 42d1f64..0a6132c 100644
      pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
          encoding="utf-8"
      )
+-    assert 'version = "0.3.1"' in pyproject_text
++    assert 'version = "0.3.3"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
 diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
-index 8026b51..3f2935c 100644
+index 8026b51..c6d8b9f 100644
 --- a/tests/test_v019_mcp_tools_skills_header_compact.py
 +++ b/tests/test_v019_mcp_tools_skills_header_compact.py
-@@ -151,7 +151,7 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+@@ -151,8 +151,8 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
  
  def test_v019_version_bump() -> None:
      root = Path(__file__).resolve().parent.parent
 -    assert __version__ == "0.3.1"
+-    assert 'version = "0.3.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
 +    assert __version__ == "0.3.3"
-     assert 'version = "0.3.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.3"' in (root / "pyproject.toml").read_text(encoding="utf-8")
      assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
+ 
  
 @@ -456,7 +456,7 @@ async def test_compact_button_shows_live_animation_and_phases(tmp_path: Path) ->
          # While compacting: CompactionActivityBox is animating AND Compact button indicates progress
@@ -3922,18 +4058,20 @@ index 8026b51..3f2935c 100644
  
          # Release the compaction provider and wait for compaction to finish cleanly
 diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
-index 1aa5caf..bdf2a9f 100644
+index 1aa5caf..4c95ccf 100644
 --- a/tests/test_v022_fixes_and_features.py
 +++ b/tests/test_v022_fixes_and_features.py
-@@ -49,7 +49,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+@@ -49,8 +49,8 @@ from em_harness.versioning.git_store import DulwichConfigStore
  
  def test_release_version_bumped_to_v022() -> None:
      repo_root = Path(__file__).resolve().parent.parent
 -    assert __version__ == "0.3.1"
+-    assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
 +    assert __version__ == "0.3.3"
-     assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.3"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
      readme = (repo_root / "README.md").read_text(encoding="utf-8")
      assert "### v0.2.2 Highlights" in readme
+     assert "v0.2.2" in readme
 diff --git a/tests/test_v033_features.py b/tests/test_v033_features.py
 new file mode 100644
 index 0000000..bf54244
