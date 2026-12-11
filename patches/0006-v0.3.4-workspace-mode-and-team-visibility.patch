@@ -1,0 +1,2638 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index e6863b2..8022306 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.3.3"
++version = "0.3.4"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index 91766b2..af06749 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.3.3"
++__version__ = "0.3.4"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index 5aaa7b5..ddfeb46 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -131,6 +131,7 @@ class ModeManager:
+         self._cta_distiller: Any | None = None
+         self._eval_gate: Any | None = None
+         self._team_orchestrator: Any | None = None
++        self._team_status_callback: Callable[[Any], None] | None = None
+         self._shared_workspace_locks: Any | None = None
+         self._team_agent_id: str | None = None
+         self._workspace_session_id: str = "default"
+@@ -310,12 +311,20 @@ class ModeManager:
+     def get_active_rootfs_runner(self) -> Any | None:
+         return self._rootfs_runner
+ 
++    def set_team_status_callback(self, callback: Callable[[Any], None] | None) -> None:
++        """Register a live status callback automatically applied to the lazy team orchestrator."""
++        self._team_status_callback = callback
++        if self._team_orchestrator is not None:
++            self._team_orchestrator.set_status_callback(callback)
++
+     def get_team_orchestrator(self) -> Any:
+         """Lazily create the Boss/Manager multi-agent orchestrator bound to this workspace."""
+         if self._team_orchestrator is None:
+             from em_harness.runtime.team_manager import WorkspaceAgentOrchestrator
+ 
+             self._team_orchestrator = WorkspaceAgentOrchestrator(self)
++            if self._team_status_callback is not None:
++                self._team_orchestrator.set_status_callback(self._team_status_callback)
+         return self._team_orchestrator
+ 
+     def effective_workspace(self) -> Path:
+diff --git a/src/em_harness/runtime/team_manager.py b/src/em_harness/runtime/team_manager.py
+index 3f0680a..ecd3583 100644
+--- a/src/em_harness/runtime/team_manager.py
++++ b/src/em_harness/runtime/team_manager.py
+@@ -36,12 +36,89 @@ MAX_TEAM_AGENTS = 12
+ MAX_AGENT_SUMMARY_CHARS = 4000
+ MAX_AGENT_ROUNDS = 24
+ MAX_AGENT_TOKENS = 48_000
++MAX_AGENT_ACTIVITY_EVENTS = 60
+ 
+ 
+ def _utc_iso() -> str:
+     return datetime.now(UTC).replace(microsecond=0).isoformat()
+ 
+ 
++def _utc_hms() -> str:
++    return datetime.now(UTC).strftime("%H:%M:%S")
++
++
++def _summarize_tool_args(tool_name: str, arguments: dict[str, Any] | None, *, redact: Callable[[str], str] | None = None) -> str:
++    """Return a compact, secret-redacted one-line preview of a tool invocation."""
++    args = arguments or {}
++    primary = ""
++    for key in ("path", "file", "file_path", "destination", "directory", "command", "cmd", "url", "query", "pattern", "agent_id", "name", "task", "message"):
++        val = args.get(key)
++        if isinstance(val, str) and val.strip():
++            primary = val.strip().replace("\n", " ")
++            break
++    if not primary and args:
++        parts: list[str] = []
++        for k, v in list(args.items())[:2]:
++            sval = str(v).replace("\n", " ").strip()
++            if len(sval) > 36:
++                sval = sval[:33] + "..."
++            parts.append(f"{k}={sval}")
++        primary = ", ".join(parts)
++    if redact is not None and primary:
++        primary = redact(primary)
++    primary = sanitize_terminal_text(primary)
++    if len(primary) > 72:
++        primary = primary[:69] + "..."
++    return f"{sanitize_terminal_text(tool_name)}({primary})" if primary else sanitize_terminal_text(tool_name)
++
++
++def _summarize_tool_outcome(tool_name: str, outcome: dict[str, Any] | Any, *, redact: Callable[[str], str] | None = None) -> tuple[bool, str]:
++    """Return (ok, concise_preview) for a tool execution outcome."""
++    if not isinstance(outcome, dict):
++        txt = sanitize_terminal_text(str(outcome))[:120]
++        return True, txt or "ok"
++    err = outcome.get("error")
++    if err:
++        raw_err = str(err).replace("\n", " ").strip()
++        if redact is not None:
++            raw_err = redact(raw_err)
++        clean_err = sanitize_terminal_text(raw_err)
++        if len(clean_err) > 140:
++            clean_err = clean_err[:137] + "..."
++        return False, f"error: {clean_err}"
++    bits: list[str] = []
++    status = outcome.get("status")
++    if isinstance(status, str) and status.strip():
++        bits.append(status.strip())
++    if "returncode" in outcome or "exit_code" in outcome:
++        rc = outcome.get("returncode", outcome.get("exit_code"))
++        bits.append(f"exit={rc}")
++    for key in ("path", "destination", "file"):
++        val = outcome.get(key)
++        if isinstance(val, str) and val.strip():
++            bits.append(val.strip())
++            break
++    if isinstance(outcome.get("matches"), list):
++        bits.append(f"{len(outcome['matches'])} match(es)")
++    elif isinstance(outcome.get("entries"), list):
++        bits.append(f"{len(outcome['entries'])} item(s)")
++    elif isinstance(outcome.get("content"), str) and outcome["content"]:
++        lines = outcome["content"].count("\n") + 1
++        bits.append(f"{lines} line(s)")
++    elif isinstance(outcome.get("stdout"), str) and outcome["stdout"].strip():
++        first_line = outcome["stdout"].strip().splitlines()[0]
++        if redact is not None:
++            first_line = redact(first_line)
++        bits.append(first_line[:80])
++    detail = " · ".join(bits) if bits else "ok"
++    if redact is not None:
++        detail = redact(detail)
++    detail = sanitize_terminal_text(detail)
++    if len(detail) > 140:
++        detail = detail[:137] + "..."
++    return True, detail
++
++
+ def _normalize_rel_path(raw_path: str, workspace_root: Path | None = None) -> str:
+     text = str(raw_path or ".").strip()
+     if workspace_root is not None and text:
+@@ -130,6 +207,10 @@ class ManagedAgentRecord:
+     trace_path: Path | None = None
+     started_at: str = ""
+     finished_at: str = ""
++    current_action: str = ""
++    tool_calls_count: int = 0
++    activity_log: list[dict[str, Any]] = field(default_factory=list)
++    last_updated_at: str = ""
+ 
+     def to_dict(self) -> dict[str, Any]:
+         return {
+@@ -141,14 +222,18 @@ class ManagedAgentRecord:
+             "status": self.status,
+             "rounds_used": self.rounds_used,
+             "tokens_used": self.tokens_used,
++            "tool_calls_count": self.tool_calls_count,
++            "current_action": self.current_action,
+             "summary": self.summary,
+             "error": self.error,
+             "touched_files": list(self.touched_files),
+             "conflict_warnings": list(self.conflict_warnings),
+             "directives_count": len(self.directives),
++            "activity_log": [dict(ev) for ev in self.activity_log],
+             "trace_path": str(self.trace_path) if self.trace_path else "",
+             "started_at": self.started_at,
+             "finished_at": self.finished_at,
++            "last_updated_at": self.last_updated_at,
+         }
+ 
+ 
+@@ -210,6 +295,78 @@ class WorkspaceAgentOrchestrator:
+             with path.open("a", encoding="utf-8") as fh:
+                 fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+ 
++    def _redact(self, text: str) -> str:
++        vault = getattr(self._parent, "vault", None)
++        if vault is not None and hasattr(vault, "redact"):
++            with contextlib.suppress(Exception):
++                return str(vault.redact(text))
++        return text
++
++    def _record_activity(
++        self,
++        record: ManagedAgentRecord,
++        kind: str,
++        message: str,
++        *,
++        detail: str = "",
++        current_action: str | None = None,
++        write_trace: bool = False,
++        trace_extra: dict[str, Any] | None = None,
++    ) -> None:
++        clean_msg = sanitize_terminal_text(self._redact(message)).strip()
++        clean_detail = sanitize_terminal_text(self._redact(detail)).strip()
++        if len(clean_msg) > 220:
++            clean_msg = clean_msg[:217] + "..."
++        if len(clean_detail) > 280:
++            clean_detail = clean_detail[:277] + "..."
++        ts_iso = _utc_iso()
++        entry: dict[str, Any] = {
++            "ts": _utc_hms(),
++            "kind": kind,
++            "message": clean_msg,
++        }
++        if clean_detail:
++            entry["detail"] = clean_detail
++        record.activity_log.append(entry)
++        if len(record.activity_log) > MAX_AGENT_ACTIVITY_EVENTS:
++            del record.activity_log[:-MAX_AGENT_ACTIVITY_EVENTS]
++        record.last_updated_at = ts_iso
++        if current_action is not None:
++            clean_act = sanitize_terminal_text(self._redact(current_action)).strip()
++            record.current_action = clean_act[:160]
++        if write_trace:
++            payload: dict[str, Any] = {
++                "ts": ts_iso,
++                "event": kind,
++                "agent_id": record.agent_id,
++                "message": clean_msg,
++            }
++            if clean_detail:
++                payload["detail"] = clean_detail
++            if trace_extra:
++                payload.update(trace_extra)
++            self._append_trace(record.trace_path, payload)
++
++    def read_agent_trace(self, agent_id: str, *, limit: int = 80) -> list[dict[str, Any]]:
++        """Read recent trace events from an agent's JSONL trace file on disk."""
++        record = self.get_agent(agent_id)
++        if record is None or record.trace_path is None or not record.trace_path.is_file():
++            return []
++        events: list[dict[str, Any]] = []
++        with contextlib.suppress(Exception):
++            with record.trace_path.open("r", encoding="utf-8", errors="replace") as fh:
++                for line in fh:
++                    line = line.strip()
++                    if not line:
++                        continue
++                    with contextlib.suppress(Exception):
++                        obj = json.loads(line)
++                        if isinstance(obj, dict):
++                            events.append(obj)
++        if limit > 0 and len(events) > limit:
++            return events[-limit:]
++        return events
++
+     def _validate_worker_mode(self, mode_name: str) -> str:
+         target = (mode_name or "agent").strip().lower()
+         if target in {"customization", "manager"}:
+@@ -261,8 +418,16 @@ class WorkspaceAgentOrchestrator:
+             task=clean_task,
+             status="idle",
+             trace_path=trace_path,
++            current_action="Queued on shared workspace..." if provider is not None else "Idle (no provider configured)",
++            last_updated_at=_utc_iso(),
+         )
+         self._records[agent_id] = record
++        self._record_activity(
++            record,
++            "spawned",
++            f"Spawned ({record.mode}): {clean_task[:140]}",
++            current_action=record.current_action,
++        )
+         self._notify(record)
+ 
+         if provider is not None:
+@@ -311,14 +476,12 @@ class WorkspaceAgentOrchestrator:
+         existing_task = self._tasks.get(record.agent_id)
+         if existing_task is not None and not existing_task.done():
+             # Agent is currently running: directive is queued & recorded cleanly
+-            self._append_trace(
+-                record.trace_path,
+-                {
+-                    "ts": _utc_iso(),
+-                    "event": "directive_queued",
+-                    "agent_id": record.agent_id,
+-                    "directive": clean_task,
+-                },
++            self._record_activity(
++                record,
++                "directive",
++                f"Boss directive queued: {clean_task[:140]}",
++                write_trace=True,
++                trace_extra={"event": "directive_queued", "directive": clean_task},
+             )
+             self._notify(record)
+             return record
+@@ -350,14 +513,12 @@ class WorkspaceAgentOrchestrator:
+             rec.directives.append(clean)
+             if len(rec.directives) > 20:
+                 del rec.directives[:-20]
+-            self._append_trace(
+-                rec.trace_path,
+-                {
+-                    "ts": _utc_iso(),
+-                    "event": "broadcast_directive",
+-                    "agent_id": rec.agent_id,
+-                    "directive": clean,
+-                },
++            self._record_activity(
++                rec,
++                "directive",
++                f"Boss broadcast: {clean[:140]}",
++                write_trace=True,
++                trace_extra={"event": "broadcast_directive", "directive": clean},
+             )
+             notified.append(rec.agent_id)
+             self._notify(rec)
+@@ -388,6 +549,15 @@ class WorkspaceAgentOrchestrator:
+             record.error = ""
+             record.started_at = _utc_iso()
+             record.finished_at = ""
++            ws_img = getattr(self._parent, "_workspace_image", None)
++            ws_mode_label = f"VIRTUAL ({ws_img})" if ws_img else f"ACTUAL ({self._parent.workspace.name or self._parent.workspace})"
++            self._record_activity(
++                record,
++                "start",
++                f"Started on {ws_mode_label} workspace",
++                detail=task_prompt[:220],
++                current_action="Starting worker turn...",
++            )
+             self._notify(record)
+ 
+             self._append_trace(
+@@ -400,7 +570,7 @@ class WorkspaceAgentOrchestrator:
+                     "role": record.role,
+                     "mode": record.mode,
+                     "workspace": str(self._parent.workspace),
+-                    "workspace_image": getattr(self._parent, "_workspace_image", None) or "host",
++                    "workspace_image": ws_img or "host",
+                     "task": task_prompt,
+                 },
+             )
+@@ -445,8 +615,38 @@ class WorkspaceAgentOrchestrator:
+ 
+                 def _on_round_start(r_idx: int) -> None:
+                     record.rounds_used = r_idx + 1
++                    self._record_activity(
++                        record,
++                        "round",
++                        f"Round {record.rounds_used} started",
++                        current_action=f"Round {record.rounds_used}: waiting for model...",
++                    )
+                     self._notify(record)
+ 
++                def _on_thinking(thinking_text: str) -> None:
++                    snippet = " ".join(thinking_text.strip().split())
++                    if snippet:
++                        self._record_activity(
++                            record,
++                            "thinking",
++                            f"Reasoning: {snippet[:160]}",
++                            current_action=f"Round {record.rounds_used}: reasoning...",
++                        )
++                        self._notify(record)
++
++                def _on_round_complete(r_idx: int, _thinking: str, content: str) -> None:
++                    snippet = " ".join((content or "").strip().split())
++                    if snippet:
++                        self._record_activity(
++                            record,
++                            "output",
++                            f"Round {r_idx + 1} note: {snippet[:180]}",
++                            current_action=f"Round {r_idx + 1}: produced response",
++                            write_trace=True,
++                            trace_extra={"event": "round_output", "round": r_idx + 1},
++                        )
++                        self._notify(record)
++
+                 def _on_round_metrics(r_idx: int, metrics: dict[str, Any]) -> dict[str, Any] | None:
+                     usage = metrics.get("usage") or {}
+                     step_tokens = int(
+@@ -468,7 +668,20 @@ class WorkspaceAgentOrchestrator:
+                     record.tokens_used += step_tokens
+                     return {"round": r_idx, "tokens": step_tokens}
+ 
++                def _on_tool_start(call: ToolCall) -> None:
++                    brief = _summarize_tool_args(call.name, call.arguments, redact=self._redact)
++                    self._record_activity(
++                        record,
++                        "tool_start",
++                        f"Running {brief}",
++                        current_action=f"Running {brief}",
++                        write_trace=True,
++                        trace_extra={"event": "tool_start", "tool": call.name},
++                    )
++                    self._notify(record)
++
+                 def _on_tool_event(tool_name: str, outcome: dict[str, Any]) -> None:
++                    record.tool_calls_count += 1
+                     # Track file writes across agents sharing the workspace
+                     write_path = None
+                     if tool_name in {"write_file", "append_file", "edit_file", "create_directory", "delete_file"}:
+@@ -487,6 +700,14 @@ class WorkspaceAgentOrchestrator:
+                         warn = self.locks.record_write(record.agent_id, norm)
+                         if warn and warn not in record.conflict_warnings:
+                             record.conflict_warnings.append(warn)
++                    ok, preview = _summarize_tool_outcome(tool_name, outcome, redact=self._redact)
++                    status_mark = "ok" if ok else "failed"
++                    self._record_activity(
++                        record,
++                        "tool_done" if ok else "tool_error",
++                        f"{sanitize_terminal_text(tool_name)} ({status_mark}): {preview}",
++                        current_action=f"{sanitize_terminal_text(tool_name)}: {preview}",
++                    )
+                     self._append_trace(
+                         record.trace_path,
+                         {
+@@ -494,7 +715,8 @@ class WorkspaceAgentOrchestrator:
+                             "event": "tool",
+                             "agent_id": record.agent_id,
+                             "tool": tool_name,
+-                            "ok": not bool(outcome.get("error")),
++                            "ok": ok,
++                            "summary": preview,
+                         },
+                     )
+                     self._notify(record)
+@@ -511,8 +733,11 @@ class WorkspaceAgentOrchestrator:
+                     approval_policy=child_policy,
+                     approval_callback=approval_callback,
+                     fetch_transport=fetch_transport,
++                    on_thinking=_on_thinking,
+                     on_round_start=_on_round_start,
++                    on_round_complete=_on_round_complete,
+                     on_round_metrics=_on_round_metrics,
++                    on_tool_start=_on_tool_start,
+                     on_tool_event=_on_tool_event,
+                 )
+                 raw_summary = (turn_result.final_text or "").strip()
+@@ -527,15 +752,33 @@ class WorkspaceAgentOrchestrator:
+                 record.status = "completed"
+                 if record.tokens_used > effective_tokens:
+                     record.summary += "\n[token budget reached]"
++                self._record_activity(
++                    record,
++                    "finish",
++                    f"Completed in {record.rounds_used} round(s), {record.tool_calls_count} tool call(s), {len(record.touched_files)} file(s) touched",
++                    current_action=f"Completed ({record.rounds_used} round(s), {record.tool_calls_count} tool(s))",
++                )
+             except asyncio.CancelledError:
+                 record.status = "stopped"
+                 if not record.summary:
+                     record.summary = "Stopped by Boss/Manager."
++                self._record_activity(
++                    record,
++                    "stopped",
++                    "Stopped by Boss/Manager.",
++                    current_action="Stopped by Boss/Manager",
++                )
+             except Exception as exc:
+                 record.status = "error"
+                 record.error = sanitize_terminal_text(self._parent.vault.redact(str(exc)))[:500]
+                 if not record.summary:
+                     record.summary = f"Error: {record.error}"
++                self._record_activity(
++                    record,
++                    "error",
++                    f"Error: {record.error}",
++                    current_action=f"Error: {record.error[:120]}",
++                )
+             finally:
+                 record.finished_at = _utc_iso()
+                 self._append_trace(
+@@ -639,6 +882,9 @@ class WorkspaceAgentOrchestrator:
+             if len(rec.directives) > 5 and rec.status != "running":
+                 del rec.directives[:-5]
+                 freed = True
++            if len(rec.activity_log) > 20 and rec.status != "running":
++                del rec.activity_log[:-20]
++                freed = True
+         if self.locks.clear_idle_locks():
+             freed = True
+         return freed
+diff --git a/src/em_harness/tools/team.py b/src/em_harness/tools/team.py
+index 541e6c0..e487d0e 100644
+--- a/src/em_harness/tools/team.py
++++ b/src/em_harness/tools/team.py
+@@ -165,10 +165,12 @@ async def run_team_tool(
+             tool_max_memory_mb=tool_max_memory_mb,
+             wait=bool(arguments.get("wait", False)),
+         )
++        ws_img = getattr(parent_manager, "_workspace_image", None)
+         return {
+             "status": "spawned",
+             "workspace": str(parent_manager.workspace),
+-            "workspace_image": getattr(parent_manager, "_workspace_image", None) or "host",
++            "workspace_mode": "virtual" if ws_img else "actual",
++            "workspace_image": ws_img or "host",
+             "agent": rec.to_dict(),
+         }
+ 
+@@ -187,10 +189,12 @@ async def run_team_tool(
+         return {"status": "assigned", "agent": rec.to_dict()}
+ 
+     if tool_name == "list_team_agents":
++        ws_img = getattr(parent_manager, "_workspace_image", None)
+         agents = [a.to_dict() for a in orch.list_agents()]
+         return {
+             "workspace": str(parent_manager.workspace),
+-            "workspace_image": getattr(parent_manager, "_workspace_image", None) or "host",
++            "workspace_mode": "virtual" if ws_img else "actual",
++            "workspace_image": ws_img or "host",
+             "active_count": orch.active_count,
+             "total_count": orch.total_count,
+             "agents": agents,
+@@ -200,7 +204,10 @@ async def run_team_tool(
+         rec = orch.get_agent(str(arguments.get("agent_id") or ""))
+         if rec is None:
+             return {"error": f"Unknown team agent: {arguments.get('agent_id')!r}"}
+-        return {"agent": rec.to_dict()}
++        return {
++            "agent": rec.to_dict(),
++            "trace_events": orch.read_agent_trace(rec.agent_id, limit=60),
++        }
+ 
+     if tool_name == "stop_team_agent":
+         stopped = orch.stop_agent(str(arguments.get("agent_id") or ""))
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index e1a8947..98d4270 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -71,6 +71,7 @@ from em_harness.tui.widgets import (
+     PromptTextArea,
+     SPINNER_FRAMES,
+     SystemNoticeBox,
++    TeamAgentActivityBox,
+     ThinkingMessageBox,
+     ToolActivityBox,
+     UserMessageBox,
+@@ -279,11 +280,13 @@ class EMHarnessApp(App[None]):
+         border-top: none;
+         border-bottom: none;
+     }
+-    MarkdownMessageBox .msg-delete-btn {
++    MarkdownMessageBox .msg-delete-btn,
++    TeamAgentActivityBox .team-card-stop-btn {
+         background: #231622;
+         color: #fda4af;
+     }
+-    MarkdownMessageBox .msg-delete-btn:hover {
++    MarkdownMessageBox .msg-delete-btn:hover,
++    TeamAgentActivityBox .team-card-stop-btn:hover {
+         background: #7f1d1d;
+         color: #fff1f2;
+     }
+@@ -370,6 +373,8 @@ class EMHarnessApp(App[None]):
+         self._last_cache_telemetry: dict[str, Any] | None = None
+         self._last_round_response_box: AssistantResponseBox | None = None
+         self._last_round_thinking_box: ThinkingMessageBox | None = None
++        self._team_agent_boxes: dict[str, TeamAgentActivityBox] = {}
++        self.mode_manager.set_team_status_callback(self._on_team_agent_status_change)
+ 
+     def _stream_button_label(self) -> str:
+         return "F7 Stream: ON" if self.settings.llm.stream_enabled else "F7 Stream: OFF"
+@@ -386,6 +391,65 @@ class EMHarnessApp(App[None]):
+             return "warning"
+         return "primary"
+ 
++    def _workspace_mode_info(self) -> dict[str, Any]:
++        is_virtual = bool(self.mode_manager.has_virtual_workspace())
++        image = sanitize_terminal_text(str(getattr(self.mode_manager, "_workspace_image", "") or "")).strip()
++        ws_id = sanitize_terminal_text(str(getattr(self.mode_manager, "_workspace_session_id", "") or "")).strip()
++        host_path = str(self.workspace)
++        try:
++            effective_path = str(self.mode_manager.effective_workspace())
++        except Exception:
++            effective_path = host_path
++        host_name = sanitize_terminal_text(self.workspace.name or host_path)
++        return {
++            "is_virtual": is_virtual,
++            "mode": "VIRTUAL" if is_virtual else "ACTUAL",
++            "image": image,
++            "workspace_id": ws_id,
++            "host_path": host_path,
++            "effective_path": effective_path,
++            "short_target": image if (is_virtual and image) else host_name,
++        }
++
++    def _workspace_button_label(self) -> str:
++        info = self._workspace_mode_info()
++        return "WS: Virtual" if info["is_virtual"] else "WS: Actual"
++
++    def _workspace_button_variant(self) -> str:
++        return "warning" if self._workspace_mode_info()["is_virtual"] else "default"
++
++    def _workspace_button_tooltip(self) -> str:
++        info = self._workspace_mode_info()
++        if info["is_virtual"]:
++            return (
++                f"Active workspace: VIRTUAL OCI ({info['image']}, id={info['workspace_id'] or 'default'}, "
++                f"isolated={info['effective_path']}) — click to switch Actual / Virtual"
++            )
++        return f"Active workspace: ACTUAL host directory ({info['host_path']}) — click to switch Actual / Virtual"
++
++    def _team_button_state(self) -> tuple[str, str, str]:
++        orch = getattr(self.mode_manager, "_team_orchestrator", None)
++        if orch is None or orch.total_count <= 0:
++            return (
++                "Team",
++                "default",
++                "Boss / Manager: run & inspect multiple agents on the shared workspace",
++            )
++        active = orch.active_count
++        total = orch.total_count
++        has_errors = any(a.status == "error" for a in orch.list_agents())
++        if active > 0:
++            return (
++                f"Team ({active} run)",
++                "primary",
++                f"{active} running / {total} total team agent(s) on shared workspace — click to monitor & inspect",
++            )
++        return (
++            f"Team ({total})",
++            "warning" if has_errors else "success",
++            f"{total} team agent(s) on shared workspace — click to inspect outputs & logs",
++        )
++
+     def _max_chat_widgets(self) -> int:
+         # Derive a bounded widget ceiling from max_scrollback_lines to preserve lean RAM
+         return max(40, self.settings.max_scrollback_lines // 4)
+@@ -395,10 +459,20 @@ class EMHarnessApp(App[None]):
+             yield Static(self._format_status_bar(), id="status-bar", markup=False)
+             with Horizontal(id="action-bar"):
+                 yield Button("F2 Settings", id="btn-settings", tooltip="Providers, models, workspace & limits [F2]")
+-                yield Button("Workspace", id="btn-workspace", tooltip="Switch active ${workspace} directory")
++                yield Button(
++                    self._workspace_button_label(),
++                    id="btn-workspace",
++                    variant=self._workspace_button_variant(),  # type: ignore[arg-type]
++                    tooltip=self._workspace_button_tooltip(),
++                )
+                 yield Button("F3 Secrets", id="btn-secrets", tooltip="Manage vaulted API keys & secrets [F3]")
+                 yield Button("F4 Modes", id="btn-modes", tooltip="Switch or configure modes, tools, skills & MCPs [F4]")
+-                yield Button("Team", id="btn-team", tooltip="Boss / Manager: run & manage multiple agents on same workspace")
++                yield Button(
++                    self._team_button_state()[0],
++                    id="btn-team",
++                    variant=self._team_button_state()[1],  # type: ignore[arg-type]
++                    tooltip=self._team_button_state()[2],
++                )
+                 yield Button("F5 Chats", id="btn-chats", tooltip="Browse, open, or start chat sessions [F5]")
+                 yield Button("F6 Review", id="btn-review", tooltip="Review & commit staged customization diffs [F6]")
+                 yield Button(
+@@ -493,13 +567,19 @@ class EMHarnessApp(App[None]):
+     def _format_composer_meta(self) -> str:
+         mode = sanitize_terminal_text(self.mode_manager.active_mode.metadata.name)
+         model_id = sanitize_terminal_text(self.settings.llm.model)
++        ws_info = self._workspace_mode_info()
++        ws_label = (
++            f"WS: VIRTUAL ({ws_info['short_target']})"
++            if ws_info["is_virtual"]
++            else f"WS: ACTUAL ({ws_info['short_target']})"
++        )
+         att_part = (
+             f" · {len(self._pending_attachments)} file(s) attached"
+             if self._pending_attachments
+             else ""
+         )
+         return (
+-            f"Mode: {mode} · Model: {model_id}{att_part}  "
++            f"Mode: {mode} · {ws_label} · Model: {model_id}{att_part}  "
+             f"| Enter: send · Shift+Enter: newline · Ctrl+O: attach"
+         )
+ 
+@@ -656,6 +736,7 @@ class EMHarnessApp(App[None]):
+     def _clear_chat_view(self) -> None:
+         chat = self._chat_scroll()
+         chat.remove_children()
++        self._team_agent_boxes.clear()
+         chat.enable_auto_follow(scroll_now=False)
+ 
+     def _sync_thinking_box_visibility(self) -> None:
+@@ -672,6 +753,23 @@ class EMHarnessApp(App[None]):
+         approval_btn.label = self._approval_button_label()
+         approval_btn.variant = self._approval_button_variant()  # type: ignore[assignment]
+ 
++        try:
++            ws_btn = self.query_one("#btn-workspace", Button)
++            ws_btn.label = self._workspace_button_label()
++            ws_btn.variant = self._workspace_button_variant()  # type: ignore[assignment]
++            ws_btn.tooltip = self._workspace_button_tooltip()
++        except NoMatches:
++            pass
++
++        try:
++            team_btn = self.query_one("#btn-team", Button)
++            t_lbl, t_var, t_tip = self._team_button_state()
++            team_btn.label = t_lbl
++            team_btn.variant = t_var  # type: ignore[assignment]
++            team_btn.tooltip = t_tip
++        except NoMatches:
++            pass
++
+         try:
+             think_btn = self.query_one("#btn-thinking", Button)
+             think_btn.variant = "success" if self.settings.llm.show_thinking else "default"
+@@ -1100,8 +1198,12 @@ class EMHarnessApp(App[None]):
+         )
+         rss_mb = get_process_rss_mb()
+         rss_label = f"RAM: {rss_mb:.1f}MB" if rss_mb > 0 else "RAM: lean"
+-        ws_img = getattr(self.mode_manager, "_workspace_image", None)
+-        ws_part = f" | WS: oci({sanitize_terminal_text(ws_img)})" if ws_img else ""
++        ws_info = self._workspace_mode_info()
++        ws_part = (
++            f" | WS: VIRTUAL (oci:{ws_info['image']})"
++            if ws_info["is_virtual"]
++            else f" | WS: ACTUAL ({ws_info['short_target']})"
++        )
+         orch = getattr(self.mode_manager, "_team_orchestrator", None)
+         team_part = (
+             f" | TEAM: {orch.active_count}/{orch.total_count}"
+@@ -1398,23 +1500,43 @@ class EMHarnessApp(App[None]):
+ 
+         self.push_screen(SettingsModal(self.settings, self.workspace, vault=self.vault), callback=_after_save)
+ 
+-    def _apply_workspace(self, new_ws: Path) -> None:
++    def _apply_workspace(self, new_ws: Path, *, switch_to_host: bool = True) -> None:
+         canon = new_ws.resolve()
+-        if canon == self.workspace:
++        was_virtual = self.mode_manager.has_virtual_workspace()
++        prev_img = str(getattr(self.mode_manager, "_workspace_image", "") or "")
++        if switch_to_host and was_virtual:
++            self.mode_manager.set_workspace_image(None)
++            self.settings.workspace_backend = "host"
++            save_settings(self.settings, harness_home=self.harness_home)
++
++        path_changed = canon != self.workspace
++        if not path_changed and not (switch_to_host and was_virtual):
+             self._append_notice(
+-                f"[workspace] Already using workspace: {sanitize_terminal_text(str(canon))}",
++                f"[workspace] Already using ACTUAL (Host) workspace: {sanitize_terminal_text(str(canon))}",
+                 level="info",
+             )
++            self._refresh_status_bar()
+             return
+-        self.workspace = canon
+-        self.mode_manager.set_workspace(canon)
+-        if self._pending_attachments:
+-            self._pending_attachments.clear()
+-            self._refresh_attachment_tray()
+-        self._append_notice(
+-            f"[workspace] Switched workspace to: {sanitize_terminal_text(str(canon))}",
+-            level="success",
+-        )
++
++        if path_changed:
++            self.workspace = canon
++            self.mode_manager.set_workspace(canon)
++            if self._pending_attachments:
++                self._pending_attachments.clear()
++                self._refresh_attachment_tray()
++
++        self._sync_active_session_workspace()
++        if switch_to_host and was_virtual:
++            self._append_notice(
++                f"[workspace] Switched from VIRTUAL ({sanitize_terminal_text(prev_img)}) to "
++                f"ACTUAL (Host) workspace: {sanitize_terminal_text(str(canon))}",
++                level="success",
++            )
++        else:
++            self._append_notice(
++                f"[workspace] Active workspace: ACTUAL (Host) -> {sanitize_terminal_text(str(canon))}",
++                level="success",
++            )
+         self._refresh_status_bar()
+ 
+     def _sync_rtl_boxes(self) -> None:
+@@ -1641,6 +1763,7 @@ class EMHarnessApp(App[None]):
+                     self._refresh_status_bar()
+             self._restore_composer_focus()
+ 
++        ws_info = self._workspace_mode_info()
+         self.push_screen(
+             WorkspacePickerModal(
+                 self.workspace,
+@@ -1648,17 +1771,121 @@ class EMHarnessApp(App[None]):
+                 available_oci_images=available_imgs,
+                 can_export_virtual=self.mode_manager.has_virtual_workspace(),
+                 default_export_path=default_export,
++                effective_workspace=Path(ws_info["effective_path"]),
++                workspace_session_id=str(ws_info["workspace_id"]),
+             ),
+             callback=_after_pick,
+         )
+ 
++    def _on_team_agent_status_change(self, record: Any) -> None:
++        """Live callback fired whenever any spawned team agent starts, runs a tool, updates, or finishes."""
++        if not self.is_running:
++            return
++        try:
++            data = record.to_dict()
++        except Exception:
++            return
++        aid = str(data.get("agent_id") or "")
++        if not aid:
++            return
++        try:
++            box = self._team_agent_boxes.get(aid)
++            if box is not None and box.is_mounted:
++                box.update_from_record(data)
++            else:
++                new_box = TeamAgentActivityBox(
++                    data,
++                    text_direction=self.settings.text_direction,
++                    rtl_shaping=self.settings.rtl_shaping_enabled,
++                )
++                self._team_agent_boxes[aid] = new_box
++                self._append_chat_widget(new_box, force_scroll=False)
++        except Exception:
++            pass
++        self._refresh_status_bar()
++        # Push live updates into TeamManagerModal if it is currently open
++        try:
++            from em_harness.tui.modals import TeamManagerModal
++
++            if isinstance(self.screen, TeamManagerModal):
++                orch = getattr(self.mode_manager, "_team_orchestrator", None)
++                if orch is not None:
++                    self.screen.refresh_agents([a.to_dict() for a in orch.list_agents()])
++        except Exception:
++            pass
++
++    def on_team_agent_activity_box_stop_requested(
++        self, event: TeamAgentActivityBox.StopRequested
++    ) -> None:
++        event.stop()
++        orch = self.mode_manager.get_team_orchestrator()
++        ok = orch.stop_agent(event.agent_id)
++        self._append_notice(
++            f"[team] {'Stopped' if ok else 'Could not stop'} agent '{sanitize_terminal_text(event.agent_id)}'.",
++            level="warning" if ok else "info",
++        )
++        self._refresh_status_bar()
++
++    def _format_team_agent_inspection(self, record: Any, trace_events: list[dict[str, Any]]) -> str:
++        data = record.to_dict() if hasattr(record, "to_dict") else dict(record)
++        name = sanitize_terminal_text(str(data.get("name") or data.get("agent_id") or ""))
++        aid = sanitize_terminal_text(str(data.get("agent_id") or ""))
++        status = sanitize_terminal_text(str(data.get("status") or "idle")).upper()
++        role = sanitize_terminal_text(str(data.get("role") or ""))
++        mode = sanitize_terminal_text(str(data.get("mode") or "agent"))
++        rounds = int(data.get("rounds_used") or 0)
++        tools = int(data.get("tool_calls_count") or 0)
++        tokens = int(data.get("tokens_used") or 0)
++        cur_act = sanitize_terminal_text(str(data.get("current_action") or "-"))
++        touched = list(data.get("touched_files") or [])
++        conflicts = list(data.get("conflict_warnings") or [])
++        events = list(data.get("activity_log") or [])
++        summary = sanitize_terminal_text(str(data.get("summary") or "")).strip()
++        err = sanitize_terminal_text(str(data.get("error") or "")).strip()
++        lines = [
++            f"[team:inspect] {name} ({aid}) [{status}] | mode={mode} | role={role} | rounds={rounds} | tools={tools} | tokens={tokens}",
++            f"  Task: {sanitize_terminal_text(str(data.get('task') or ''))}",
++            f"  Now:  {cur_act}",
++            f"  Files ({len(touched)}): {', '.join(sanitize_terminal_text(str(p)) for p in touched) if touched else '(none)'}",
++        ]
++        if conflicts:
++            lines.append(f"  Conflicts: {' | '.join(sanitize_terminal_text(str(c)) for c in conflicts)}")
++        if events:
++            lines.append(f"  Activity Log ({len(events)} event(s)):")
++            for ev in events[-25:]:
++                lines.append(
++                    f"    [{sanitize_terminal_text(str(ev.get('ts', '')))}] "
++                    f"({sanitize_terminal_text(str(ev.get('kind', '')))}) "
++                    f"{sanitize_terminal_text(str(ev.get('message', '')))}"
++                )
++        elif trace_events:
++            lines.append(f"  Trace Events ({len(trace_events)}):")
++            for tev in trace_events[-25:]:
++                lines.append(
++                    f"    [{sanitize_terminal_text(str(tev.get('ts', '')))}] "
++                    f"{sanitize_terminal_text(str(tev.get('event', '')))}: "
++                    f"{sanitize_terminal_text(str(tev.get('summary') or tev.get('tool') or tev.get('message') or ''))}"
++                )
++        if err:
++            lines.append(f"  Error: {err}")
++        if summary:
++            lines.append(f"  Output:\n{summary}")
++        trace_path = sanitize_terminal_text(str(data.get("trace_path") or ""))
++        if trace_path:
++            lines.append(f"  Trace file: {trace_path}")
++        return "\n".join(lines)
++
+     def action_open_team_manager(self) -> None:
+         """Open the Boss / Manager modal for orchestrating multiple agents on the same workspace."""
+         from em_harness.tui.modals import TeamManagerModal
+ 
+         orch = self.mode_manager.get_team_orchestrator()
+-        ws_img = getattr(self.mode_manager, "_workspace_image", None)
+-        ws_label = f"Virtual OCI ({ws_img})" if ws_img else str(self.workspace)
++        ws_info = self._workspace_mode_info()
++        ws_label = (
++            f"VIRTUAL (oci:{ws_info['image']})"
++            if ws_info["is_virtual"]
++            else f"ACTUAL ({ws_info['host_path']})"
++        )
+         agents_snapshot = [a.to_dict() for a in orch.list_agents()]
+ 
+         async def _after_team_action(res: dict[str, Any] | None) -> None:
+@@ -1774,6 +2001,8 @@ class EMHarnessApp(App[None]):
+                 workspace_label=ws_label,
+                 agents=agents_snapshot,
+                 active_mode=self.mode_manager.active_mode.metadata.name,
++                agents_provider=lambda: [a.to_dict() for a in orch.list_agents()],
++                trace_provider=lambda aid: orch.read_agent_trace(aid, limit=60),
+             ),
+             callback=lambda res: asyncio.create_task(_after_team_action(res)),
+         )
+@@ -3000,7 +3229,7 @@ class EMHarnessApp(App[None]):
+         if cmd == "/help":
+             self._append_notice(
+                 "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
+-                "/settings | /workspace [path|create ubuntu|import <tar> [tag]|export [tar]|host] | /workspace-image [image|host] | /rtl [auto|rtl|ltr|shape on|off] | /manager | /agents | /agent [list|spawn|stop|broadcast|purge] | /provider [list|use <id> [model]] | "
++                "/settings | /workspace [status|path|create ubuntu|import <tar> [tag]|export [tar]|host] | /workspace-image [image|host] | /rtl [auto|rtl|ltr|shape on|off] | /manager | /agents | /agent [list|inspect <id>|spawn|stop|broadcast|purge] | /provider [list|use <id> [model]] | "
+                 "/model [model_id] | /secrets | /modes | /mode <base|agent|documents|explorer|customization|...> | "
+                 "/eval [mode] | /attach [path] | /detach [idx|all] | /attachments | /edit <idx> <new text> | /delete <idx> | "
+                 "/chats | /new | /rename <title> | /thinking [on|off|show|hide|low|medium|high] | /compact | "
+@@ -3065,6 +3294,25 @@ class EMHarnessApp(App[None]):
+                 self.action_open_workspace()
+                 return
+             sub = parts[1].lower()
++            if sub in {"status", "info", "which"}:
++                ws_info = self._workspace_mode_info()
++                if ws_info["is_virtual"]:
++                    self._append_notice(
++                        f"[workspace] Active Mode: VIRTUAL (Docker / OCI Container)\n"
++                        f"  Image:          {ws_info['image']}\n"
++                        f"  Workspace ID:   {ws_info['workspace_id'] or 'default'}\n"
++                        f"  Isolated Path:  {sanitize_terminal_text(ws_info['effective_path'])}\n"
++                        f"  Host Fallback:  {sanitize_terminal_text(ws_info['host_path'])}",
++                        level="info",
++                    )
++                else:
++                    self._append_notice(
++                        f"[workspace] Active Mode: ACTUAL (Host Directory)\n"
++                        f"  Host Directory: {sanitize_terminal_text(ws_info['host_path'])}\n"
++                        f"  Virtual OCI:    inactive (use Workspace -> Create Empty Ubuntu Workspace or /workspace create ubuntu)",
++                        level="info",
++                    )
++                return
+             if sub == "create":
+                 target_kind = parts[2].lower() if len(parts) >= 3 else "ubuntu"
+                 if target_kind in {"ubuntu", "empty", "docker"}:
+@@ -3413,12 +3661,38 @@ class EMHarnessApp(App[None]):
+                 if not agents:
+                     self._append_notice("[team] No worker agents on this workspace yet.", level="info")
+                 else:
+-                    lines = [f"Managed Agents on shared workspace ({len(agents)}):"]
++                    ws_info = self._workspace_mode_info()
++                    ws_tag = f"VIRTUAL ({ws_info['image']})" if ws_info["is_virtual"] else f"ACTUAL ({ws_info['short_target']})"
++                    lines = [f"Managed Agents on {ws_tag} workspace ({len(agents)}):"]
+                     for a in agents:
++                        now_part = f" | now={a.current_action}" if a.current_action else ""
+                         lines.append(
+-                            f"  - {a.agent_id} | {a.name} ({a.role}) [{a.status}] mode={a.mode} rounds={a.rounds_used}"
++                            f"  - {a.agent_id} | {a.name} ({a.role}) [{a.status}] "
++                            f"mode={a.mode} rounds={a.rounds_used} tools={a.tool_calls_count} "
++                            f"files={len(a.touched_files)}{now_part}"
+                         )
++                    lines.append("Tip: run '/agent inspect <agent_id|name>' or open Team to inspect full logs and output.")
+                     self._append_notice("\n".join(lines), level="info")
++            elif sub in {"inspect", "log", "logs", "show"}:
++                if len(parts) < 3:
++                    self._append_notice(
++                        "[error] Usage: /agent inspect <agent_id|name>",
++                        level="error",
++                    )
++                    return
++                target = cmd_line.split(None, 2)[2].strip()
++                rec = orch.get_agent(target)
++                if rec is None:
++                    self._append_notice(
++                        f"[team] Unknown agent '{sanitize_terminal_text(target)}'. Run '/agent list' to see IDs.",
++                        level="error",
++                    )
++                    return
++                trace_events = orch.read_agent_trace(rec.agent_id, limit=60)
++                self._append_notice(
++                    self._format_team_agent_inspection(rec, trace_events),
++                    level="success" if rec.status == "completed" else ("error" if rec.status == "error" else "info"),
++                )
+             elif sub == "spawn":
+                 rest = cmd_line.split(None, 2)[2] if len(parts) >= 3 else ""
+                 segs = [s.strip() for s in rest.split("|")]
+@@ -3480,7 +3754,7 @@ class EMHarnessApp(App[None]):
+                 self._append_notice(f"[team] Broadcast directive to {len(ids)} agent(s).", level="info")
+             else:
+                 self._append_notice(
+-                    "[error] Usage: /agent [list | spawn <name> | <role> | <task> | stop <id|all> | broadcast <msg> | purge]",
++                    "[error] Usage: /agent [list | inspect <id|name> | spawn <name> | <role> | <task> | stop <id|all> | broadcast <msg> | purge]",
+                     level="error",
+                 )
+         elif cmd == "/context":
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index 30669bc..26fb1d4 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -6,7 +6,7 @@ import asyncio
+ import json
+ import os
+ from pathlib import Path
+-from typing import Any, Literal
++from typing import Any, Callable, Literal
+ 
+ from rich.text import Text
+ from textual.app import ComposeResult
+@@ -41,6 +41,7 @@ from em_harness.tui.approval_format import (
+ )
+ from em_harness.tui.widgets import (
+     ClipboardInput,
++    copy_text_to_clipboard,
+     ClipboardInput as Input,
+     ClipboardTextArea,
+     ClipboardTextArea as TextArea,
+@@ -2611,11 +2612,13 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
+                     yield Static("No saved chat sessions yet.", markup=False)
+                 for meta in sessions:
+                     active_mark = " *" if meta.session_id == self._active_session_id else ""
+-                    ws_badge = (
+-                        f" [OCI:{sanitize_terminal_text(meta.workspace_image)}]"
+-                        if meta.has_virtual_workspace
+-                        else ""
+-                    )
++                    if meta.has_virtual_workspace:
++                        ws_badge = f" [VIRTUAL:{sanitize_terminal_text(meta.workspace_image)}]"
++                    elif getattr(meta, "workspace_path", ""):
++                        ws_dir_name = Path(meta.workspace_path).name or meta.workspace_path
++                        ws_badge = f" [ACTUAL:{sanitize_terminal_text(ws_dir_name)}]"
++                    else:
++                        ws_badge = " [ACTUAL]"
+                     shaped_title = format_bidi_text(sanitize_terminal_text(meta.title))
+                     with Horizontal(classes="chat-row"):
+                         yield Button("Open", id=f"open--{meta.session_id}", variant="success")
+@@ -3381,6 +3384,42 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         text-style: bold;
+         margin-bottom: 0;
+     }
++    #ws-active-banner {
++        height: auto;
++        padding: 0 1;
++        margin-bottom: 0;
++        text-style: bold;
++    }
++    #ws-active-banner.ws-mode-actual {
++        background: #0d2b1d;
++        color: #86efac;
++        border-left: thick #22c55e;
++    }
++    #ws-active-banner.ws-mode-virtual {
++        background: #2b1d09;
++        color: #fde68a;
++        border-left: thick #f59e0b;
++    }
++    #ws-host-section {
++        height: auto;
++        border: round #1e293b;
++        background: #0b1324;
++        padding: 0 1;
++        margin-bottom: 0;
++    }
++    #ws-host-section.ws-section-active {
++        border: heavy #22c55e;
++        background: #0a1b16;
++    }
++    #ws-host-title {
++        color: #86efac;
++        text-style: bold;
++        margin-bottom: 0;
++    }
++    #ws-virtual-section.ws-section-active {
++        border: heavy #f59e0b;
++        background: #1d160b;
++    }
+     #ws-body-scroll {
+         height: 1fr;
+         min-height: 6;
+@@ -3475,10 +3514,19 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         available_oci_images: list[str] | None = None,
+         can_export_virtual: bool = False,
+         default_export_path: str = "",
++        effective_workspace: Path | None = None,
++        workspace_session_id: str = "",
+     ) -> None:
+         super().__init__()
+         self._current_workspace = current_workspace.expanduser().resolve()
+         self._active_oci_image = (active_oci_image or "").strip()
++        self._is_virtual_active = bool(self._active_oci_image)
++        self._effective_workspace = (
++            effective_workspace.expanduser().resolve()
++            if effective_workspace is not None
++            else self._current_workspace
++        )
++        self._workspace_session_id = sanitize_terminal_text(workspace_session_id).strip()
+         self._available_oci_images = list(available_oci_images or [])
+         self._can_export_virtual = bool(can_export_virtual or self._active_oci_image)
+         self._default_export_path = default_export_path.strip() or str(
+@@ -3495,55 +3543,92 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         self._initial_quick_consumed: bool = False
+         self._last_input_value: str = str(self._current_workspace)
+ 
++    def _format_active_banner(self) -> str:
++        if self._is_virtual_active:
++            img = sanitize_terminal_text(self._active_oci_image)
++            sid_part = f" · id={self._workspace_session_id}" if self._workspace_session_id else ""
++            eff = sanitize_terminal_text(str(self._effective_workspace))
++            return (
++                f"ACTIVE MODE: [VIRTUAL — OCI CONTAINER: {img}{sid_part}]\n"
++                f"Isolated root: {eff}  (Host directory paused)"
++            )
++        cur = sanitize_terminal_text(str(self._current_workspace))
++        return (
++            f"ACTIVE MODE: [ACTUAL — HOST DIRECTORY]\n"
++            f"Direct host path: {cur}"
++        )
++
+     def compose(self) -> ComposeResult:
++        banner_class = "ws-mode-virtual" if self._is_virtual_active else "ws-mode-actual"
++        host_section_class = "ws-section-active" if not self._is_virtual_active else ""
++        virtual_section_class = "ws-section-active" if self._is_virtual_active else ""
++        host_badge = "[CURRENTLY ACTIVE]" if not self._is_virtual_active else "[INACTIVE — click below to switch back]"
++        virtual_badge = (
++            f"[CURRENTLY ACTIVE: {sanitize_terminal_text(self._active_oci_image)}]"
++            if self._is_virtual_active
++            else "[INACTIVE]"
++        )
+         with Vertical(id="ws-dialog"):
+-            yield Static("Select Host or Virtual Workspace (${workspace})", id="ws-title", markup=False)
++            yield Static("Workspace Mode & Location (Actual Host vs Virtual OCI)", id="ws-title", markup=False)
++            yield Static(
++                self._format_active_banner(),
++                id="ws-active-banner",
++                classes=banner_class,
++                markup=False,
++            )
+             with VerticalScroll(id="ws-body-scroll"):
+-                yield Static(
+-                    "Host directory: pick a quick location, click a folder below, or type a path.",
+-                    id="ws-hint",
+-                    markup=False,
+-                )
+-                with Horizontal(id="ws-quick-row"):
+-                    yield Button("Up (..)", id="btn-ws-up")
+-                    yield Button("Home (~)", id="btn-ws-home")
+-                    yield Button("Current (cwd)", id="btn-ws-cwd")
+-                ws_values = {val for _lbl, val in self._quick_options}
+-                cur_str = str(self._current_workspace)
+-                quick_kwargs: dict[str, Any] = {
+-                    "allow_blank": True,
+-                    "prompt": "Jump to an available workspace location...",
+-                    "id": "ws-quick-select",
+-                }
+-                if cur_str in ws_values:
+-                    quick_kwargs["value"] = cur_str
+-                    self._last_quick_value = cur_str
+-                    self._initial_quick_value = cur_str
+-                yield Select(self._quick_options, **quick_kwargs)
+-                yield Input(
+-                    value=cur_str,
+-                    placeholder="Type or paste a directory path (shows matching folders below)",
+-                    id="ws-path-input",
+-                )
+-                yield Static(
+-                    _format_browsing_label(self._browsing_dir),
+-                    id="ws-browsing-label",
+-                    markup=False,
+-                )
+-                with ListView(id="ws-dir-list"):
+-                    for label, _path_str in self._dir_entries:
+-                        yield ListItem(Static(label, markup=False))
++                with Vertical(id="ws-host-section", classes=host_section_class):
++                    yield Static(
++                        f"ACTUAL MODE — Host Directory  {host_badge}",
++                        id="ws-host-title",
++                        markup=False,
++                    )
++                    yield Static(
++                        "Pick a quick location, click a folder below, or type a host directory path:",
++                        id="ws-hint",
++                        markup=False,
++                    )
++                    with Horizontal(id="ws-quick-row"):
++                        yield Button("Up (..)", id="btn-ws-up")
++                        yield Button("Home (~)", id="btn-ws-home")
++                        yield Button("Current (cwd)", id="btn-ws-cwd")
++                    ws_values = {val for _lbl, val in self._quick_options}
++                    cur_str = str(self._current_workspace)
++                    quick_kwargs: dict[str, Any] = {
++                        "allow_blank": True,
++                        "prompt": "Jump to an available workspace location...",
++                        "id": "ws-quick-select",
++                    }
++                    if cur_str in ws_values:
++                        quick_kwargs["value"] = cur_str
++                        self._last_quick_value = cur_str
++                        self._initial_quick_value = cur_str
++                    yield Select(self._quick_options, **quick_kwargs)
++                    yield Input(
++                        value=cur_str,
++                        placeholder="Type or paste a directory path (shows matching folders below)",
++                        id="ws-path-input",
++                    )
++                    yield Static(
++                        _format_browsing_label(self._browsing_dir),
++                        id="ws-browsing-label",
++                        markup=False,
++                    )
++                    with ListView(id="ws-dir-list"):
++                        for label, _path_str in self._dir_entries:
++                            yield ListItem(Static(label, markup=False))
+ 
+-                with Vertical(id="ws-virtual-section"):
++                with Vertical(id="ws-virtual-section", classes=virtual_section_class):
+                     yield Static(
+-                        "Virtual Docker / OCI Workspace (Standalone — Zero Docker Daemon Required)",
++                        f"VIRTUAL MODE — Docker / OCI Container  {virtual_badge}",
+                         id="ws-virtual-title",
+                         markup=False,
+                     )
+                     status_line = (
+-                        f"Active runtime: Virtual OCI ({sanitize_terminal_text(self._active_oci_image)})"
+-                        if self._active_oci_image
+-                        else "Active runtime: Host directory (create or import a virtual workspace below)"
++                        f"Active virtual workspace: {sanitize_terminal_text(self._active_oci_image)} "
++                        f"({sanitize_terminal_text(str(self._effective_workspace))})"
++                        if self._is_virtual_active
++                        else "Standalone zero-Docker-daemon container sandbox (create or import below to activate)"
+                     )
+                     yield Static(status_line, id="ws-virtual-status", markup=False)
+                     with Horizontal(classes="ws-virtual-row"):
+@@ -3554,9 +3639,9 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                         )
+                         if self._active_oci_image:
+                             yield Button(
+-                                "Use Host Directory",
++                                "Switch to Actual (Host) Mode",
+                                 id="btn-ws-host-mode",
+-                                variant="default",
++                                variant="success",
+                             )
+                     if self._available_oci_images:
+                         img_opts = [(img, img) for img in self._available_oci_images]
+@@ -3603,7 +3688,11 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             yield Static("", id="ws-error", markup=False)
+             with Horizontal(id="ws-actions"):
+                 yield Button("Cancel", id="btn-ws-cancel")
+-                yield Button("Select Workspace", id="btn-ws-select", variant="success")
++                yield Button(
++                    "Use Actual Host Workspace" if self._is_virtual_active else "Select Host Workspace",
++                    id="btn-ws-select",
++                    variant="success",
++                )
+ 
+     def on_mount(self) -> None:
+         try:
+@@ -3769,7 +3858,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+ 
+ 
+ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+-    """Boss / Manager control modal for orchestrating multiple agents on the same workspace."""
++    """Boss / Manager control modal with live agent status refresh and full activity/output inspector."""
+ 
+     BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
+     DEFAULT_CSS = """
+@@ -3778,7 +3867,7 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+         background: rgba(8, 13, 25, 0.88);
+     }
+     #tm-dialog {
+-        width: 96;
++        width: 108;
+         max-width: 96%;
+         height: 92%;
+         min-height: 16;
+@@ -3799,6 +3888,9 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+         height: 1fr;
+         min-height: 6;
+     }
++    #tm-agents-container {
++        height: auto;
++    }
+     .tm-agent-row {
+         height: auto;
+         border: round #1e293b;
+@@ -3806,6 +3898,32 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+         padding: 0 1;
+         margin-bottom: 1;
+     }
++    .tm-agent-row.tm-status-running {
++        border: round #0284c7;
++        background: #0b192c;
++    }
++    .tm-agent-row.tm-status-completed {
++        border: round #16a34a;
++        background: #0a1f16;
++    }
++    .tm-agent-row.tm-status-error {
++        border: round #dc2626;
++        background: #241016;
++    }
++    .tm-agent-row.tm-status-stopped {
++        border: round #d97706;
++        background: #221a0b;
++    }
++    .tm-agent-header {
++        color: #f8fafc;
++        text-style: bold;
++    }
++    .tm-agent-meta {
++        color: #cbd5e1;
++    }
++    .tm-agent-activity {
++        color: #93c5fd;
++    }
+     .tm-agent-actions {
+         height: auto;
+         margin-top: 0;
+@@ -3813,6 +3931,35 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+     .tm-agent-actions Button {
+         margin-right: 1;
+     }
++    #tm-inspector-panel {
++        height: auto;
++        border: heavy #38bdf8;
++        background: #071121;
++        padding: 1;
++        margin-bottom: 1;
++        display: none;
++    }
++    #tm-inspector-panel.visible {
++        display: block;
++    }
++    #tm-inspector-title {
++        color: #38bdf8;
++        text-style: bold;
++        margin-bottom: 0;
++    }
++    #tm-inspector-scroll {
++        height: auto;
++        max-height: 16;
++        border: round #1e293b;
++        background: #090e1a;
++        padding: 0 1;
++        margin-top: 0;
++        margin-bottom: 1;
++    }
++    #tm-inspector-body {
++        color: #e2e8f0;
++        height: auto;
++    }
+     .tm-section-title {
+         color: #fde68a;
+         text-style: bold;
+@@ -3838,52 +3985,291 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+         workspace_label: str,
+         agents: list[dict[str, Any]],
+         active_mode: str,
++        agents_provider: Callable[[], list[dict[str, Any]]] | None = None,
++        trace_provider: Callable[[str], list[dict[str, Any]]] | None = None,
++        initial_inspect_agent_id: str | None = None,
+     ) -> None:
+         super().__init__()
+         self._workspace_label = sanitize_terminal_text(workspace_label)
+-        self._agents = list(agents)
++        self._agents = [dict(a) for a in agents]
+         self._active_mode = active_mode
++        self._agents_provider = agents_provider
++        self._trace_provider = trace_provider
++        self._selected_inspect_id: str | None = initial_inspect_agent_id
++        self._last_render_sig: str = ""
++        self._poll_timer: Any | None = None
++        self._rebuilding: bool = False
++        self._rebuild_pending: bool = False
++
++    def _format_subtitle(self) -> str:
++        running = sum(1 for a in self._agents if str(a.get("status")) == "running")
++        live_tag = " · Live auto-refresh ON" if self._agents_provider is not None else ""
++        return (
++            f"Shared Workspace: {self._workspace_label} | Mode: {self._active_mode} "
++            f"| Agents: {running} running / {len(self._agents)} total{live_tag}"
++        )
++
++    @staticmethod
++    def _agent_render_signature(agents: list[dict[str, Any]], inspect_id: str | None) -> str:
++        compact = [
++            (
++                a.get("agent_id"),
++                a.get("status"),
++                a.get("rounds_used"),
++                a.get("tool_calls_count"),
++                a.get("tokens_used"),
++                a.get("current_action"),
++                len(a.get("activity_log") or []),
++                len(a.get("touched_files") or []),
++                a.get("last_updated_at"),
++                a.get("summary"),
++                a.get("error"),
++            )
++            for a in agents
++        ]
++        return json.dumps({"inspect": inspect_id, "agents": compact}, default=str)
++
++    def _build_agent_row_widgets(self, ag: dict[str, Any]) -> Vertical:
++        aid = str(ag.get("agent_id", ""))
++        name = sanitize_terminal_text(str(ag.get("name", aid)))
++        role = sanitize_terminal_text(str(ag.get("role", "")))
++        mode = sanitize_terminal_text(str(ag.get("mode", "agent")))
++        status = sanitize_terminal_text(str(ag.get("status", "idle")))
++        rounds = int(ag.get("rounds_used", 0) or 0)
++        tools = int(ag.get("tool_calls_count", 0) or 0)
++        tokens = int(ag.get("tokens_used", 0) or 0)
++        cur_act = sanitize_terminal_text(str(ag.get("current_action") or "")).strip()
++        touched = list(ag.get("touched_files") or [])
++        conflicts = list(ag.get("conflict_warnings") or [])
++        events = list(ag.get("activity_log") or [])
++        touched_str = ", ".join(sanitize_terminal_text(str(p)) for p in touched[:4]) + (
++            f" (+{len(touched) - 4} more)" if len(touched) > 4 else ""
++        )
++        summary_raw = str(ag.get("error") if status == "error" and ag.get("error") else (ag.get("summary") or ag.get("task") or ""))
++        summary_snip = format_bidi_text(sanitize_terminal_text(summary_raw)[:200])
++
++        children: list[Any] = [
++            Static(
++                f"[{status.upper()}] {name} ({aid}) | Role: {role} | Mode: {mode} "
++                f"| Rounds: {rounds} | Tools: {tools} | Tokens: {tokens}",
++                classes="tm-agent-header",
++                markup=False,
++            )
++        ]
++        if cur_act:
++            children.append(Static(f"  Now: {cur_act}", classes="tm-agent-activity", markup=False))
++        if touched_str:
++            children.append(Static(f"  Touched files ({len(touched)}): {touched_str}", classes="tm-agent-meta", markup=False))
++        if conflicts:
++            children.append(
++                Static(
++                    f"  Conflicts: {' | '.join(sanitize_terminal_text(str(c)) for c in conflicts[:2])}",
++                    classes="tm-agent-meta",
++                    markup=False,
++                )
++            )
++        if events:
++            recent_lines = [
++                f"    [{sanitize_terminal_text(str(ev.get('ts', '')))}] {sanitize_terminal_text(str(ev.get('message', '')))}"
++                for ev in events[-3:]
++            ]
++            children.append(
++                Static(
++                    "  Recent steps:\n" + "\n".join(recent_lines),
++                    classes="tm-agent-activity",
++                    markup=False,
++                )
++            )
++        if summary_snip:
++            label_prefix = "  Summary: " if ag.get("summary") else "  Task: "
++            children.append(Static(f"{label_prefix}{summary_snip}", classes="tm-agent-meta", markup=False))
++
++        action_btns: list[Button] = [
++            Button(
++                "Inspect Output & Log",
++                id=f"tm-inspect--{aid}",
++                variant="primary",
++            )
++        ]
++        if status == "running":
++            action_btns.append(Button("Stop", id=f"tm-stop--{aid}", variant="error"))
++        action_btns.append(Button("Dismiss (Free RAM)", id=f"tm-dismiss--{aid}"))
++        children.append(Horizontal(*action_btns, classes="tm-agent-actions"))
++
++        status_cls = f"tm-status-{status}" if status in {"running", "completed", "error", "stopped"} else ""
++        return Vertical(*children, classes=f"tm-agent-row {status_cls}".strip())
++
++    def _format_inspector_report(self, ag: dict[str, Any]) -> str:
++        aid = str(ag.get("agent_id", ""))
++        name = sanitize_terminal_text(str(ag.get("name", aid)))
++        role = sanitize_terminal_text(str(ag.get("role", "")))
++        mode = sanitize_terminal_text(str(ag.get("mode", "agent")))
++        status = sanitize_terminal_text(str(ag.get("status", "idle"))).upper()
++        rounds = int(ag.get("rounds_used", 0) or 0)
++        tools = int(ag.get("tool_calls_count", 0) or 0)
++        tokens = int(ag.get("tokens_used", 0) or 0)
++        started = sanitize_terminal_text(str(ag.get("started_at") or "-"))
++        finished = sanitize_terminal_text(str(ag.get("finished_at") or "running"))
++        cur_act = sanitize_terminal_text(str(ag.get("current_action") or "-"))
++        task_txt = sanitize_terminal_text(str(ag.get("task") or ""))
++        touched = list(ag.get("touched_files") or [])
++        conflicts = list(ag.get("conflict_warnings") or [])
++        events = list(ag.get("activity_log") or [])
++        summary = sanitize_terminal_text(str(ag.get("summary") or "")).strip()
++        err = sanitize_terminal_text(str(ag.get("error") or "")).strip()
++        trace_path = sanitize_terminal_text(str(ag.get("trace_path") or "")).strip()
++
++        lines = [
++            f"Agent:   {name} ({aid}) | Status: {status} | Mode: {mode} | Role: {role}",
++            f"Metrics: Rounds={rounds} | Tool Calls={tools} | Tokens={tokens}",
++            f"Timing:  Started={started} | Finished={finished}",
++            f"Current: {cur_act}",
++            f"Task:    {task_txt}",
++        ]
++        if touched:
++            lines.append("Touched Files:")
++            for p in touched:
++                lines.append(f"  - {sanitize_terminal_text(str(p))}")
++        else:
++            lines.append("Touched Files: (none yet)")
++        if conflicts:
++            lines.append("Conflict Warnings:")
++            for c in conflicts:
++                lines.append(f"  ! {sanitize_terminal_text(str(c))}")
++
++        lines.append(f"Activity Timeline ({len(events)} event(s)):")
++        if events:
++            for ev in events:
++                ts = sanitize_terminal_text(str(ev.get("ts") or ""))
++                kind = sanitize_terminal_text(str(ev.get("kind") or ""))
++                msg = sanitize_terminal_text(str(ev.get("message") or ""))
++                lines.append(f"  [{ts}] ({kind}) {msg}")
++                if ev.get("detail"):
++                    lines.append(f"      {sanitize_terminal_text(str(ev.get('detail')))}")
++        elif self._trace_provider is not None:
++            trace_events = self._trace_provider(aid)
++            if trace_events:
++                for tev in trace_events[-40:]:
++                    ts = sanitize_terminal_text(str(tev.get("ts") or ""))
++                    ev_name = sanitize_terminal_text(str(tev.get("event") or ""))
++                    extra = sanitize_terminal_text(str(tev.get("summary") or tev.get("message") or tev.get("tool") or ""))
++                    lines.append(f"  [{ts}] ({ev_name}) {extra}")
++            else:
++                lines.append("  (No events recorded yet)")
++        else:
++            lines.append("  (No events recorded yet)")
++
++        if err:
++            lines.append(f"Error:\n  {err}")
++        lines.append("Full Output / Summary:")
++        if summary:
++            lines.append(format_bidi_text(summary))
++        else:
++            lines.append("  (Worker is still running or has not produced final output yet.)")
++        if trace_path:
++            lines.append(f"Trace JSONL: {trace_path}")
++        return "\n".join(lines)
++
++    def _find_agent(self, agent_id: str | None) -> dict[str, Any] | None:
++        if not agent_id:
++            return None
++        for ag in self._agents:
++            if str(ag.get("agent_id") or "") == agent_id:
++                return ag
++        return None
++
++    def _sync_inspector_panel(self) -> None:
++        try:
++            panel = self.query_one("#tm-inspector-panel", Vertical)
++            title = self.query_one("#tm-inspector-title", Static)
++            body = self.query_one("#tm-inspector-body", Static)
++        except NoMatches:
++            return
++        ag = self._find_agent(self._selected_inspect_id)
++        if ag is None:
++            panel.remove_class("visible")
++            body.update("")
++            return
++        name = sanitize_terminal_text(str(ag.get("name") or ag.get("agent_id") or ""))
++        status = sanitize_terminal_text(str(ag.get("status") or "idle")).upper()
++        title.update(f"AGENT INSPECTOR — {name} ({ag.get('agent_id')}) [{status}]")
++        body.update(self._format_inspector_report(ag))
++        panel.add_class("visible")
++
++    async def _rebuild_agents_view(self) -> None:
++        if self._rebuilding:
++            self._rebuild_pending = True
++            return
++        self._rebuilding = True
++        try:
++            while True:
++                self._rebuild_pending = False
++                if not self.is_mounted:
++                    return
++                try:
++                    subtitle = self.query_one("#tm-subtitle", Static)
++                    container = self.query_one("#tm-agents-container", Vertical)
++                except NoMatches:
++                    return
++                subtitle.update(self._format_subtitle())
++                await container.remove_children()
++                if not self._agents:
++                    await container.mount(
++                        Static(
++                            "No worker agents spawned yet. Create one below or switch to 'manager' mode.",
++                            markup=False,
++                        )
++                    )
++                else:
++                    for ag in list(self._agents):
++                        await container.mount(self._build_agent_row_widgets(ag))
++                self._sync_inspector_panel()
++                if not self._rebuild_pending:
++                    break
++        finally:
++            self._rebuilding = False
++
++    def refresh_agents(self, agents: list[dict[str, Any]]) -> None:
++        """Accept live agent list updates while the modal is open."""
++        self._agents = [dict(a) for a in agents]
++        sig = self._agent_render_signature(self._agents, self._selected_inspect_id)
++        if sig == self._last_render_sig:
++            return
++        self._last_render_sig = sig
++        if self.is_mounted:
++            asyncio.create_task(self._rebuild_agents_view())
++
++    def _poll_live_agents(self) -> None:
++        if self._agents_provider is None or not self.is_mounted:
++            return
++        try:
++            fresh = self._agents_provider()
++        except Exception:
++            return
++        self.refresh_agents(fresh)
+ 
+     def compose(self) -> ComposeResult:
+         with Vertical(id="tm-dialog"):
+             yield Static("BOSS / MANAGER — MULTI-AGENT WORKSPACE CONTROL", id="tm-title", markup=False)
+-            yield Static(
+-                f"Shared Workspace: {self._workspace_label} | Mode: {self._active_mode} | Agents: {len(self._agents)}",
+-                id="tm-subtitle",
+-                markup=False,
+-            )
++            yield Static(self._format_subtitle(), id="tm-subtitle", markup=False)
+             with VerticalScroll(id="tm-body-scroll"):
++                with Vertical(id="tm-inspector-panel"):
++                    yield Static("AGENT INSPECTOR", id="tm-inspector-title", markup=False)
++                    with VerticalScroll(id="tm-inspector-scroll"):
++                        yield Static("", id="tm-inspector-body", markup=False)
++                    with Horizontal(classes="tm-agent-actions"):
++                        yield Button("Copy Full Report", id="btn-tm-copy-inspect", variant="success")
++                        yield Button("Close Inspector", id="btn-tm-close-inspect")
++
+                 yield Static("Active & Managed Agents (Shared Workspace)", classes="tm-section-title", markup=False)
+-                if not self._agents:
+-                    yield Static(
+-                        "No worker agents spawned yet. Create one below or switch to 'manager' mode.",
+-                        markup=False,
+-                    )
+-                for ag in self._agents:
+-                    aid = str(ag.get("agent_id", ""))
+-                    name = sanitize_terminal_text(str(ag.get("name", aid)))
+-                    role = sanitize_terminal_text(str(ag.get("role", "")))
+-                    mode = sanitize_terminal_text(str(ag.get("mode", "agent")))
+-                    status = sanitize_terminal_text(str(ag.get("status", "idle")))
+-                    rounds = int(ag.get("rounds_used", 0) or 0)
+-                    touched = ag.get("touched_files") or []
+-                    touched_str = ", ".join(touched[:4]) + (" ..." if len(touched) > 4 else "")
+-                    summary_snip = format_bidi_text(
+-                        sanitize_terminal_text(str(ag.get("summary") or ag.get("task") or ""))[:180]
+-                    )
+-                    with Vertical(classes="tm-agent-row"):
++                with Vertical(id="tm-agents-container"):
++                    if not self._agents:
+                         yield Static(
+-                            f"[{status.upper()}] {name} ({aid}) | Role: {role} | Mode: {mode} | Rounds: {rounds}",
++                            "No worker agents spawned yet. Create one below or switch to 'manager' mode.",
+                             markup=False,
+                         )
+-                        if touched_str:
+-                            yield Static(f"  Touched files: {touched_str}", markup=False)
+-                        if summary_snip:
+-                            yield Static(f"  {summary_snip}", markup=False)
+-                        with Horizontal(classes="tm-agent-actions"):
+-                            if status == "running":
+-                                yield Button("Stop", id=f"tm-stop--{aid}", variant="error")
+-                            yield Button("Dismiss (Free RAM)", id=f"tm-dismiss--{aid}")
++                    for ag in self._agents:
++                        yield self._build_agent_row_widgets(ag)
+ 
+                 yield Static("Spawn New Worker Agent on Same Workspace", classes="tm-section-title", markup=False)
+                 yield Input(value="", placeholder="Agent Name (e.g. Backend-Coder)", id="tm-new-name")
+@@ -3915,6 +4301,24 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+                 yield Button("Purge Finished", id="btn-tm-purge")
+                 yield Button("Close", id="btn-tm-close")
+ 
++    def on_mount(self) -> None:
++        self._last_render_sig = self._agent_render_signature(self._agents, self._selected_inspect_id)
++        if self._selected_inspect_id:
++            self._sync_inspector_panel()
++        if self._agents_provider is not None:
++            try:
++                self._poll_timer = self.set_interval(0.5, self._poll_live_agents)
++            except Exception:
++                self._poll_timer = None
++
++    def on_unmount(self) -> None:
++        if self._poll_timer is not None:
++            try:
++                self._poll_timer.stop()
++            except Exception:
++                pass
++            self._poll_timer = None
++
+     def action_cancel(self) -> None:
+         self.dismiss(None)
+ 
+@@ -3928,6 +4332,21 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+             self.dismiss({"action": "stop_all"})
+         elif bid == "btn-tm-purge":
+             self.dismiss({"action": "purge_finished"})
++        elif bid == "btn-tm-close-inspect":
++            self._selected_inspect_id = None
++            self._sync_inspector_panel()
++        elif bid == "btn-tm-copy-inspect":
++            ag = self._find_agent(self._selected_inspect_id)
++            if ag is not None:
++                copied = copy_text_to_clipboard(self, self._format_inspector_report(ag))
++                event.button.label = "Copied ✓" if copied else "Copy Failed"
++        elif bid.startswith("tm-inspect--"):
++            self._selected_inspect_id = bid[len("tm-inspect--") :]
++            self._sync_inspector_panel()
++            try:
++                self.query_one("#tm-body-scroll", VerticalScroll).scroll_home(animate=False)
++            except Exception:
++                pass
+         elif bid.startswith("tm-stop--"):
+             self.dismiss({"action": "stop_agent", "agent_id": bid[len("tm-stop--") :]})
+         elif bid.startswith("tm-dismiss--"):
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index 49a0077..8a1ad9b 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -1964,3 +1964,370 @@ class SubagentActivityBox(SystemNoticeBox):
+         body = f"{header}\n{summary_preview[:300]}" if summary_preview else header
+         level = "success" if status == "completed" else ("error" if status == "error" else "info")
+         super().__init__(body, level=level)
++
++
++class TeamAgentActivityBox(Vertical):
++    """Live-updating activity card in the chat stream for a spawned Boss/Manager worker agent."""
++
++    can_focus = True
++
++    BINDINGS = [
++        Binding("ctrl+c,super+c,ctrl+insert", "copy_message", "Copy", show=False),
++        Binding("y", "copy_message", "Copy", show=False),
++    ]
++
++    class StopRequested(TextualMessage):
++        """Posted when the user clicks Stop directly on a live team agent activity card."""
++
++        def __init__(self, box: TeamAgentActivityBox, agent_id: str) -> None:
++            super().__init__()
++            self.box = box
++            self.agent_id = agent_id
++
++    DEFAULT_CSS = """
++    TeamAgentActivityBox {
++        height: auto;
++        padding: 0 1 0 2;
++        margin: 0 2 1 0;
++        color: #e2e8f0;
++        background: #0b1629;
++        border: round #0284c7;
++    }
++    TeamAgentActivityBox.team-completed {
++        color: #dcfce7;
++        background: #0a1f16;
++        border: solid #16a34a;
++    }
++    TeamAgentActivityBox.team-stopped {
++        color: #fef3c7;
++        background: #231b0b;
++        border: solid #d97706;
++    }
++    TeamAgentActivityBox.team-error {
++        color: #fee2e2;
++        background: #261016;
++        border: solid #dc2626;
++    }
++    TeamAgentActivityBox.team-idle {
++        color: #cbd5e1;
++        background: #111827;
++        border: round #475569;
++    }
++    TeamAgentActivityBox .team-card-header {
++        height: auto;
++        width: 100%;
++        align-vertical: middle;
++    }
++    TeamAgentActivityBox .team-card-title {
++        width: 1fr;
++        height: auto;
++        text-style: bold;
++        background: transparent;
++    }
++    TeamAgentActivityBox .team-card-actions {
++        width: auto;
++        height: 1;
++        align-vertical: middle;
++    }
++    TeamAgentActivityBox .team-card-body {
++        width: 100%;
++        height: auto;
++        color: #cbd5e1;
++        background: transparent;
++        margin-top: 0;
++    }
++    TeamAgentActivityBox .team-card-btn {
++        height: 1;
++        min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 8;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        background: #1e293b;
++        color: #cbd5e1;
++    }
++    TeamAgentActivityBox .team-card-btn:hover {
++        background: #334155;
++        color: #f8fafc;
++    }
++    TeamAgentActivityBox .team-card-stop-btn {
++        background: #7f1d1d;
++        color: #fee2e2;
++    }
++    TeamAgentActivityBox .team-card-stop-btn:hover {
++        background: #991b1b;
++        color: #ffffff;
++    }
++    TeamAgentActivityBox .team-card-btn.copied {
++        background: #166534;
++        color: #dcfce7;
++    }
++    """
++
++    def __init__(
++        self,
++        record: dict[str, Any],
++        *,
++        text_direction: TextDirection = "auto",
++        rtl_shaping: bool = True,
++        tick_interval: float = 0.2,
++        **kwargs: Any,
++    ) -> None:
++        self._record: dict[str, Any] = dict(record)
++        self.agent_id: str = str(record.get("agent_id") or "")
++        self._text_direction: TextDirection = text_direction
++        self._rtl_shaping: bool = bool(rtl_shaping)
++        self._expanded: bool = False
++        self._frame_idx: int = 0
++        self._tick_interval: float = max(0.08, tick_interval)
++        self._timer: Any | None = None
++        self._title_widget: Static | None = None
++        self._body_widget: Static | None = None
++        self._toggle_btn: Button | None = None
++        self._stop_btn: Button | None = None
++        self._copy_btn: Button | None = None
++        super().__init__(**kwargs)
++        self._sync_status_classes()
++
++    @property
++    def agent_status(self) -> str:
++        return str(self._record.get("status") or "idle")
++
++    @property
++    def expanded(self) -> bool:
++        return self._expanded
++
++    def _status_icon(self) -> str:
++        st = self.agent_status
++        if st == "running":
++            return SPINNER_FRAMES[self._frame_idx % len(SPINNER_FRAMES)]
++        if st == "completed":
++            return "✓"
++        if st == "stopped":
++            return "■"
++        if st == "error":
++            return "✗"
++        return "•"
++
++    def _format_header(self) -> str:
++        rec = self._record
++        icon = self._status_icon()
++        name = sanitize_terminal_text(str(rec.get("name") or self.agent_id))
++        role = sanitize_terminal_text(str(rec.get("role") or "Worker"))
++        mode = sanitize_terminal_text(str(rec.get("mode") or "agent"))
++        status = sanitize_terminal_text(str(rec.get("status") or "idle")).upper()
++        rounds = int(rec.get("rounds_used") or 0)
++        tools = int(rec.get("tool_calls_count") or 0)
++        tokens = int(rec.get("tokens_used") or 0)
++        return (
++            f"{icon} [TEAM AGENT: {name} ({self.agent_id})] {status} "
++            f"· mode={mode} · role={role} · rounds={rounds} · tools={tools} · tokens={tokens}"
++        )
++
++    def _format_body(self, *, full: bool = False) -> str:
++        rec = self._record
++        lines: list[str] = []
++        task_txt = sanitize_terminal_text(str(rec.get("task") or "")).strip()
++        cur_act = sanitize_terminal_text(str(rec.get("current_action") or "")).strip()
++        status = str(rec.get("status") or "idle")
++
++        if task_txt:
++            t_disp = task_txt if full else (task_txt[:160] + ("..." if len(task_txt) > 160 else ""))
++            lines.append(f"Task: {t_disp}")
++        if cur_act:
++            lines.append(f"Now:  {cur_act}")
++
++        touched = list(rec.get("touched_files") or [])
++        if touched:
++            if full or len(touched) <= 6:
++                lines.append(f"Files ({len(touched)}): {', '.join(sanitize_terminal_text(str(p)) for p in touched)}")
++            else:
++                preview = ", ".join(sanitize_terminal_text(str(p)) for p in touched[:6])
++                lines.append(f"Files ({len(touched)}): {preview} (+{len(touched) - 6} more)")
++
++        conflicts = list(rec.get("conflict_warnings") or [])
++        if conflicts:
++            lines.append(f"Conflicts: {' | '.join(sanitize_terminal_text(str(c)) for c in conflicts)}")
++
++        events = list(rec.get("activity_log") or [])
++        if events:
++            shown = events if full else events[-6:]
++            omitted = len(events) - len(shown)
++            header_lbl = "Activity Log:" if full else f"Recent Activity ({len(events)} event(s)):"
++            lines.append(header_lbl)
++            if omitted > 0:
++                lines.append(f"  ... ({omitted} earlier event(s); click 'Show Details' to expand)")
++            kind_icons = {
++                "spawned": "+",
++                "start": "▶",
++                "round": "◆",
++                "thinking": "…",
++                "tool_start": "→",
++                "tool_done": "✓",
++                "tool_error": "✗",
++                "output": "✎",
++                "directive": "!",
++                "finish": "★",
++                "stopped": "■",
++                "error": "✗",
++            }
++            for ev in shown:
++                ts = sanitize_terminal_text(str(ev.get("ts") or ""))
++                kind = str(ev.get("kind") or "")
++                mark = kind_icons.get(kind, "·")
++                msg = sanitize_terminal_text(str(ev.get("message") or ""))
++                lines.append(f"  [{ts}] {mark} {msg}")
++                if full and ev.get("detail"):
++                    lines.append(f"      {sanitize_terminal_text(str(ev.get('detail')))}")
++
++        err_txt = sanitize_terminal_text(str(rec.get("error") or "")).strip()
++        summary_txt = sanitize_terminal_text(str(rec.get("summary") or "")).strip()
++        if err_txt and status == "error":
++            lines.append(f"Error: {err_txt}")
++        if summary_txt:
++            formatted_summary = format_bidi_text(
++                summary_txt, direction=self._text_direction, shape_rtl=self._rtl_shaping
++            )
++            if full or len(formatted_summary) <= 420:
++                lines.append(f"Output:\n{formatted_summary}")
++            else:
++                lines.append(
++                    f"Output:\n{formatted_summary[:420]}...\n  (Click 'Show Details' for full output)"
++                )
++
++        trace_path = sanitize_terminal_text(str(rec.get("trace_path") or "")).strip()
++        if full and trace_path:
++            lines.append(f"Trace file: {trace_path}")
++
++        return "\n".join(lines)
++
++    @property
++    def copyable_text(self) -> str:
++        return f"{self._format_header()}\n{self._format_body(full=True)}"
++
++    def _sync_status_classes(self) -> None:
++        self.remove_class("team-running", "team-completed", "team-stopped", "team-error", "team-idle")
++        st = self.agent_status
++        if st in {"running", "completed", "stopped", "error", "idle"}:
++            self.add_class(f"team-{st}")
++        else:
++            self.add_class("team-idle")
++
++    def _sync_timer(self) -> None:
++        if self.agent_status == "running" and self.is_mounted:
++            if self._timer is None:
++                try:
++                    self._timer = self.set_interval(self._tick_interval, self._tick_spinner)
++                except Exception:
++                    self._timer = None
++        else:
++            if self._timer is not None:
++                try:
++                    self._timer.stop()
++                except Exception:
++                    pass
++                self._timer = None
++
++    def _tick_spinner(self) -> None:
++        if self.agent_status != "running" or not self.is_mounted:
++            self._sync_timer()
++            return
++        self._frame_idx = (self._frame_idx + 1) % len(SPINNER_FRAMES)
++        if self._title_widget is not None and self._title_widget.is_mounted:
++            self._title_widget.update(self._format_header())
++
++    def compose(self) -> ComposeResult:
++        with Horizontal(classes="team-card-header"):
++            self._title_widget = Static(self._format_header(), markup=False, classes="team-card-title")
++            yield self._title_widget
++            with Horizontal(classes="team-card-actions"):
++                self._toggle_btn = CompactActionButton(
++                    "Show Details",
++                    classes="team-card-btn team-card-toggle-btn",
++                    tooltip="Expand or collapse full activity log and output",
++                )
++                self._stop_btn = CompactActionButton(
++                    "Stop Agent",
++                    classes="team-card-btn team-card-stop-btn",
++                    tooltip="Stop this running team agent",
++                )
++                self._stop_btn.display = self.agent_status == "running"
++                self._copy_btn = CompactActionButton(
++                    "Copy Log",
++                    classes="team-card-btn team-card-copy-btn",
++                    tooltip="Copy full team agent activity log and output",
++                )
++                yield self._toggle_btn
++                yield self._stop_btn
++                yield self._copy_btn
++        self._body_widget = Static(
++            self._format_body(full=self._expanded),
++            markup=False,
++            classes="team-card-body",
++        )
++        yield self._body_widget
++
++    def on_mount(self) -> None:
++        self._sync_timer()
++
++    def on_unmount(self) -> None:
++        if self._timer is not None:
++            try:
++                self._timer.stop()
++            except Exception:
++                pass
++            self._timer = None
++
++    def update_from_record(self, record: dict[str, Any]) -> None:
++        """Update this live card in place when the worker agent advances or completes."""
++        self._record = dict(record)
++        self._sync_status_classes()
++        self._sync_timer()
++        if self._title_widget is not None and self._title_widget.is_mounted:
++            self._title_widget.update(self._format_header())
++        if self._body_widget is not None and self._body_widget.is_mounted:
++            self._body_widget.update(self._format_body(full=self._expanded))
++        if self._stop_btn is not None and self._stop_btn.is_mounted:
++            self._stop_btn.display = self.agent_status == "running"
++
++    def toggle_details(self) -> None:
++        self._expanded = not self._expanded
++        if self._toggle_btn is not None and self._toggle_btn.is_mounted:
++            self._toggle_btn.label = "Hide Details" if self._expanded else "Show Details"
++        if self._body_widget is not None and self._body_widget.is_mounted:
++            self._body_widget.update(self._format_body(full=self._expanded))
++
++    def _flash_copied(self) -> None:
++        if self._copy_btn is None or not self._copy_btn.is_mounted:
++            return
++        self._copy_btn.label = "Copied ✓"
++        self._copy_btn.add_class("copied")
++
++        def _restore() -> None:
++            if self._copy_btn is not None and self._copy_btn.is_mounted:
++                self._copy_btn.label = "Copy Log"
++                self._copy_btn.remove_class("copied")
++
++        try:
++            self.set_timer(1.5, _restore)
++        except Exception:
++            pass
++
++    def action_copy_message(self) -> bool:
++        copied = copy_text_to_clipboard(self, self.copyable_text)
++        if copied:
++            self._flash_copied()
++        return copied
++
++    def on_button_pressed(self, event: Button.Pressed) -> None:
++        if event.button is self._toggle_btn or event.button.has_class("team-card-toggle-btn"):
++            event.stop()
++            self.toggle_details()
++        elif event.button is self._stop_btn or event.button.has_class("team-card-stop-btn"):
++            event.stop()
++            self.post_message(self.StopRequested(self, self.agent_id))
++        elif event.button is self._copy_btn or event.button.has_class("team-card-copy-btn"):
++            event.stop()
++            self.action_copy_message()
+diff --git a/tests/test_rsi_gates.py b/tests/test_rsi_gates.py
+index 9007836..2e02964 100644
+--- a/tests/test_rsi_gates.py
++++ b/tests/test_rsi_gates.py
+@@ -36,10 +36,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_five_module_mode_metadata_and_version_zero_new_deps() -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.3"' in pyproject_text
++    assert 'version = "0.3.4"' in pyproject_text
+     # Ensure zero Docker/container/extra third-party deps were added
+     assert "docker" not in pyproject_text.lower()
+     assert "podman" not in pyproject_text.lower()
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 1372eeb..15df313 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.3"' in pyproject_text
++    assert 'version = "0.3.4"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.3.3" in app._format_status_bar()
++        assert "v0.3.4" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
+index 2c4eaeb..592f790 100644
+--- a/tests/test_upgrade_conversation_editing.py
++++ b/tests/test_upgrade_conversation_editing.py
+@@ -278,8 +278,8 @@ def test_release_version_bumped_to_v021() -> None:
+     from em_harness import __version__
+ 
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.3"
+-    assert 'version = "0.3.3"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.4"
++    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.1 Highlights" in readme
+     assert "v0.3.1" in readme
+diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
+index 25cd725..3aeaca9 100644
+--- a/tests/test_v0110_audit_fixes.py
++++ b/tests/test_v0110_audit_fixes.py
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.3"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+index 399b5b2..a9f2637 100644
+--- a/tests/test_v0111_ux_models_titles_errors.py
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
+ 
+ 
+ def test_v0111_version_metadata() -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.3"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.1.11 Highlights" in readme
+     assert "v0.1.11" in readme
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index ea37a47..47d1d0b 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.3"' in pyproject_text
++    assert 'version = "0.3.4"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index 30ca32c..ebf5ff8 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.3"' in pyproject_text
++    assert 'version = "0.3.4"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index a23c688..e3c1675 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.3"' in pyproject_text
++    assert 'version = "0.3.4"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index 67684bf..79f53d5 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.3"' in pyproject_text
++    assert 'version = "0.3.4"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -369,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.3.3" in ver_proc.stdout
++    assert "0.3.4" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index faadd4e..209948c 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.3"' in pyproject_text
++    assert 'version = "0.3.4"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index 5c93454..e2ebd11 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,11 +215,11 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.3"' in pyproject_text
++    assert 'version = "0.3.4"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index c6d8b9f..a27efe5 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,8 +151,8 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.3"
+-    assert 'version = "0.3.3"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.4"
++    assert 'version = "0.3.4"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
+index 4c95ccf..5af44f0 100644
+--- a/tests/test_v022_fixes_and_features.py
++++ b/tests/test_v022_fixes_and_features.py
+@@ -49,8 +49,8 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ def test_release_version_bumped_to_v022() -> None:
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.3"
+-    assert 'version = "0.3.3"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.4"
++    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.2 Highlights" in readme
+     assert "v0.2.2" in readme
+diff --git a/tests/test_v033_features.py b/tests/test_v033_features.py
+index bf54244..9594d11 100644
+--- a/tests/test_v033_features.py
++++ b/tests/test_v033_features.py
+@@ -91,7 +91,7 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_v033_version_and_standalone_packaging() -> None:
+-    assert __version__ == "0.3.3"
++    assert __version__ == "0.3.4"
+     assert "manager" in IMMUTABLE_MODES
+ 
+ 
+diff --git a/tests/test_v034_workspace_and_team_visibility.py b/tests/test_v034_workspace_and_team_visibility.py
+new file mode 100644
+index 0000000..02f6a71
+--- /dev/null
++++ b/tests/test_v034_workspace_and_team_visibility.py
+@@ -0,0 +1,273 @@
++"""Verification tests for EM Harness v0.3.4:
++1. Unmistakable Actual (Host) vs Virtual (OCI) workspace mode visibility & clean switching
++   (status bar, action bar button, composer meta bar, WorkspacePickerModal active banner &
++   section highlighting, /workspace status, and switching back to Actual host workspace).
++2. Live & post-run visibility for spawned agents in Team / Boss-Manager mode
++   (activity_log, current_action, tool_calls_count, live TeamAgentActivityBox in chat,
++   live auto-refresh & Inspector panel in TeamManagerModal, /agent inspect, and inspect_agent_output).
++"""
++
++from __future__ import annotations
++
++import asyncio
++from pathlib import Path
++
++import pytest
++from textual.widgets import Button, Static
++
++from em_harness import __version__
++from em_harness.llm.base import LLMProvider, LLMResponse, ToolCall
++from em_harness.modes.manager import ModeManager
++from em_harness.runtime.team_manager import WorkspaceAgentOrchestrator
++from em_harness.security.secrets import SecretVault
++from em_harness.tools.team import run_team_tool
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.modals import TeamManagerModal, WorkspacePickerModal
++from em_harness.tui.widgets import SystemNoticeBox, TeamAgentActivityBox
++from em_harness.versioning.git_store import DulwichConfigStore
++
++
++async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
++    loop = asyncio.get_running_loop()
++    deadline = loop.time() + timeout
++    while loop.time() < deadline:
++        if predicate():
++            return
++        await pilot.pause(0.05)
++    raise AssertionError("Timed out waiting for condition")
++
++
++class _TrackedWorkerProvider(LLMProvider):
++    """Deterministic multi-step worker provider that writes a file and reports its result."""
++
++    def __init__(self, target_file: str = "worker_result.txt", content: str = "done by worker\n") -> None:
++        super().__init__(base_url="http://localhost", model="gpt-4o", api_key="")
++        self.target_file = target_file
++        self.content = content
++        self.calls = 0
++
++    def build_request(self, *, system_prompt, messages, tools=None):
++        return ("http://localhost/chat", {}, {})
++
++    def parse_response(self, data):
++        return LLMResponse(content="done")
++
++    async def complete(self, *, system_prompt, messages, tools=None):
++        self.calls += 1
++        if self.calls == 1 and tools:
++            return LLMResponse(
++                content="Writing the requested output file now.",
++                thinking="Planning write_file call on the shared workspace.",
++                tool_calls=[
++                    ToolCall(
++                        id="tc_worker_1",
++                        name="write_file",
++                        arguments={"path": self.target_file, "content": self.content},
++                    )
++                ],
++            )
++        return LLMResponse(
++            content=f"Finished creating {self.target_file} and verified contents.",
++            usage={"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165},
++        )
++
++
++def test_v034_version_matches_pyproject() -> None:
++    assert __version__ == "0.3.4"
++    repo_root = Path(__file__).resolve().parent.parent
++    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++
++
++@pytest.mark.asyncio
++async def test_workspace_actual_vs_virtual_mode_visibility_and_switching(tmp_path: Path) -> None:
++    ws_a = tmp_path / "project_alpha"
++    ws_a.mkdir()
++    ws_b = tmp_path / "project_beta"
++    ws_b.mkdir()
++    home = tmp_path / ".em-harness"
++
++    app = EMHarnessApp(workspace=ws_a, harness_home=home)
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++
++        # 1. Default state: unmistakably ACTUAL (Host) mode in status bar, composer meta, and button
++        status = app._format_status_bar()
++        meta = app._format_composer_meta()
++        ws_btn = app.query_one("#btn-workspace", Button)
++        assert "WS: ACTUAL (project_alpha)" in status
++        assert "WS: ACTUAL (project_alpha)" in meta
++        assert str(ws_btn.label) == "WS: Actual"
++        assert ws_btn.variant == "default"
++
++        # 2. Open WorkspacePickerModal -> active banner clearly identifies ACTUAL mode
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++        banner = app.screen.query_one("#ws-active-banner", Static)
++        assert banner.has_class("ws-mode-actual")
++        assert "ACTUAL" in str(banner.render())
++        assert str(ws_a.resolve()) in str(banner.render())
++        assert app.screen.query_one("#ws-host-section").has_class("ws-section-active")
++        assert not app.screen.query_one("#ws-virtual-section").has_class("ws-section-active")
++
++        # 3. Create Empty Ubuntu Virtual Workspace -> UI clearly flips to VIRTUAL mode everywhere
++        await pilot.click("#btn-ws-create-ubuntu")
++        await pilot.pause()
++
++        assert app.mode_manager.has_virtual_workspace() is True
++        status_v = app._format_status_bar()
++        meta_v = app._format_composer_meta()
++        assert "WS: VIRTUAL (oci:ubuntu:24.04)" in status_v
++        assert "WS: VIRTUAL (ubuntu:24.04)" in meta_v
++        assert str(ws_btn.label) == "WS: Virtual"
++        assert ws_btn.variant == "warning"
++
++        # 4. Re-open WorkspacePickerModal -> active banner & virtual section are clearly ACTIVE
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++        banner_v = app.screen.query_one("#ws-active-banner", Static)
++        assert banner_v.has_class("ws-mode-virtual")
++        assert "VIRTUAL" in str(banner_v.render())
++        assert "ubuntu:24.04" in str(banner_v.render())
++        assert app.screen.query_one("#ws-virtual-section").has_class("ws-section-active")
++        assert not app.screen.query_one("#ws-host-section").has_class("ws-section-active")
++
++        # 5. Clicking Select Host Workspace (#btn-ws-select) while in Virtual mode MUST cleanly switch to ACTUAL Host mode
++        await pilot.click("#btn-ws-select")
++        await pilot.pause()
++        assert app.mode_manager.has_virtual_workspace() is False
++        assert "WS: ACTUAL (project_alpha)" in app._format_status_bar()
++        assert str(ws_btn.label) == "WS: Actual"
++        assert ws_btn.variant == "default"
++
++        # 6. /workspace status prints clear active mode report
++        await app._handle_slash_command("/workspace status")
++        await pilot.pause()
++        notices = list(app.query(SystemNoticeBox))
++        assert any("Active Mode: ACTUAL" in n.notice_text for n in notices)
++
++        # 7. Switching to a second host directory updates all indicators immediately
++        await app._handle_slash_command(f"/workspace {ws_b}")
++        await pilot.pause()
++        assert "WS: ACTUAL (project_beta)" in app._format_status_bar()
++        assert "WS: ACTUAL (project_beta)" in app._format_composer_meta()
++
++
++@pytest.mark.asyncio
++async def test_workspace_modal_stays_visible_on_compact_80x24_terminal(tmp_path: Path) -> None:
++    ws = tmp_path / "compact_ws"
++    ws.mkdir()
++    home = tmp_path / ".em-harness"
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++    async with app.run_test(size=(80, 24)) as pilot:
++        await pilot.pause()
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++        assert app.screen.query_one("#btn-ws-select", Button).region.bottom <= 24
++
++
++@pytest.mark.asyncio
++async def test_team_agent_live_activity_card_inspector_and_commands(tmp_path: Path) -> None:
++    ws = tmp_path / "team_ws"
++    ws.mkdir()
++    home = tmp_path / ".em-harness"
++    provider = _TrackedWorkerProvider(target_file="hello_team.txt", content="from backend agent\n")
++
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
++
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++
++        # Spawn an agent via /agent spawn -> live TeamAgentActivityBox appears and updates through completion
++        await app._handle_slash_command("/agent spawn BackendBot | Backend | Create hello_team.txt")
++        orch = app.mode_manager.get_team_orchestrator()
++        await _wait_until(
++            lambda: len(orch.list_agents()) == 1 and orch.list_agents()[0].status == "completed",
++            pilot,
++            timeout=5.0,
++        )
++        await pilot.pause()
++
++        rec = orch.list_agents()[0]
++        assert rec.tool_calls_count == 1
++        assert "hello_team.txt" in rec.touched_files
++        assert len(rec.activity_log) >= 4
++        assert any(ev.get("kind") == "tool_start" and "write_file" in str(ev.get("message")) for ev in rec.activity_log)
++        assert any(ev.get("kind") == "tool_done" and "write_file" in str(ev.get("message")) for ev in rec.activity_log)
++        assert (ws / "hello_team.txt").read_text(encoding="utf-8") == "from backend agent\n"
++
++        # Live card is mounted in chat and reflects completed status, tools, touched files, and output
++        cards = list(app.query(TeamAgentActivityBox))
++        assert len(cards) == 1
++        card = cards[0]
++        assert card.agent_id == rec.agent_id
++        assert card.agent_status == "completed"
++        assert "hello_team.txt" in card.copyable_text
++        assert "write_file" in card.copyable_text
++        assert "Finished creating hello_team.txt" in card.copyable_text
++
++        # Toggle details expands and collapses cleanly
++        assert card.expanded is False
++        card.toggle_details()
++        assert card.expanded is True
++
++        # Top bar Team button reflects managed agent count
++        team_btn = app.query_one("#btn-team", Button)
++        assert "1" in str(team_btn.label)
++
++        # Open TeamManagerModal -> click Inspect Output & Log -> Inspector panel displays full timeline & output
++        await pilot.click("#btn-team")
++        await pilot.pause()
++        assert isinstance(app.screen, TeamManagerModal)
++        await pilot.click(f"#tm-inspect--{rec.agent_id}")
++        await pilot.pause()
++        inspector_panel = app.screen.query_one("#tm-inspector-panel")
++        inspector_body = app.screen.query_one("#tm-inspector-body", Static)
++        assert inspector_panel.has_class("visible")
++        body_txt = str(inspector_body.render())
++        assert "BackendBot" in body_txt
++        assert "hello_team.txt" in body_txt
++        assert "write_file" in body_txt
++        assert "Finished creating hello_team.txt" in body_txt
++        await pilot.click("#btn-tm-close")
++        await pilot.pause()
++
++        # /agent inspect <name> prints full activity log & output into chat
++        await app._handle_slash_command("/agent inspect BackendBot")
++        await pilot.pause()
++        notices = list(app.query(SystemNoticeBox))
++        assert any("[team:inspect]" in n.notice_text and "hello_team.txt" in n.notice_text for n in notices)
++
++
++@pytest.mark.asyncio
++async def test_inspect_agent_output_tool_returns_activity_log_and_trace(tmp_path: Path) -> None:
++    ws = tmp_path / "tool_ws"
++    ws.mkdir()
++    home = tmp_path / ".em-harness"
++    vault = SecretVault(fallback_path=tmp_path / "vault" / "secrets.json", use_keyring=False)
++    git_store = DulwichConfigStore(home)
++    mgr = ModeManager(harness_home=home, workspace=ws, vault=vault, git_store=git_store)
++    provider = _TrackedWorkerProvider(target_file="api.py", content="print('ok')\n")
++
++    orch: WorkspaceAgentOrchestrator = mgr.get_team_orchestrator()
++    rec = await orch.spawn_agent(
++        name="ApiWorker",
++        role="API",
++        task="Create api.py",
++        mode="agent",
++        provider=provider,
++        approval_policy="auto_approve",
++        wait=True,
++    )
++    inspected = await run_team_tool(
++        parent_manager=mgr,
++        tool_name="inspect_agent_output",
++        arguments={"agent_id": rec.agent_id},
++        provider=provider,
++    )
++    assert inspected["agent"]["tool_calls_count"] == 1
++    assert len(inspected["agent"]["activity_log"]) >= 4
++    assert len(inspected["trace_events"]) >= 2
