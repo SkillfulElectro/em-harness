@@ -528,7 +528,7 @@ index 541e6c0..e487d0e 100644
      if tool_name == "stop_team_agent":
          stopped = orch.stop_agent(str(arguments.get("agent_id") or ""))
 diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
-index e1a8947..98d4270 100644
+index e1a8947..1feaf15 100644
 --- a/src/em_harness/tui/app.py
 +++ b/src/em_harness/tui/app.py
 @@ -71,6 +71,7 @@ from em_harness.tui.widgets import (
@@ -808,7 +808,7 @@ index e1a8947..98d4270 100644
 +            return
 +        try:
 +            box = self._team_agent_boxes.get(aid)
-+            if box is not None and box.is_mounted:
++            if box is not None and (box.is_mounted or box.parent is not None):
 +                box.update_from_record(data)
 +            else:
 +                new_box = TeamAgentActivityBox(
@@ -1004,7 +1004,7 @@ index e1a8947..98d4270 100644
                  )
          elif cmd == "/context":
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index 30669bc..26fb1d4 100644
+index 30669bc..c2482a5 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
 @@ -6,7 +6,7 @@ import asyncio
@@ -1086,6 +1086,17 @@ index 30669bc..26fb1d4 100644
      #ws-body-scroll {
          height: 1fr;
          min-height: 6;
+@@ -3408,8 +3447,8 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         margin-bottom: 0;
+     }
+     #ws-dir-list {
+-        height: 4;
+-        min-height: 3;
++        height: 3;
++        min-height: 2;
+         border: round #1e293b;
+         background: #090e1a;
+         margin-bottom: 0;
 @@ -3475,10 +3514,19 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          available_oci_images: list[str] | None = None,
          can_export_virtual: bool = False,
@@ -1106,10 +1117,18 @@ index 30669bc..26fb1d4 100644
          self._available_oci_images = list(available_oci_images or [])
          self._can_export_virtual = bool(can_export_virtual or self._active_oci_image)
          self._default_export_path = default_export_path.strip() or str(
-@@ -3495,55 +3543,92 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3495,121 +3543,178 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          self._initial_quick_consumed: bool = False
          self._last_input_value: str = str(self._current_workspace)
  
+-    def compose(self) -> ComposeResult:
+-        with Vertical(id="ws-dialog"):
+-            yield Static("Select Host or Virtual Workspace (${workspace})", id="ws-title", markup=False)
+-            with VerticalScroll(id="ws-body-scroll"):
+-                yield Static(
+-                    "Host directory: pick a quick location, click a folder below, or type a path.",
+-                    id="ws-hint",
+-                    markup=False,
 +    def _format_active_banner(self) -> str:
 +        if self._is_virtual_active:
 +            img = sanitize_terminal_text(self._active_oci_image)
@@ -1125,31 +1144,68 @@ index 30669bc..26fb1d4 100644
 +            f"Direct host path: {cur}"
 +        )
 +
-     def compose(self) -> ComposeResult:
-+        banner_class = "ws-mode-virtual" if self._is_virtual_active else "ws-mode-actual"
-+        host_section_class = "ws-section-active" if not self._is_virtual_active else ""
-+        virtual_section_class = "ws-section-active" if self._is_virtual_active else ""
-+        host_badge = "[CURRENTLY ACTIVE]" if not self._is_virtual_active else "[INACTIVE — click below to switch back]"
-+        virtual_badge = (
-+            f"[CURRENTLY ACTIVE: {sanitize_terminal_text(self._active_oci_image)}]"
-+            if self._is_virtual_active
-+            else "[INACTIVE]"
-+        )
-         with Vertical(id="ws-dialog"):
--            yield Static("Select Host or Virtual Workspace (${workspace})", id="ws-title", markup=False)
-+            yield Static("Workspace Mode & Location (Actual Host vs Virtual OCI)", id="ws-title", markup=False)
++    def _compose_host_section(self, host_section_class: str, host_badge: str) -> ComposeResult:
++        with Vertical(id="ws-host-section", classes=host_section_class):
 +            yield Static(
-+                self._format_active_banner(),
-+                id="ws-active-banner",
-+                classes=banner_class,
++                f"ACTUAL MODE — Host Directory  {host_badge}",
++                id="ws-host-title",
 +                markup=False,
 +            )
-             with VerticalScroll(id="ws-body-scroll"):
--                yield Static(
--                    "Host directory: pick a quick location, click a folder below, or type a path.",
--                    id="ws-hint",
--                    markup=False,
--                )
++            yield Static(
++                "Pick a quick location, click a folder below, or type a host directory path:",
++                id="ws-hint",
++                markup=False,
++            )
++            with Horizontal(id="ws-quick-row"):
++                yield Button("Up (..)", id="btn-ws-up")
++                yield Button("Home (~)", id="btn-ws-home")
++                yield Button("Current (cwd)", id="btn-ws-cwd")
++            ws_values = {val for _lbl, val in self._quick_options}
++            cur_str = str(self._current_workspace)
++            quick_kwargs: dict[str, Any] = {
++                "allow_blank": True,
++                "prompt": "Jump to an available workspace location...",
++                "id": "ws-quick-select",
++            }
++            if cur_str in ws_values:
++                quick_kwargs["value"] = cur_str
++                self._last_quick_value = cur_str
++                self._initial_quick_value = cur_str
++            yield Select(self._quick_options, **quick_kwargs)
++            yield Input(
++                value=cur_str,
++                placeholder="Type or paste a directory path (shows matching folders below)",
++                id="ws-path-input",
++            )
++            yield Static(
++                _format_browsing_label(self._browsing_dir),
++                id="ws-browsing-label",
++                markup=False,
++            )
++            with ListView(id="ws-dir-list"):
++                for label, _path_str in self._dir_entries:
++                    yield ListItem(Static(label, markup=False))
++
++    def _compose_virtual_section(self, virtual_section_class: str, virtual_badge: str) -> ComposeResult:
++        with Vertical(id="ws-virtual-section", classes=virtual_section_class):
++            yield Static(
++                f"VIRTUAL MODE — Docker / OCI Container  {virtual_badge}",
++                id="ws-virtual-title",
++                markup=False,
++            )
++            status_line = (
++                f"Active virtual workspace: {sanitize_terminal_text(self._active_oci_image)} "
++                f"({sanitize_terminal_text(str(self._effective_workspace))})"
++                if self._is_virtual_active
++                else "Standalone zero-Docker-daemon container sandbox (create or import below to activate)"
++            )
++            yield Static(status_line, id="ws-virtual-status", markup=False)
++            with Horizontal(classes="ws-virtual-row"):
++                yield Button(
++                    "Create Empty Ubuntu Workspace",
++                    id="btn-ws-create-ubuntu",
++                    variant="primary",
+                 )
 -                with Horizontal(id="ws-quick-row"):
 -                    yield Button("Up (..)", id="btn-ws-up")
 -                    yield Button("Home (~)", id="btn-ws-home")
@@ -1166,92 +1222,156 @@ index 30669bc..26fb1d4 100644
 -                    self._last_quick_value = cur_str
 -                    self._initial_quick_value = cur_str
 -                yield Select(self._quick_options, **quick_kwargs)
--                yield Input(
++                if self._active_oci_image:
++                    yield Button(
++                        "Switch to Actual (Host) Mode",
++                        id="btn-ws-host-mode",
++                        variant="success",
++                    )
++            if self._available_oci_images:
++                img_opts = [(img, img) for img in self._available_oci_images]
++                with Horizontal(classes="ws-virtual-row"):
++                    yield Select(
++                        img_opts,
++                        allow_blank=True,
++                        prompt="Select an existing local OCI image...",
++                        id="ws-oci-image-select",
++                    )
++                    yield Button("Attach Selected Image", id="btn-ws-use-image")
++            yield Static(
++                "Import Docker/OCI image (.tar / .tar.gz from `docker save` or OCI layout):",
++                markup=False,
++            )
++            with Horizontal(classes="ws-virtual-row"):
+                 yield Input(
 -                    value=cur_str,
 -                    placeholder="Type or paste a directory path (shows matching folders below)",
 -                    id="ws-path-input",
--                )
++                    value="",
++                    placeholder="/path/to/my-image.tar or .tar.gz",
++                    id="ws-import-path",
+                 )
 -                yield Static(
 -                    _format_browsing_label(self._browsing_dir),
 -                    id="ws-browsing-label",
 -                    markup=False,
--                )
++                yield Input(
++                    value="",
++                    placeholder="Optional name:tag",
++                    id="ws-import-name",
++                )
++                yield Button("Import & Use Image", id="btn-ws-import-image", variant="success")
++            yield Static(
++                "Export active virtual workspace (Docker-loadable .tar + SHA256SUMS):",
++                markup=False,
++            )
++            with Horizontal(classes="ws-virtual-row"):
++                yield Input(
++                    value=self._default_export_path,
++                    placeholder="/path/to/exported-workspace.tar",
++                    id="ws-export-path",
++                )
++                yield Button(
++                    "Export Virtual Workspace",
++                    id="btn-ws-export-oci",
++                    variant="warning",
++                    disabled=not self._can_export_virtual,
+                 )
 -                with ListView(id="ws-dir-list"):
 -                    for label, _path_str in self._dir_entries:
 -                        yield ListItem(Static(label, markup=False))
-+                with Vertical(id="ws-host-section", classes=host_section_class):
-+                    yield Static(
-+                        f"ACTUAL MODE — Host Directory  {host_badge}",
-+                        id="ws-host-title",
-+                        markup=False,
-+                    )
-+                    yield Static(
-+                        "Pick a quick location, click a folder below, or type a host directory path:",
-+                        id="ws-hint",
-+                        markup=False,
-+                    )
-+                    with Horizontal(id="ws-quick-row"):
-+                        yield Button("Up (..)", id="btn-ws-up")
-+                        yield Button("Home (~)", id="btn-ws-home")
-+                        yield Button("Current (cwd)", id="btn-ws-cwd")
-+                    ws_values = {val for _lbl, val in self._quick_options}
-+                    cur_str = str(self._current_workspace)
-+                    quick_kwargs: dict[str, Any] = {
-+                        "allow_blank": True,
-+                        "prompt": "Jump to an available workspace location...",
-+                        "id": "ws-quick-select",
-+                    }
-+                    if cur_str in ws_values:
-+                        quick_kwargs["value"] = cur_str
-+                        self._last_quick_value = cur_str
-+                        self._initial_quick_value = cur_str
-+                    yield Select(self._quick_options, **quick_kwargs)
-+                    yield Input(
-+                        value=cur_str,
-+                        placeholder="Type or paste a directory path (shows matching folders below)",
-+                        id="ws-path-input",
-+                    )
-+                    yield Static(
-+                        _format_browsing_label(self._browsing_dir),
-+                        id="ws-browsing-label",
-+                        markup=False,
-+                    )
-+                    with ListView(id="ws-dir-list"):
-+                        for label, _path_str in self._dir_entries:
-+                            yield ListItem(Static(label, markup=False))
  
 -                with Vertical(id="ws-virtual-section"):
-+                with Vertical(id="ws-virtual-section", classes=virtual_section_class):
-                     yield Static(
+-                    yield Static(
 -                        "Virtual Docker / OCI Workspace (Standalone — Zero Docker Daemon Required)",
-+                        f"VIRTUAL MODE — Docker / OCI Container  {virtual_badge}",
-                         id="ws-virtual-title",
-                         markup=False,
-                     )
-                     status_line = (
+-                        id="ws-virtual-title",
+-                        markup=False,
+-                    )
+-                    status_line = (
 -                        f"Active runtime: Virtual OCI ({sanitize_terminal_text(self._active_oci_image)})"
 -                        if self._active_oci_image
 -                        else "Active runtime: Host directory (create or import a virtual workspace below)"
-+                        f"Active virtual workspace: {sanitize_terminal_text(self._active_oci_image)} "
-+                        f"({sanitize_terminal_text(str(self._effective_workspace))})"
-+                        if self._is_virtual_active
-+                        else "Standalone zero-Docker-daemon container sandbox (create or import below to activate)"
-                     )
-                     yield Static(status_line, id="ws-virtual-status", markup=False)
-                     with Horizontal(classes="ws-virtual-row"):
-@@ -3554,9 +3639,9 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
-                         )
-                         if self._active_oci_image:
-                             yield Button(
+-                    )
+-                    yield Static(status_line, id="ws-virtual-status", markup=False)
+-                    with Horizontal(classes="ws-virtual-row"):
+-                        yield Button(
+-                            "Create Empty Ubuntu Workspace",
+-                            id="btn-ws-create-ubuntu",
+-                            variant="primary",
+-                        )
+-                        if self._active_oci_image:
+-                            yield Button(
 -                                "Use Host Directory",
-+                                "Switch to Actual (Host) Mode",
-                                 id="btn-ws-host-mode",
+-                                id="btn-ws-host-mode",
 -                                variant="default",
-+                                variant="success",
-                             )
-                     if self._available_oci_images:
-                         img_opts = [(img, img) for img in self._available_oci_images]
-@@ -3603,7 +3688,11 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+-                            )
+-                    if self._available_oci_images:
+-                        img_opts = [(img, img) for img in self._available_oci_images]
+-                        with Horizontal(classes="ws-virtual-row"):
+-                            yield Select(
+-                                img_opts,
+-                                allow_blank=True,
+-                                prompt="Select an existing local OCI image...",
+-                                id="ws-oci-image-select",
+-                            )
+-                            yield Button("Attach Selected Image", id="btn-ws-use-image")
+-                    yield Static(
+-                        "Import Docker/OCI image (.tar / .tar.gz from `docker save` or OCI layout):",
+-                        markup=False,
+-                    )
+-                    with Horizontal(classes="ws-virtual-row"):
+-                        yield Input(
+-                            value="",
+-                            placeholder="/path/to/my-image.tar or .tar.gz",
+-                            id="ws-import-path",
+-                        )
+-                        yield Input(
+-                            value="",
+-                            placeholder="Optional name:tag",
+-                            id="ws-import-name",
+-                        )
+-                        yield Button("Import & Use Image", id="btn-ws-import-image", variant="success")
+-                    yield Static(
+-                        "Export active virtual workspace (Docker-loadable .tar + SHA256SUMS):",
+-                        markup=False,
+-                    )
+-                    with Horizontal(classes="ws-virtual-row"):
+-                        yield Input(
+-                            value=self._default_export_path,
+-                            placeholder="/path/to/exported-workspace.tar",
+-                            id="ws-export-path",
+-                        )
+-                        yield Button(
+-                            "Export Virtual Workspace",
+-                            id="btn-ws-export-oci",
+-                            variant="warning",
+-                            disabled=not self._can_export_virtual,
+-                        )
++    def compose(self) -> ComposeResult:
++        banner_class = "ws-mode-virtual" if self._is_virtual_active else "ws-mode-actual"
++        host_section_class = "ws-section-active" if not self._is_virtual_active else ""
++        virtual_section_class = "ws-section-active" if self._is_virtual_active else ""
++        host_badge = "[CURRENTLY ACTIVE]" if not self._is_virtual_active else "[INACTIVE — click below to switch back]"
++        virtual_badge = (
++            f"[CURRENTLY ACTIVE: {sanitize_terminal_text(self._active_oci_image)}]"
++            if self._is_virtual_active
++            else "[INACTIVE]"
++        )
++        with Vertical(id="ws-dialog"):
++            yield Static("Workspace Mode & Location (Actual Host vs Virtual OCI)", id="ws-title", markup=False)
++            yield Static(
++                self._format_active_banner(),
++                id="ws-active-banner",
++                classes=banner_class,
++                markup=False,
++            )
++            with VerticalScroll(id="ws-body-scroll"):
++                if self._is_virtual_active:
++                    yield from self._compose_virtual_section(virtual_section_class, virtual_badge)
++                    yield from self._compose_host_section(host_section_class, host_badge)
++                else:
++                    yield from self._compose_host_section(host_section_class, host_badge)
++                    yield from self._compose_virtual_section(virtual_section_class, virtual_badge)
              yield Static("", id="ws-error", markup=False)
              with Horizontal(id="ws-actions"):
                  yield Button("Cancel", id="btn-ws-cancel")
@@ -1263,8 +1383,25 @@ index 30669bc..26fb1d4 100644
 +                )
  
      def on_mount(self) -> None:
-         try:
-@@ -3769,7 +3858,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+-        try:
+-            self.query_one("#ws-path-input", Input).focus()
+-        except Exception:
+-            pass
++        focus_targets = (
++            ("#ws-export-path", "#btn-ws-host-mode", "#ws-path-input")
++            if self._is_virtual_active
++            else ("#ws-path-input",)
++        )
++        for selector in focus_targets:
++            try:
++                self.query_one(selector).focus()
++                return
++            except Exception:
++                continue
+ 
+     def action_cancel(self) -> None:
+         self.dismiss(None)
+@@ -3769,7 +3874,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
  
  
  class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
@@ -1273,7 +1410,7 @@ index 30669bc..26fb1d4 100644
  
      BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
      DEFAULT_CSS = """
-@@ -3778,7 +3867,7 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+@@ -3778,7 +3883,7 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
          background: rgba(8, 13, 25, 0.88);
      }
      #tm-dialog {
@@ -1282,7 +1419,7 @@ index 30669bc..26fb1d4 100644
          max-width: 96%;
          height: 92%;
          min-height: 16;
-@@ -3799,6 +3888,9 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+@@ -3799,6 +3904,9 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
          height: 1fr;
          min-height: 6;
      }
@@ -1292,7 +1429,7 @@ index 30669bc..26fb1d4 100644
      .tm-agent-row {
          height: auto;
          border: round #1e293b;
-@@ -3806,6 +3898,32 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+@@ -3806,6 +3914,32 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
          padding: 0 1;
          margin-bottom: 1;
      }
@@ -1325,7 +1462,7 @@ index 30669bc..26fb1d4 100644
      .tm-agent-actions {
          height: auto;
          margin-top: 0;
-@@ -3813,6 +3931,35 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+@@ -3813,6 +3947,35 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
      .tm-agent-actions Button {
          margin-right: 1;
      }
@@ -1361,7 +1498,7 @@ index 30669bc..26fb1d4 100644
      .tm-section-title {
          color: #fde68a;
          text-style: bold;
-@@ -3838,52 +3985,291 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+@@ -3838,52 +4001,291 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
          workspace_label: str,
          agents: list[dict[str, Any]],
          active_mode: str,
@@ -1686,7 +1823,7 @@ index 30669bc..26fb1d4 100644
  
                  yield Static("Spawn New Worker Agent on Same Workspace", classes="tm-section-title", markup=False)
                  yield Input(value="", placeholder="Agent Name (e.g. Backend-Coder)", id="tm-new-name")
-@@ -3915,6 +4301,24 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+@@ -3915,6 +4317,24 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
                  yield Button("Purge Finished", id="btn-tm-purge")
                  yield Button("Close", id="btn-tm-close")
  
@@ -1711,7 +1848,7 @@ index 30669bc..26fb1d4 100644
      def action_cancel(self) -> None:
          self.dismiss(None)
  
-@@ -3928,6 +4332,21 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+@@ -3928,6 +4348,21 @@ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
              self.dismiss({"action": "stop_all"})
          elif bid == "btn-tm-purge":
              self.dismiss({"action": "purge_finished"})
@@ -1734,7 +1871,7 @@ index 30669bc..26fb1d4 100644
              self.dismiss({"action": "stop_agent", "agent_id": bid[len("tm-stop--") :]})
          elif bid.startswith("tm-dismiss--"):
 diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
-index 49a0077..8a1ad9b 100644
+index 49a0077..125eac0 100644
 --- a/src/em_harness/tui/widgets.py
 +++ b/src/em_harness/tui/widgets.py
 @@ -1964,3 +1964,370 @@ class SubagentActivityBox(SystemNoticeBox):
@@ -2047,7 +2184,7 @@ index 49a0077..8a1ad9b 100644
 +        yield self._body_widget
 +
 +    def on_mount(self) -> None:
-+        self._sync_timer()
++        self.update_from_record(self._record)
 +
 +    def on_unmount(self) -> None:
 +        if self._timer is not None:
@@ -2359,10 +2496,10 @@ index bf54244..9594d11 100644
  
 diff --git a/tests/test_v034_workspace_and_team_visibility.py b/tests/test_v034_workspace_and_team_visibility.py
 new file mode 100644
-index 0000000..02f6a71
+index 0000000..35e3327
 --- /dev/null
 +++ b/tests/test_v034_workspace_and_team_visibility.py
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,274 @@
 +"""Verification tests for EM Harness v0.3.4:
 +1. Unmistakable Actual (Host) vs Virtual (OCI) workspace mode visibility & clean switching
 +   (status bar, action bar button, composer meta bar, WorkspacePickerModal active banner &
@@ -2545,6 +2682,7 @@ index 0000000..02f6a71
 +
 +    async with app.run_test(size=(140, 44)) as pilot:
 +        await pilot.pause()
++        app.settings.approval_policy = "auto_approve"
 +
 +        # Spawn an agent via /agent spawn -> live TeamAgentActivityBox appears and updates through completion
 +        await app._handle_slash_command("/agent spawn BackendBot | Backend | Create hello_team.txt")
