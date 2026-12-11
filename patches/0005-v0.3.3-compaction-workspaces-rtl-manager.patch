@@ -1,0 +1,4360 @@
+diff --git a/README.md b/README.md
+index f3dc672..f43f568 100644
+--- a/README.md
++++ b/README.md
+@@ -199,3 +199,12 @@ estimates, not exact billing figures.
+ - **Agent Skills (`SKILL.md`) best practices**: Full YAML frontmatter parsing/validation (`name`, trigger-oriented `description`, `license`, `compatibility`, `metadata`, `allowed-tools`), automatic frontmatter scaffolding, `<skill-name>/SKILL.md` directory support (`references/`, `scripts/`, `assets/`), and **Progressive Disclosure** with the on-demand `read_skill` tool.
+ - **Dedicated chat header**: Provider, model ID, active mode, stream/approval state, and `tokens/context_size (X% filled)` live in a dedicated chat header directly beneath the top action buttons instead of inside chat messages.
+ - **Live compaction animation**: Pressing **Compact** (or `/compact`) renders an animated progress card with live spinner, progress bar, phase updates (analyzing, summarizing, applying), and token savings.
++
++
++## What's New in v0.3.3
++
++- **Stop Compaction Button**: Pressing `Compact` turns the button into a clickable red `Stop Compact` button (also cancellable via `/stop`) that aborts in-progress compaction cleanly without losing any conversation messages.
++- **Virtual Workspace Creation, Image Import & Export (Standalone)**: Inside the `Workspace` modal (and `/workspace create ubuntu`, `/workspace import <tar> [tag]`, `/workspace export [tar]`), users can create an empty Ubuntu Docker/OCI virtual workspace with zero Docker daemon required, import their own `docker save` / OCI `.tar` or `.tar.gz` image, bind virtual workspaces per chat session, and export any chat's virtual workspace from the Workspace modal or `Chats` history modal (`Export WS`).
++- **RTL & BiDi TUI Support (Persian, Arabic & Mixed Persian-English)**: Built-in pure-Python contextual letter shaping (including Persian `پ چ ژ گ ک ی`, Lam-Alef ligatures, and ZWNJ half-spaces) and UAX #9 compatible BiDi visual reordering with auto/RTL/LTR controls in Settings and `/rtl`, preserving code blocks and unshaped logical Unicode for Copy/Edit/LLM.
++- **Boss / Manager Mode (`manager`) & Multi-Agent Team Control**: New built-in `manager` mode and `Team` control modal (`/manager`, `/agents`, `/agent ...`) where the user acts as Boss/Manager to spawn, direct, broadcast to, inspect, stop, and dismiss multiple worker agents operating concurrently on the same shared workspace (host or virtual OCI) with per-path write lock coordination.
++- **Standalone & Lean Memory Management**: Zero new third-party dependencies (single standalone PyInstaller executable intact) with automatic reclamation of unused BiDi shaping caches, finished team worker contexts, idle OCI runtimes, and compaction buffers.
+diff --git a/pyproject.toml b/pyproject.toml
+index ac1b584..e6863b2 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.3.1"
++version = "0.3.3"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index bf65d1a..91766b2 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.3.1"
++__version__ = "0.3.3"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/cli.py b/src/em_harness/cli.py
+index 08458dc..4842b7d 100644
+--- a/src/em_harness/cli.py
++++ b/src/em_harness/cli.py
+@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
+         "--mode",
+         type=str,
+         default=None,
+-        help="Initial mode to open in TUI (e.g., base, agent, documents, explorer, customization, or a custom mode).",
++        help="Initial mode to open in TUI (e.g., base, agent, manager, documents, explorer, customization, or a custom mode).",
+     )
+     parser.add_argument(
+         "--workspace-image",
+diff --git a/src/em_harness/config.py b/src/em_harness/config.py
+index f957e39..4963414 100644
+--- a/src/em_harness/config.py
++++ b/src/em_harness/config.py
+@@ -463,6 +463,14 @@ class HarnessSettings(BaseModel):
+         le=300.0,
+         description="Background interval in seconds for automatic idle memory reclamation.",
+     )
++    text_direction: Literal["auto", "rtl", "ltr"] = Field(
++        default="auto",
++        description="TUI text direction for Persian, Arabic, and mixed RTL/LTR languages ('auto', 'rtl', or 'ltr').",
++    )
++    rtl_shaping_enabled: bool = Field(
++        default=True,
++        description="Enable built-in pure-Python Arabic/Persian contextual glyph shaping and visual BiDi reordering.",
++    )
+ 
+     @model_validator(mode="after")
+     def _ensure_provider_profiles(self) -> HarnessSettings:
+diff --git a/src/em_harness/history/store.py b/src/em_harness/history/store.py
+index ef0e1d8..c46286b 100644
+--- a/src/em_harness/history/store.py
++++ b/src/em_harness/history/store.py
+@@ -32,6 +32,14 @@ class ChatSessionMeta:
+     created_at: str
+     updated_at: str
+     message_count: int = 0
++    workspace_backend: str = "host"
++    workspace_image: str = ""
++    workspace_id: str = ""
++    workspace_path: str = ""
++
++    @property
++    def has_virtual_workspace(self) -> bool:
++        return self.workspace_backend == "oci" and bool(self.workspace_image.strip())
+ 
+ 
+ def _utc_now_iso() -> str:
+@@ -168,6 +176,10 @@ class ChatHistoryStore:
+                             created_at=str(item.get("created_at", "")),
+                             updated_at=str(item.get("updated_at", "")),
+                             message_count=int(item.get("message_count", 0)),
++                            workspace_backend=str(item.get("workspace_backend", "host") or "host"),
++                            workspace_image=str(item.get("workspace_image", "") or ""),
++                            workspace_id=str(item.get("workspace_id", "") or ""),
++                            workspace_path=str(item.get("workspace_path", "") or ""),
+                         )
+                         out[meta.session_id] = meta
+                     except Exception:
+@@ -224,7 +236,16 @@ class ChatHistoryStore:
+             self._save_index(recovered)
+         return recovered
+ 
+-    def create_session(self, *, mode: str = "base", title: str = "New chat") -> ChatSessionMeta:
++    def create_session(
++        self,
++        *,
++        mode: str = "base",
++        title: str = "New chat",
++        workspace_backend: str = "host",
++        workspace_image: str = "",
++        workspace_id: str = "",
++        workspace_path: str = "",
++    ) -> ChatSessionMeta:
+         if mode.strip().lower() == "customization":
+             raise PermissionError(
+                 "Chat history persistence is disabled in customization mode for context isolation."
+@@ -239,6 +260,10 @@ class ChatHistoryStore:
+             created_at=now,
+             updated_at=now,
+             message_count=0,
++            workspace_backend=workspace_backend or "host",
++            workspace_image=workspace_image or "",
++            workspace_id=workspace_id or "",
++            workspace_path=workspace_path or "",
+         )
+         self._session_file(session_id).touch(exist_ok=True)
+         index = self._load_index()
+@@ -279,6 +304,30 @@ class ChatHistoryStore:
+         self._save_index(index)
+         return meta
+ 
++    def update_session_workspace(
++        self,
++        session_id: str,
++        *,
++        workspace_backend: str = "host",
++        workspace_image: str = "",
++        workspace_id: str = "",
++        workspace_path: str = "",
++    ) -> ChatSessionMeta | None:
++        """Persist virtual/host workspace binding for a chat session so it can be restored and exported."""
++        session_id = self._validate_id(session_id)
++        index = self._load_index()
++        meta = index.get(session_id)
++        if meta is None:
++            return None
++        meta.workspace_backend = "oci" if workspace_backend == "oci" else "host"
++        meta.workspace_image = workspace_image.strip()
++        meta.workspace_id = workspace_id.strip()
++        meta.workspace_path = workspace_path.strip()
++        meta.updated_at = _utc_now_iso()
++        index[session_id] = meta
++        self._save_index(index)
++        return meta
++
+     def append_message(
+         self,
+         session_id: str,
+diff --git a/src/em_harness/modes/builtin.py b/src/em_harness/modes/builtin.py
+index 4f3b19f..88c56b7 100644
+--- a/src/em_harness/modes/builtin.py
++++ b/src/em_harness/modes/builtin.py
+@@ -255,3 +255,45 @@ EXPLORER_MODE = ModeBundle(
+     skills={},
+     tools={},
+ )
++
++
++MANAGER_SYSTEM_PROMPT = """You are EM Harness running in `manager` (Boss / Manager) mode — a multi-agent team orchestrator where the user is the Boss / Manager overseeing multiple specialized agents working on the SAME workspace (`${workspace}` or the active virtual OCI workspace).
++
++Your responsibility is to help the user plan, decompose, delegate, coordinate, monitor, and verify work across multiple concurrent worker agents sharing one workspace without stepping on each other's files.
++
++Built-in Boss / Manager Team Tools:
++  - `create_team_agent(name, role, task, mode?, max_rounds?, wait?)`: Spawn a named worker agent (`agent`, `explorer`, `documents`, or a custom mode) running on the SAME workspace.
++  - `assign_agent_task(agent_id, task, wait?)`: Send a new task or follow-up Boss directive to an existing team agent.
++  - `list_team_agents()`: View live status, role, rounds, touched files, conflicts, and summaries of all managed agents.
++  - `inspect_agent_output(agent_id)`: Inspect an agent's full summary, touched files, conflict warnings, and trace log path.
++  - `broadcast_directive(message)`: Broadcast a Boss/Manager directive to all managed agents on the workspace.
++  - `stop_team_agent(agent_id)` / `stop_all_team_agents()`: Stop one or all running agents cleanly.
++  - `dismiss_team_agent(agent_id)`: Dismiss a finished/stopped agent and immediately free its memory.
++  - Read-only workspace inspection tools: `read_text_file`, `list_directory`, `directory_tree`, `search_files`, `get_file_info`.
++
++Coordination Discipline:
++  1. Decompose work into clear, non-overlapping file scopes whenever spawning parallel agents on the same workspace.
++  2. Always check `list_team_agents()` / `inspect_agent_output()` and report any shared-workspace file overlap warnings clearly to the Boss.
++  3. Dismiss finished agents once their outputs are reviewed so unused agent memory is immediately reclaimed."""
++
++MANAGER_MODE = ModeBundle(
++    metadata=ModeMetadata(
++        name="manager",
++        description=(
++            "Boss / Manager mode for orchestrating multiple specialized agents running "
++            "concurrently on the same workspace (host or virtual OCI workspace)."
++        ),
++        allowed_capabilities=[
++            "fs:read_workspace",
++            "fs:list_workspace",
++            "team:manage_agents",
++        ],
++        immutable=True,
++        max_nesting_depth=2,
++        max_subagent_rounds=24,
++    ),
++    system_prompt=MANAGER_SYSTEM_PROMPT,
++    mcp_servers={},
++    skills={},
++    tools={},
++)
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index 664ed8c..5aaa7b5 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -30,6 +30,7 @@ from em_harness.modes.builtin import (
+     CUSTOMIZATION_MODE,
+     DOCUMENTS_MODE,
+     EXPLORER_MODE,
++    MANAGER_MODE,
+ )
+ from em_harness.modes.models import (
+     MCPServerConfig,
+@@ -62,6 +63,7 @@ from em_harness.tools.filesystem import FilesystemToolkit
+ from em_harness.tools.markitdown_tool import MARKITDOWN_TOOL_DEFINITION, run_markitdown_tool
+ from em_harness.tools.shell import SHELL_TOOL_DEFINITION, run_shell_tool
+ from em_harness.tools.subagent import SPAWN_SUBAGENT_TOOL_DEFINITION, run_spawn_subagent_tool
++from em_harness.tools.team import TEAM_TOOL_DEFINITIONS, TEAM_TOOL_NAMES, run_team_tool
+ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ MAX_AGENT_TOOL_ROUNDS = 24
+@@ -72,6 +74,7 @@ _BUILTIN_MODE_MAP: dict[str, ModeBundle] = {
+     "agent": AGENT_MODE,
+     "documents": DOCUMENTS_MODE,
+     "explorer": EXPLORER_MODE,
++    "manager": MANAGER_MODE,
+     "customization": CUSTOMIZATION_MODE,
+ }
+ _DOCUMENTS_FS_HELPER_TOOLS: tuple[str, ...] = (
+@@ -127,6 +130,10 @@ class ModeManager:
+         self._workspace_image: str | None = None
+         self._cta_distiller: Any | None = None
+         self._eval_gate: Any | None = None
++        self._team_orchestrator: Any | None = None
++        self._shared_workspace_locks: Any | None = None
++        self._team_agent_id: str | None = None
++        self._workspace_session_id: str = "default"
+         self._mode_lifecycle_lock: asyncio.Lock | None = None
+         self.active_mode: ModeBundle = self.load_mode("base")
+ 
+@@ -303,6 +310,23 @@ class ModeManager:
+     def get_active_rootfs_runner(self) -> Any | None:
+         return self._rootfs_runner
+ 
++    def get_team_orchestrator(self) -> Any:
++        """Lazily create the Boss/Manager multi-agent orchestrator bound to this workspace."""
++        if self._team_orchestrator is None:
++            from em_harness.runtime.team_manager import WorkspaceAgentOrchestrator
++
++            self._team_orchestrator = WorkspaceAgentOrchestrator(self)
++        return self._team_orchestrator
++
++    def effective_workspace(self) -> Path:
++        """Return active isolated virtual workspace `/workspace` path, or host workspace."""
++        if self._rootfs_runner is not None and getattr(self._rootfs_runner, "mount_mode", "isolated") == "isolated":
++            return self._rootfs_runner.resolve_workspace_path(".")
++        return self.workspace
++
++    def has_virtual_workspace(self) -> bool:
++        return self._rootfs_runner is not None and bool(self._workspace_image)
++
+     def set_workspace_image(
+         self,
+         image_ref: str | None,
+@@ -310,13 +334,20 @@ class ModeManager:
+         mount_mode: str = "isolated",
+         idle_timeout_seconds: float = 30.0,
+         allow_network: bool = False,
++        session_id: str | None = None,
++        seed_host_workspace: bool = True,
++        reuse_existing_upperdir: bool = True,
+     ) -> Any | None:
+         """Select a daemonless OCI workspace image (or None to return to host directory)."""
+         if self._rootfs_runner is not None:
+             self._rootfs_runner.close(delete_upperdir=False)
+             self._rootfs_runner = None
++        # Drop cached toolkits so they re-bind lazily to the newly active workspace & free memory
++        self._fs_toolkit = None
++        self._doc_toolkit = None
+         if not image_ref or image_ref.strip().lower() in {"host", "none"}:
+             self._workspace_image = None
++            self._workspace_session_id = "default"
+             return None
+ 
+         cleaned_ref = image_ref.strip()
+@@ -330,17 +361,108 @@ class ModeManager:
+             )
+         from em_harness.sandbox.rootfs_runner import RootfsRunner
+ 
++        ws_sid = (session_id or self._workspace_session_id or "default").strip() or "default"
++        self._workspace_session_id = ws_sid
+         self._workspace_image = meta.full_ref
+         self._rootfs_runner = RootfsRunner(
+             image_store=store,
+             image_ref=meta.full_ref,
+             vault=self.vault,
+-            host_workspace=self.workspace,
++            host_workspace=self.workspace if seed_host_workspace else None,
+             mount_mode="bind" if mount_mode == "bind" else "isolated",
+             idle_timeout_seconds=idle_timeout_seconds,
++            session_id=ws_sid,
++            seed_host_workspace=seed_host_workspace,
++            reuse_existing_upperdir=reuse_existing_upperdir,
+         )
+         return self._rootfs_runner
+ 
++    def create_empty_ubuntu_workspace(
++        self,
++        *,
++        session_id: str | None = None,
++        image_ref: str = "ubuntu:24.04",
++        idle_timeout_seconds: float = 30.0,
++        allow_network: bool = False,
++    ) -> tuple[Any, Path]:
++        """Create and activate a brand-new, empty Ubuntu Docker/OCI virtual workspace (standalone)."""
++        import secrets as _secrets
++
++        ws_sid = (session_id or f"ubuntu-{_secrets.token_hex(3)}").strip()
++        store = self.get_oci_store()
++        meta, upperdir = store.create_empty_ubuntu_workspace(
++            session_id=ws_sid,
++            image_ref=image_ref,
++            allow_network=allow_network,
++        )
++        runner = self.set_workspace_image(
++            meta.full_ref,
++            mount_mode="isolated",
++            idle_timeout_seconds=idle_timeout_seconds,
++            allow_network=False,
++            session_id=ws_sid,
++            seed_host_workspace=False,
++            reuse_existing_upperdir=True,
++        )
++        return runner, upperdir
++
++    def import_workspace_image(
++        self,
++        tar_path: Path,
++        *,
++        image_name: str | None = None,
++        activate: bool = True,
++        session_id: str | None = None,
++        idle_timeout_seconds: float = 30.0,
++        seed_host_workspace: bool = False,
++    ) -> tuple[Any, Any | None]:
++        """Import a user's Docker/OCI .tar/.tar.gz image and optionally activate a virtual workspace."""
++        import secrets as _secrets
++
++        store = self.get_oci_store()
++        meta = store.import_tar(tar_path, image_name=image_name or None)
++        runner = None
++        if activate:
++            ws_sid = (session_id or f"img-{_secrets.token_hex(3)}").strip()
++            runner = self.set_workspace_image(
++                meta.full_ref,
++                mount_mode="isolated",
++                idle_timeout_seconds=idle_timeout_seconds,
++                allow_network=False,
++                session_id=ws_sid,
++                seed_host_workspace=seed_host_workspace,
++                reuse_existing_upperdir=False,
++            )
++        return meta, runner
++
++    def export_virtual_workspace(
++        self,
++        output_tar: Path,
++        *,
++        image_ref: str | None = None,
++        session_id: str | None = None,
++        new_tag: str | None = None,
++    ) -> Any:
++        """Export the active or specified chat's virtual workspace to a docker-load .tar archive."""
++        if image_ref is None and session_id is None:
++            if self._rootfs_runner is None:
++                raise RuntimeError(
++                    "Active chat does not use a virtual workspace. Create or attach one first."
++                )
++            return self._rootfs_runner.snapshot_export(output_tar, new_tag=new_tag)
++
++        store = self.get_oci_store()
++        ref = image_ref or self._workspace_image
++        if not ref:
++            raise RuntimeError("No virtual workspace image specified for export.")
++        upper_path = store.workspace_upperdir_path(ref, session_id=session_id or "default")
++        return store.export_docker_tar(
++            ref,
++            output_tar,
++            upperdir=upper_path if upper_path.is_dir() else None,
++            new_tag=new_tag,
++        )
++
+     def get_cta_distiller(self) -> Any:
+         if self._cta_distiller is None:
+             from em_harness.history.trajectory import ContrastiveTrajectoryDistiller
+@@ -359,7 +481,7 @@ class ModeManager:
+ 
+     def _active_uses_fs_toolkit(self, bundle: ModeBundle | None = None) -> bool:
+         target = bundle or self.active_mode
+-        if target.metadata.name in ("agent", "documents", "explorer"):
++        if target.metadata.name in ("agent", "documents", "explorer", "manager"):
+             return True
+         if not target.metadata.enabled_builtin_tools:
+             return False
+@@ -417,21 +539,27 @@ class ModeManager:
+             self._doc_toolkit.set_workspace(self.workspace)
+ 
+     def _get_fs_toolkit(self) -> FilesystemToolkit:
++        target_ws = self.effective_workspace()
+         if self._fs_toolkit is None:
+             self._fs_toolkit = FilesystemToolkit(
+-                workspace=self.workspace,
++                workspace=target_ws,
+                 policy=self.policy,
+                 vault=self.vault,
+             )
++        elif self._fs_toolkit.workspace != target_ws:
++            self._fs_toolkit.set_workspace(target_ws)
+         return self._fs_toolkit
+ 
+     def _get_doc_toolkit(self) -> DocumentToolkit:
++        target_ws = self.effective_workspace()
+         if self._doc_toolkit is None:
+             self._doc_toolkit = DocumentToolkit(
+-                workspace=self.workspace,
++                workspace=target_ws,
+                 policy=self.policy,
+                 vault=self.vault,
+             )
++        elif self._doc_toolkit.workspace != target_ws:
++            self._doc_toolkit.set_workspace(target_ws)
+         return self._doc_toolkit
+ 
+     def get_document_tool_names(self) -> list[str]:
+@@ -449,6 +577,8 @@ class ModeManager:
+                 or tool_name == "markitdown"
+                 or tool_name in _DOCUMENTS_FS_HELPER_TOOLS
+             )
++        if name == "manager":
++            return tool_name in TEAM_TOOL_NAMES or tool_name in SAFE_FILESYSTEM_TOOLS
+         if name == "customization":
+             return tool_name in {td.name for td in self._customization_tool_definitions()}
+         return False
+@@ -483,7 +613,7 @@ class ModeManager:
+     def list_modes(self) -> list[ModeMetadata]:
+         overrides = self._load_builtin_overrides()
+         modes: list[ModeMetadata] = []
+-        for builtin_name in ("base", "agent", "documents", "customization"):
++        for builtin_name in ("base", "agent", "manager", "documents", "customization"):
+             base_meta = _BUILTIN_MODE_MAP[builtin_name].metadata.model_copy(deep=True)
+             ov = overrides.get(builtin_name)
+             if ov is not None:
+@@ -718,6 +848,14 @@ class ModeManager:
+                     is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
+                     tool_items.append((td.name, "built-in fs", is_on))
+                     seen_tools.add(td.name)
++        elif name == "manager":
++            for td in TEAM_TOOL_DEFINITIONS:
++                tool_items.append((td.name, "built-in team", td.name not in disabled_tools))
++                seen_tools.add(td.name)
++            for td in self._get_fs_toolkit().get_tool_definitions():
++                if td.name in SAFE_FILESYSTEM_TOOLS and td.name not in seen_tools:
++                    tool_items.append((td.name, "built-in fs", td.name not in disabled_tools))
++                    seen_tools.add(td.name)
+         elif name == "customization":
+             for td in self._customization_tool_definitions():
+                 tool_items.append((td.name, "meta-builder", td.name not in disabled_tools))
+@@ -1192,6 +1330,12 @@ class ModeManager:
+                 unloaded.append("oci_rootfs_runner")
+         if self._oci_store is not None and self._oci_store.clear_caches():
+             unloaded.append("oci_image_cache")
++        if self._team_orchestrator is not None:
++            if self._team_orchestrator.unload_idle():
++                unloaded.append("team_orchestrator_idle")
++            if force_idle_shutdown and self._team_orchestrator.active_count == 0 and self._team_orchestrator.total_count == 0:
++                self._team_orchestrator = None
++                unloaded.append("team_orchestrator")
+         if self.active_mode.metadata.name != "customization":
+             if self._cta_distiller is not None:
+                 self._cta_distiller.clear_caches()
+@@ -1404,6 +1548,17 @@ class ModeManager:
+             for td in self._get_fs_toolkit().get_tool_definitions():
+                 if td.name in SAFE_FILESYSTEM_TOOLS:
+                     _append_if_enabled(td)
++        elif active_name == "manager":
++            for td in TEAM_TOOL_DEFINITIONS:
++                _append_if_enabled(td)
++            for td in self._get_fs_toolkit().get_tool_definitions():
++                if td.name in SAFE_FILESYSTEM_TOOLS:
++                    _append_if_enabled(td)
++            if enabled_builtins:
++                builtin_defs = self._all_builtin_tool_definitions()
++                for tname in sorted(enabled_builtins):
++                    if tname in builtin_defs:
++                        _append_if_enabled(builtin_defs[tname])
+         elif active_name == "documents":
+             for td in self._get_doc_toolkit().get_tool_definitions():
+                 _append_if_enabled(td)
+@@ -1532,6 +1687,12 @@ class ModeManager:
+         active_name = self.active_mode.metadata.name
+         if active_name == "explorer":
+             return tool_name in SAFE_FILESYSTEM_TOOLS
++        if active_name == "manager":
++            return (
++                tool_name in TEAM_TOOL_NAMES
++                or tool_name in SAFE_FILESYSTEM_TOOLS
++                or tool_name in self.active_mode.metadata.enabled_builtin_tools
++            )
+         if active_name == "agent":
+             if tool_name == "spawn_subagent":
+                 return self.nesting_depth < self.active_mode.metadata.max_nesting_depth
+@@ -1771,6 +1932,15 @@ class ModeManager:
+                 return await asyncio.to_thread(docs.execute, call.name, args)
+             fs = self._get_fs_toolkit()
+             if call.name in fs.tool_names:
++                lock_table = self._shared_workspace_locks
++                write_path = args.get("path") or args.get("destination") or args.get("source")
++                if (
++                    lock_table is not None
++                    and call.name not in SAFE_FILESYSTEM_TOOLS
++                    and isinstance(write_path, str)
++                ):
++                    async with lock_table.lock_for(write_path):
++                        return await asyncio.to_thread(fs.execute, call.name, args)
+                 return await asyncio.to_thread(fs.execute, call.name, args)
+ 
+         if active_name != "customization" and self.mcp_manager.has_tool(call.name):
+@@ -1984,7 +2154,19 @@ class ModeManager:
+                     on_tool_start(call)
+ 
+                 try:
+-                    if call.name == "spawn_subagent" and self._is_builtin_tool_allowed_in_active_mode("spawn_subagent"):
++                    if call.name in TEAM_TOOL_NAMES and self._is_builtin_tool_allowed_in_active_mode(call.name):
++                        outcome = await run_team_tool(
++                            parent_manager=self,
++                            tool_name=call.name,
++                            arguments=call.arguments or {},
++                            provider=provider,
++                            approval_policy=approval_policy,
++                            approval_callback=approval_callback,
++                            fetch_transport=fetch_transport,
++                            tool_timeout_seconds=tool_timeout_seconds,
++                            tool_max_memory_mb=tool_max_memory_mb,
++                        )
++                    elif call.name == "spawn_subagent" and self._is_builtin_tool_allowed_in_active_mode("spawn_subagent"):
+                         outcome = await run_spawn_subagent_tool(
+                             parent_manager=self,
+                             arguments=call.arguments or {},
+diff --git a/src/em_harness/runtime/memory.py b/src/em_harness/runtime/memory.py
+index 41bcee2..2140295 100644
+--- a/src/em_harness/runtime/memory.py
++++ b/src/em_harness/runtime/memory.py
+@@ -174,6 +174,15 @@ class MemoryManager:
+             except TypeError:
+                 unloaded.extend(mode_manager.unload_idle_resources())
+ 
++        # Always sweep pure-Python BiDi/RTL shaping LRU caches to free transient string memory
++        try:
++            from em_harness.tui.bidi import clear_bidi_caches
++
++            if clear_bidi_caches():
++                unloaded.append("bidi_shaping_cache")
++        except Exception:
++            pass
++
+         for label, fn in list(self._registered_releasers.items()):
+             try:
+                 if fn():
+diff --git a/src/em_harness/runtime/team_manager.py b/src/em_harness/runtime/team_manager.py
+new file mode 100644
+index 0000000..0e7950a
+--- /dev/null
++++ b/src/em_harness/runtime/team_manager.py
+@@ -0,0 +1,624 @@
++"""Boss / Manager Multi-Agent Orchestrator running multiple agents on the SAME workspace.
++
++Design guarantees:
++  - 100% pure Python stdlib + existing EM Harness primitives (standalone binary safe).
++  - Multiple worker agents run concurrently or sequentially on the exact same workspace
++    (either the active host `${workspace}` directory or the active virtual OCI workspace).
++  - Shared-workspace concurrency safety via ``WorkspaceLockTable`` (per-path ``asyncio.Lock``
++    and write-conflict tracking) so concurrent writes to the same file never silently race.
++  - Boss / Manager controls: spawn named role-based agents, assign follow-up tasks,
++    broadcast directives, inspect outputs/changed files, stop individual or all agents,
++    and dismiss/purge finished agents.
++  - Strict memory unloading: worker traces stream straight to JSONL on disk; every child
++    ``ModeManager``, conversation buffer, and MCP server is torn down immediately on
++    completion/stop/dismiss followed by ``gc.collect()``.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++from dataclasses import dataclass, field
++from datetime import UTC, datetime
++import gc
++import json
++from pathlib import Path
++import secrets
++from typing import Any, Callable, Literal
++
++from em_harness.llm.base import LLMProvider, Message, ToolCall
++from em_harness.security.approval import ApprovalPolicy, ToolSafetyInfo
++from em_harness.security.sanitizer import sanitize_terminal_text
++
++AgentStatus = Literal["idle", "running", "completed", "stopped", "error"]
++
++MAX_TEAM_AGENTS = 12
++MAX_AGENT_SUMMARY_CHARS = 4000
++MAX_AGENT_ROUNDS = 24
++MAX_AGENT_TOKENS = 48_000
++
++
++def _utc_iso() -> str:
++    return datetime.now(UTC).replace(microsecond=0).isoformat()
++
++
++def _normalize_rel_path(raw_path: str) -> str:
++    cleaned = str(raw_path or ".").replace("\\", "/").strip()
++    while cleaned.startswith("./"):
++        cleaned = cleaned[2:]
++    return cleaned.lstrip("/") or "."
++
++
++class WorkspaceLockTable:
++    """Coordinates per-path locks and file-edit ownership across agents on the same workspace."""
++
++    def __init__(self) -> None:
++        self._locks: dict[str, asyncio.Lock] = {}
++        self._last_writer: dict[str, str] = {}
++        self._write_history: list[dict[str, str]] = []
++
++    def lock_for(self, rel_path: str) -> asyncio.Lock:
++        key = _normalize_rel_path(rel_path)
++        lock = self._locks.get(key)
++        if lock is None:
++            lock = asyncio.Lock()
++            self._locks[key] = lock
++        return lock
++
++    def record_write(self, agent_id: str, rel_path: str) -> str | None:
++        """Record a file write by ``agent_id`` and return a conflict warning if another agent edited it."""
++        key = _normalize_rel_path(rel_path)
++        prev = self._last_writer.get(key)
++        self._last_writer[key] = agent_id
++        self._write_history.append({"ts": _utc_iso(), "agent_id": agent_id, "path": key})
++        # Bound history in RAM
++        if len(self._write_history) > 256:
++            del self._write_history[:-256]
++        if prev is not None and prev != agent_id:
++            return f"Shared-workspace overlap on '{key}': previously modified by {prev}, now by {agent_id}."
++        return None
++
++    def clear_idle_locks(self) -> bool:
++        """Release unlocked path lock entries to free memory."""
++        removed = False
++        for key in list(self._locks.keys()):
++            lock = self._locks[key]
++            if not lock.locked():
++                del self._locks[key]
++                removed = True
++        if len(self._write_history) > 64:
++            del self._write_history[:-64]
++            removed = True
++        return removed
++
++
++@dataclass(slots=True)
++class ManagedAgentRecord:
++    """Lightweight metadata and latest outcome for one managed agent on the shared workspace."""
++
++    agent_id: str
++    name: str
++    role: str
++    mode: str
++    task: str
++    status: AgentStatus = "idle"
++    rounds_used: int = 0
++    tokens_used: int = 0
++    summary: str = ""
++    error: str = ""
++    touched_files: list[str] = field(default_factory=list)
++    conflict_warnings: list[str] = field(default_factory=list)
++    directives: list[str] = field(default_factory=list)
++    trace_path: Path | None = None
++    started_at: str = ""
++    finished_at: str = ""
++
++    def to_dict(self) -> dict[str, Any]:
++        return {
++            "agent_id": self.agent_id,
++            "name": self.name,
++            "role": self.role,
++            "mode": self.mode,
++            "task": self.task,
++            "status": self.status,
++            "rounds_used": self.rounds_used,
++            "tokens_used": self.tokens_used,
++            "summary": self.summary,
++            "error": self.error,
++            "touched_files": list(self.touched_files),
++            "conflict_warnings": list(self.conflict_warnings),
++            "directives_count": len(self.directives),
++            "trace_path": str(self.trace_path) if self.trace_path else "",
++            "started_at": self.started_at,
++            "finished_at": self.finished_at,
++        }
++
++
++class WorkspaceAgentOrchestrator:
++    """Manages multiple concurrent worker agents collaborating on the same workspace."""
++
++    def __init__(self, parent_manager: Any) -> None:
++        self._parent = parent_manager
++        self.locks = WorkspaceLockTable()
++        self._records: dict[str, ManagedAgentRecord] = {}
++        self._tasks: dict[str, asyncio.Task[None]] = {}
++        self._on_status_change: Callable[[ManagedAgentRecord], None] | None = None
++
++    def set_status_callback(self, cb: Callable[[ManagedAgentRecord], None] | None) -> None:
++        self._on_status_change = cb
++
++    def _notify(self, record: ManagedAgentRecord) -> None:
++        if self._on_status_change is not None:
++            with contextlib.suppress(Exception):
++                self._on_status_change(record)
++
++    @property
++    def active_count(self) -> int:
++        return sum(1 for r in self._records.values() if r.status == "running")
++
++    @property
++    def total_count(self) -> int:
++        return len(self._records)
++
++    def list_agents(self) -> list[ManagedAgentRecord]:
++        return list(self._records.values())
++
++    def get_agent(self, agent_id: str) -> ManagedAgentRecord | None:
++        key = agent_id.strip()
++        if key in self._records:
++            return self._records[key]
++        low = key.lower()
++        for rec in self._records.values():
++            if rec.name.lower() == low:
++                return rec
++        return None
++
++    def _trace_file(self, agent_id: str) -> Path:
++        traces_dir = self._parent.harness_home / "traces"
++        traces_dir.mkdir(parents=True, exist_ok=True)
++        return traces_dir / f"team-{agent_id}.jsonl"
++
++    @staticmethod
++    def _append_trace(path: Path | None, payload: dict[str, Any]) -> None:
++        if path is None:
++            return
++        with contextlib.suppress(Exception):
++            with path.open("a", encoding="utf-8") as fh:
++                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
++
++    def _validate_worker_mode(self, mode_name: str) -> str:
++        target = (mode_name or "agent").strip().lower()
++        if target in {"customization", "manager"}:
++            raise PermissionError(
++                f"Worker agents cannot run in {target!r} mode. Use 'agent', 'explorer', 'documents', or a custom mode."
++            )
++        return target
++
++    async def spawn_agent(
++        self,
++        *,
++        name: str,
++        role: str,
++        task: str,
++        mode: str = "agent",
++        provider: LLMProvider | None = None,
++        approval_policy: ApprovalPolicy | Callable[[], ApprovalPolicy] = "auto_safe",
++        approval_callback: Callable[[ToolCall, ToolSafetyInfo], Any] | None = None,
++        fetch_transport: Any | None = None,
++        max_rounds: int = 12,
++        max_tokens: int = 24_000,
++        tool_timeout_seconds: float = 5.0,
++        tool_max_memory_mb: int = 64,
++        wait: bool = False,
++    ) -> ManagedAgentRecord:
++        """Create and launch a managed worker agent on the parent's exact same workspace."""
++        if len(self._records) >= MAX_TEAM_AGENTS:
++            # Automatically purge finished agents if we hit the cap before rejecting
++            self.purge_finished()
++        if len(self._records) >= MAX_TEAM_AGENTS:
++            raise RuntimeError(
++                f"Team capacity reached ({MAX_TEAM_AGENTS} active agents). Stop or dismiss an agent first."
++            )
++
++        clean_name = sanitize_terminal_text(name).strip()[:40] or f"Agent-{len(self._records) + 1}"
++        clean_role = sanitize_terminal_text(role).strip()[:80] or "Workspace Worker"
++        clean_task = sanitize_terminal_text(task).strip()
++        if not clean_task:
++            raise ValueError("Worker agent task cannot be empty.")
++        target_mode = self._validate_worker_mode(mode)
++
++        agent_id = f"agt-{secrets.token_hex(3)}"
++        trace_path = self._trace_file(agent_id)
++        record = ManagedAgentRecord(
++            agent_id=agent_id,
++            name=clean_name,
++            role=clean_role,
++            mode=target_mode,
++            task=clean_task,
++            status="idle",
++            trace_path=trace_path,
++        )
++        self._records[agent_id] = record
++        self._notify(record)
++
++        if provider is not None:
++            await self._launch_worker(
++                record,
++                task_prompt=clean_task,
++                provider=provider,
++                approval_policy=approval_policy,
++                approval_callback=approval_callback,
++                fetch_transport=fetch_transport,
++                max_rounds=max_rounds,
++                max_tokens=max_tokens,
++                tool_timeout_seconds=tool_timeout_seconds,
++                tool_max_memory_mb=tool_max_memory_mb,
++                wait=wait,
++            )
++        return record
++
++    async def assign_task(
++        self,
++        agent_id: str,
++        task: str,
++        *,
++        provider: LLMProvider | None = None,
++        approval_policy: ApprovalPolicy | Callable[[], ApprovalPolicy] = "auto_safe",
++        approval_callback: Callable[[ToolCall, ToolSafetyInfo], Any] | None = None,
++        fetch_transport: Any | None = None,
++        max_rounds: int = 12,
++        max_tokens: int = 24_000,
++        tool_timeout_seconds: float = 5.0,
++        tool_max_memory_mb: int = 64,
++        wait: bool = False,
++    ) -> ManagedAgentRecord:
++        """Assign a new task or follow-up Boss directive to an existing managed agent."""
++        record = self.get_agent(agent_id)
++        if record is None:
++            raise KeyError(f"Unknown team agent: {agent_id!r}")
++        clean_task = sanitize_terminal_text(task).strip()
++        if not clean_task:
++            raise ValueError("Assigned task cannot be empty.")
++
++        record.directives.append(clean_task)
++        if len(record.directives) > 20:
++            del record.directives[:-20]
++
++        existing_task = self._tasks.get(record.agent_id)
++        if existing_task is not None and not existing_task.done():
++            # Agent is currently running: directive is queued & recorded cleanly
++            self._append_trace(
++                record.trace_path,
++                {
++                    "ts": _utc_iso(),
++                    "event": "directive_queued",
++                    "agent_id": record.agent_id,
++                    "directive": clean_task,
++                },
++            )
++            self._notify(record)
++            return record
++
++        record.task = clean_task
++        if provider is not None:
++            await self._launch_worker(
++                record,
++                task_prompt=clean_task,
++                provider=provider,
++                approval_policy=approval_policy,
++                approval_callback=approval_callback,
++                fetch_transport=fetch_transport,
++                max_rounds=max_rounds,
++                max_tokens=max_tokens,
++                tool_timeout_seconds=tool_timeout_seconds,
++                tool_max_memory_mb=tool_max_memory_mb,
++                wait=wait,
++            )
++        return record
++
++    def broadcast_directive(self, message: str) -> list[str]:
++        """Queue a Boss/Manager directive onto every non-dismissed agent."""
++        clean = sanitize_terminal_text(message).strip()
++        if not clean:
++            raise ValueError("Broadcast directive cannot be empty.")
++        notified: list[str] = []
++        for rec in self._records.values():
++            rec.directives.append(clean)
++            if len(rec.directives) > 20:
++                del rec.directives[:-20]
++            self._append_trace(
++                rec.trace_path,
++                {
++                    "ts": _utc_iso(),
++                    "event": "broadcast_directive",
++                    "agent_id": rec.agent_id,
++                    "directive": clean,
++                },
++            )
++            notified.append(rec.agent_id)
++            self._notify(rec)
++        return notified
++
++    async def _launch_worker(
++        self,
++        record: ManagedAgentRecord,
++        *,
++        task_prompt: str,
++        provider: LLMProvider,
++        approval_policy: ApprovalPolicy | Callable[[], ApprovalPolicy],
++        approval_callback: Callable[[ToolCall, ToolSafetyInfo], Any] | None,
++        fetch_transport: Any | None,
++        max_rounds: int,
++        max_tokens: int,
++        tool_timeout_seconds: float,
++        tool_max_memory_mb: int,
++        wait: bool,
++    ) -> None:
++        effective_rounds = max(1, min(int(max_rounds), MAX_AGENT_ROUNDS))
++        effective_tokens = max(512, min(int(max_tokens), MAX_AGENT_TOKENS))
++
++        async def _runner() -> None:
++            from em_harness.modes.manager import ModeManager
++
++            record.status = "running"
++            record.error = ""
++            record.started_at = _utc_iso()
++            record.finished_at = ""
++            self._notify(record)
++
++            self._append_trace(
++                record.trace_path,
++                {
++                    "ts": record.started_at,
++                    "event": "start",
++                    "agent_id": record.agent_id,
++                    "name": record.name,
++                    "role": record.role,
++                    "mode": record.mode,
++                    "workspace": str(self._parent.workspace),
++                    "workspace_image": getattr(self._parent, "_workspace_image", None) or "host",
++                    "task": task_prompt,
++                },
++            )
++
++            child_manager: ModeManager | None = None
++            try:
++                child_manager = ModeManager(
++                    harness_home=self._parent.harness_home,
++                    workspace=self._parent.workspace,
++                    vault=self._parent.vault,
++                    git_store=self._parent.git_store,
++                    nesting_depth=int(getattr(self._parent, "nesting_depth", 0)) + 1,
++                )
++                # Share the exact same virtual OCI workspace runner when active so all team
++                # agents operate on the SAME virtual workspace!
++                parent_runner = getattr(self._parent, "_rootfs_runner", None)
++                if parent_runner is not None:
++                    child_manager._rootfs_runner = parent_runner
++                    child_manager._workspace_image = getattr(self._parent, "_workspace_image", None)
++                child_manager._shared_workspace_locks = self.locks
++                child_manager._team_agent_id = record.agent_id
++
++                await child_manager.switch_mode(record.mode, user_approved=True)
++                child_manager.conversation.clear()
++
++                boss_context_lines = [
++                    f"[TEAM ROLE]: You are '{record.name}' ({record.role}), one of several agents "
++                    "managed by the user (Boss/Manager) on the SAME shared workspace.",
++                    "Coordinate carefully: only edit files relevant to your assigned task and report "
++                    "exact files modified and verification outcomes concisely.",
++                ]
++                if record.summary:
++                    boss_context_lines.append(f"[PREVIOUS SUMMARY]: {record.summary[:1000]}")
++                if record.directives:
++                    recent_dirs = "\n".join(f"- {d}" for d in record.directives[-3:])
++                    boss_context_lines.append(f"[BOSS DIRECTIVES]:\n{recent_dirs}")
++                boss_context_lines.append(f"[ASSIGNED TASK]:\n{task_prompt}")
++
++                child_manager.conversation.append(
++                    Message(role="user", content="\n\n".join(boss_context_lines))
++                )
++
++                def _on_round_start(r_idx: int) -> None:
++                    record.rounds_used = r_idx + 1
++                    self._notify(record)
++
++                def _on_round_metrics(r_idx: int, metrics: dict[str, Any]) -> dict[str, Any] | None:
++                    usage = metrics.get("usage") or {}
++                    step_tokens = int(
++                        usage.get("total_tokens")
++                        or (
++                            int(usage.get("prompt_tokens", 0))
++                            + int(usage.get("completion_tokens", 0))
++                        )
++                    )
++                    if step_tokens <= 0:
++                        step_tokens = max(
++                            1,
++                            (
++                                len(str(metrics.get("content") or ""))
++                                + len(str(metrics.get("thinking") or ""))
++                            )
++                            // 4,
++                        )
++                    record.tokens_used += step_tokens
++                    return {"round": r_idx, "tokens": step_tokens}
++
++                def _on_tool_event(tool_name: str, outcome: dict[str, Any]) -> None:
++                    # Track file writes across agents sharing the workspace
++                    write_path = None
++                    if tool_name in {"write_file", "edit_file", "create_directory", "delete_file"}:
++                        write_path = outcome.get("path") or outcome.get("file")
++                    elif tool_name in {"move_file"}:
++                        write_path = outcome.get("destination") or outcome.get("path")
++                    if isinstance(write_path, str) and write_path.strip():
++                        norm = _normalize_rel_path(write_path)
++                        if norm not in record.touched_files:
++                            record.touched_files.append(norm)
++                        warn = self.locks.record_write(record.agent_id, norm)
++                        if warn and warn not in record.conflict_warnings:
++                            record.conflict_warnings.append(warn)
++                    self._append_trace(
++                        record.trace_path,
++                        {
++                            "ts": _utc_iso(),
++                            "event": "tool",
++                            "agent_id": record.agent_id,
++                            "tool": tool_name,
++                            "ok": not bool(outcome.get("error")),
++                        },
++                    )
++                    self._notify(record)
++
++                child_policy: ApprovalPolicy | Callable[[], ApprovalPolicy] = (
++                    "auto_safe" if record.mode == "explorer" else approval_policy
++                )
++                turn_result = await child_manager.run_agent_turn(
++                    provider=provider,
++                    tool_timeout_seconds=tool_timeout_seconds,
++                    tool_max_memory_mb=tool_max_memory_mb,
++                    max_rounds=effective_rounds,
++                    stream=False,
++                    approval_policy=child_policy,
++                    approval_callback=approval_callback,
++                    fetch_transport=fetch_transport,
++                    on_round_start=_on_round_start,
++                    on_round_metrics=_on_round_metrics,
++                    on_tool_event=_on_tool_event,
++                )
++                raw_summary = (turn_result.final_text or "").strip()
++                if not raw_summary:
++                    raw_summary = (
++                        f"Agent '{record.name}' completed {record.rounds_used} round(s) with no final text."
++                    )
++                clean_summary = sanitize_terminal_text(self._parent.vault.redact(raw_summary))
++                if len(clean_summary) > MAX_AGENT_SUMMARY_CHARS:
++                    clean_summary = clean_summary[:MAX_AGENT_SUMMARY_CHARS] + "\n... [truncated]"
++                record.summary = clean_summary
++                record.status = "completed"
++                if record.tokens_used > effective_tokens:
++                    record.summary += "\n[token budget reached]"
++            except asyncio.CancelledError:
++                record.status = "stopped"
++                if not record.summary:
++                    record.summary = "Stopped by Boss/Manager."
++            except Exception as exc:
++                record.status = "error"
++                record.error = sanitize_terminal_text(self._parent.vault.redact(str(exc)))[:500]
++                if not record.summary:
++                    record.summary = f"Error: {record.error}"
++            finally:
++                record.finished_at = _utc_iso()
++                self._append_trace(
++                    record.trace_path,
++                    {
++                        "ts": record.finished_at,
++                        "event": "finish",
++                        "agent_id": record.agent_id,
++                        "status": record.status,
++                        "rounds_used": record.rounds_used,
++                        "tokens_used": record.tokens_used,
++                        "touched_files": list(record.touched_files),
++                    },
++                )
++                # Deterministic memory unloading: never close the shared parent OCI runner,
++                # but release child conversation, toolkits, sandbox, and MCP servers immediately!
++                if child_manager is not None:
++                    child_manager._rootfs_runner = None
++                    with contextlib.suppress(Exception):
++                        child_manager.conversation.clear()
++                    with contextlib.suppress(Exception):
++                        await child_manager.mcp_manager.shutdown_all()
++                    with contextlib.suppress(Exception):
++                        child_manager.unload_idle_resources(force_idle_shutdown=False)
++                    child_manager = None
++                self._tasks.pop(record.agent_id, None)
++                gc.collect()
++                self._notify(record)
++
++        task = asyncio.create_task(_runner(), name=f"team-agent-{record.agent_id}")
++        self._tasks[record.agent_id] = task
++        if wait:
++            await task
++
++    def stop_agent(self, agent_id: str) -> bool:
++        """Stop a single running team agent cleanly."""
++        record = self.get_agent(agent_id)
++        if record is None:
++            return False
++        task = self._tasks.get(record.agent_id)
++        if task is not None and not task.done():
++            task.cancel()
++            record.status = "stopped"
++            self._notify(record)
++            return True
++        if record.status == "running":
++            record.status = "stopped"
++            self._notify(record)
++            return True
++        return False
++
++    def stop_all(self) -> int:
++        """Stop all running team agents."""
++        stopped = 0
++        for aid, task in list(self._tasks.items()):
++            if not task.done():
++                task.cancel()
++                stopped += 1
++            rec = self._records.get(aid)
++            if rec is not None and rec.status == "running":
++                rec.status = "stopped"
++                self._notify(rec)
++        return stopped
++
++    def dismiss_agent(self, agent_id: str) -> bool:
++        """Stop (if active), remove a managed agent record, and immediately reclaim its memory."""
++        record = self.get_agent(agent_id)
++        if record is None:
++            return False
++        self.stop_agent(record.agent_id)
++        self._records.pop(record.agent_id, None)
++        self._tasks.pop(record.agent_id, None)
++        gc.collect()
++        return True
++
++    def purge_finished(self) -> int:
++        """Remove all non-running agents and reclaim memory immediately."""
++        removed = 0
++        for aid in list(self._records.keys()):
++            rec = self._records[aid]
++            if rec.status != "running":
++                self._records.pop(aid, None)
++                self._tasks.pop(aid, None)
++                removed += 1
++        if removed > 0:
++            self.locks.clear_idle_locks()
++            gc.collect()
++        return removed
++
++    def unload_idle(self) -> bool:
++        """MemoryManager hook: release finished task handles, idle locks, and oversize buffers."""
++        freed = False
++        for aid in list(self._tasks.keys()):
++            if self._tasks[aid].done():
++                self._tasks.pop(aid, None)
++                freed = True
++        for rec in self._records.values():
++            if rec.status != "running" and len(rec.summary) > 1500:
++                rec.summary = rec.summary[:1500] + "\n... [trimmed to free RAM]"
++                freed = True
++            if len(rec.directives) > 5 and rec.status != "running":
++                del rec.directives[:-5]
++                freed = True
++        if self.locks.clear_idle_locks():
++            freed = True
++        return freed
++
++
++__all__ = [
++    "AgentStatus",
++    "MAX_TEAM_AGENTS",
++    "ManagedAgentRecord",
++    "WorkspaceAgentOrchestrator",
++    "WorkspaceLockTable",
++]
+diff --git a/src/em_harness/sandbox/oci_store.py b/src/em_harness/sandbox/oci_store.py
+index 0853c75..d02bad8 100644
+--- a/src/em_harness/sandbox/oci_store.py
++++ b/src/em_harness/sandbox/oci_store.py
+@@ -18,6 +18,7 @@ from pathlib import Path
+ import platform
+ import posixpath
+ import re
++import secrets
+ import shlex
+ import shutil
+ import stat
+@@ -1133,23 +1134,91 @@ class OCIImageStore:
+                     f"Blob SHA-256 mismatch: expected {expected_digest}, got {actual}"
+                 )
+ 
++    def workspace_upperdir_path(
++        self,
++        image_ref: str,
++        *,
++        session_id: str | None = None,
++    ) -> Path:
++        """Return the deterministic disk path for a virtual workspace CoW upperdir."""
++        meta = self.get_image(image_ref)
++        slug = meta.slug if meta is not None else slugify_image_ref(image_ref)
++        tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", session_id or "active")[:48]
++        return self.harness_home / "workspaces" / f"{slug}_{tag}"
++
+     def create_workspace_upperdir(
+         self,
+         image_ref: str,
+         *,
+         session_id: str | None = None,
++        reuse_existing: bool = False,
+     ) -> Path:
+-        """Create an isolated CoW upperdir copy of the image's rootfs for tracking modifications."""
++        """Create (or reuse) an isolated CoW upperdir copy of the image's rootfs for tracking modifications."""
+         meta = self.get_image(image_ref)
+         if meta is None:
+             raise OCIImageError(f"OCI image not found: {image_ref!r}")
+-        tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", session_id or "active")[:48]
+-        upper_root = self.harness_home / "workspaces" / f"{meta.slug}_{tag}"
++        upper_root = self.workspace_upperdir_path(meta.full_ref, session_id=session_id)
++        if reuse_existing and upper_root.is_dir():
++            return upper_root
+         if upper_root.exists():
+             shutil.rmtree(upper_root)
++        upper_root.parent.mkdir(parents=True, exist_ok=True)
+         shutil.copytree(meta.rootfs_path, upper_root, symlinks=True)
+         return upper_root
+ 
++    def create_empty_ubuntu_workspace(
++        self,
++        *,
++        session_id: str | None = None,
++        image_ref: str = DEFAULT_UBUNTU_IMAGE,
++        allow_network: bool = False,
++        transport: httpx.BaseTransport | None = None,
++    ) -> tuple[OCIImageMetadata, Path]:
++        """Create a brand-new, empty Ubuntu Docker/OCI virtual workspace (standalone, zero Docker daemon).
++
++        Uses local Ubuntu OCI image if cached, optionally pulls via pure httpx if ``allow_network=True``,
++        or bootstraps the standalone embedded Ubuntu 24.04 rootfs offline. Guarantees a clean empty
++        ``/workspace`` directory inside the virtual workspace.
++        """
++        meta = self.get_image(image_ref)
++        if meta is None:
++            if image_ref == DEFAULT_UBUNTU_IMAGE or image_ref.startswith("ubuntu"):
++                meta = self.ensure_default_ubuntu(allow_network=allow_network, transport=transport)
++            else:
++                meta = self.bootstrap_embedded_ubuntu(image_ref=image_ref)
++        ws_tag = session_id or f"ubuntu_{int(os.getpid())}_{secrets.token_hex(3)}"
++        upper_root = self.create_workspace_upperdir(
++            meta.full_ref,
++            session_id=ws_tag,
++            reuse_existing=False,
++        )
++        ws_rel = (meta.workdir or DEFAULT_UBUNTU_WORKDIR).lstrip("/") or "workspace"
++        ws_dir = upper_root / ws_rel
++        if ws_dir.exists():
++            shutil.rmtree(ws_dir)
++        ws_dir.mkdir(parents=True, exist_ok=True)
++        return meta, upper_root
++
++    def list_workspaces(self) -> list[Path]:
++        """Return existing virtual workspace upperdir directories on disk."""
++        ws_root = self.harness_home / "workspaces"
++        if not ws_root.is_dir():
++            return []
++        return sorted(p for p in ws_root.iterdir() if p.is_dir())
++
++    def delete_workspace_upperdir(self, upperdir_path: Path) -> bool:
++        """Delete a virtual workspace upperdir strictly under harness_home/workspaces."""
++        ws_root = (self.harness_home / "workspaces").resolve()
++        target = upperdir_path.resolve()
++        try:
++            target.relative_to(ws_root)
++        except ValueError:
++            return False
++        if target.exists() and target != ws_root:
++            shutil.rmtree(target, ignore_errors=True)
++            return True
++        return False
++
+     def diff_rootfs(
+         self,
+         image_ref: str,
+diff --git a/src/em_harness/sandbox/rootfs_runner.py b/src/em_harness/sandbox/rootfs_runner.py
+index f64c82b..1c77127 100644
+--- a/src/em_harness/sandbox/rootfs_runner.py
++++ b/src/em_harness/sandbox/rootfs_runner.py
+@@ -313,6 +313,8 @@ class RootfsRunner:
+         mount_mode: WorkspaceMountMode = "isolated",
+         idle_timeout_seconds: float = DEFAULT_SANDBOX_IDLE_TIMEOUT_SECONDS,
+         session_id: str = "default",
++        seed_host_workspace: bool = True,
++        reuse_existing_upperdir: bool = True,
+     ) -> None:
+         self.image_store = image_store
+         self.image_ref = image_ref
+@@ -321,7 +323,8 @@ class RootfsRunner:
+         self.mount_mode: WorkspaceMountMode = mount_mode
+         self.idle_timeout_seconds = max(1.0, float(idle_timeout_seconds))
+         self.session_id = session_id
+-
++        self.seed_host_workspace = bool(seed_host_workspace)
++        self.reuse_existing_upperdir = bool(reuse_existing_upperdir)
+         self._meta: OCIImageMetadata | None = None
+         self._upperdir: Path | None = None
+         self._active_proc: asyncio.subprocess.Process | None = None
+@@ -349,15 +352,28 @@ class RootfsRunner:
+             self._meta = meta
+ 
+         if self._upperdir is None or not self._upperdir.is_dir():
+-            self._upperdir = self.image_store.create_workspace_upperdir(
++            expected_path = self.image_store.workspace_upperdir_path(
+                 self._meta.full_ref, session_id=self.session_id
+             )
++            existed_on_disk = expected_path.is_dir()
++            should_reuse = self.reuse_existing_upperdir and existed_on_disk
++            self._upperdir = self.image_store.create_workspace_upperdir(
++                self._meta.full_ref,
++                session_id=self.session_id,
++                reuse_existing=should_reuse,
++            )
+             self._closed = False
+-            # If isolated mode with host_workspace, seed /workspace from host directory on first start
++            # Ensure /workspace exists; seed from host ONLY if newly created & seed_host_workspace=True
+             ws_rel = (self._meta.workdir or DEFAULT_UBUNTU_WORKDIR).lstrip("/") or "workspace"
+             target_ws = self._upperdir / ws_rel
+             target_ws.mkdir(parents=True, exist_ok=True)
+-            if self.mount_mode == "isolated" and self.host_workspace is not None and self.host_workspace.is_dir():
++            if (
++                not should_reuse
++                and self.seed_host_workspace
++                and self.mount_mode == "isolated"
++                and self.host_workspace is not None
++                and self.host_workspace.is_dir()
++            ):
+                 for item in self.host_workspace.iterdir():
+                     if item.name in {".git", "__pycache__", ".venv", "node_modules"}:
+                         continue
+@@ -368,6 +384,8 @@ class RootfsRunner:
+                         shutil.copytree(item, dst, dirs_exist_ok=True, symlinks=False)
+                     elif item.is_file():
+                         shutil.copy2(item, dst)
++            # Subsequent idle re-initializations always preserve the persisted upperdir on disk
++            self.reuse_existing_upperdir = True
+ 
+         self._last_used_monotonic = time.monotonic()
+         return self._meta, self._upperdir
+diff --git a/src/em_harness/security/approval.py b/src/em_harness/security/approval.py
+index 5c3637a..a58ec62 100644
+--- a/src/em_harness/security/approval.py
++++ b/src/em_harness/security/approval.py
+@@ -571,6 +571,33 @@ def classify_tool_call(
+             ),
+         )
+ 
++    if tool_name in {
++        "list_team_agents",
++        "inspect_agent_output",
++        "stop_team_agent",
++        "stop_all_team_agents",
++        "dismiss_team_agent",
++    }:
++        return ToolSafetyInfo(
++            risk="safe",
++            is_safe=True,
++            reason="Boss/Manager team inspection or lifecycle control",
++        )
++
++    if tool_name in {"create_team_agent", "assign_agent_task", "broadcast_directive"}:
++        worker_mode = str(args.get("mode") or "agent").strip().lower()
++        if tool_name == "create_team_agent" and worker_mode == "explorer":
++            return ToolSafetyInfo(
++                risk="safe",
++                is_safe=True,
++                reason="Spawn read-only explorer worker agent on shared workspace",
++            )
++        return ToolSafetyInfo(
++            risk="custom",
++            is_safe=False,
++            reason=f"Boss/Manager delegation '{tool_name}' on shared workspace requires review",
++        )
++
+     if tool_name == "spawn_subagent":
+         sub_mode = str(args.get("mode") or "explorer").strip().lower()
+         isolate = bool(args.get("isolate_workspace", False))
+diff --git a/src/em_harness/security/policy.py b/src/em_harness/security/policy.py
+index 561e0d8..e199434 100644
+--- a/src/em_harness/security/policy.py
++++ b/src/em_harness/security/policy.py
+@@ -7,7 +7,7 @@ import re
+ import sys
+ from pathlib import Path
+ 
+-IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization", "agent", "documents", "explorer"})
++IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization", "agent", "documents", "explorer", "manager"})
+ VALID_MODE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
+ ALLOWED_MODE_SUBPATHS: tuple[str, ...] = (
+     "system_prompt.md",
+diff --git a/src/em_harness/tools/team.py b/src/em_harness/tools/team.py
+new file mode 100644
+index 0000000..541e6c0
+--- /dev/null
++++ b/src/em_harness/tools/team.py
+@@ -0,0 +1,237 @@
++"""Built-in multi-agent team orchestration tools for Boss / Manager mode."""
++
++from __future__ import annotations
++
++from typing import Any, Callable
++
++from em_harness.llm.base import LLMProvider, ToolCall, ToolDefinition
++from em_harness.security.approval import ApprovalPolicy, ToolSafetyInfo
++
++CREATE_TEAM_AGENT_TOOL = ToolDefinition(
++    name="create_team_agent",
++    description=(
++        "Spawn a new worker agent running on the SAME shared workspace (host or active virtual OCI workspace) "
++        "with a specific name, role, mode ('agent', 'explorer', 'documents'), and assigned task."
++    ),
++    input_schema={
++        "type": "object",
++        "properties": {
++            "name": {"type": "string", "description": "Short human-readable name for the agent (e.g. 'Backend-Coder')."},
++            "role": {"type": "string", "description": "Specialized role/responsibility on the workspace."},
++            "task": {"type": "string", "description": "Concrete task instructions for this worker agent."},
++            "mode": {
++                "type": "string",
++                "description": "Worker mode ('agent', 'explorer', 'documents', or a custom mode). Defaults to 'agent'.",
++                "default": "agent",
++            },
++            "max_rounds": {
++                "type": "integer",
++                "description": "Max tool rounds for this worker (1-24, default 12).",
++                "default": 12,
++            },
++            "wait": {
++                "type": "boolean",
++                "description": "If true, wait for the worker to finish before returning; if false, run concurrently.",
++                "default": False,
++            },
++        },
++        "required": ["name", "role", "task"],
++    },
++)
++
++ASSIGN_AGENT_TASK_TOOL = ToolDefinition(
++    name="assign_agent_task",
++    description="Assign a new task or follow-up Boss directive to an existing team agent on the shared workspace.",
++    input_schema={
++        "type": "object",
++        "properties": {
++            "agent_id": {"type": "string", "description": "Target agent ID or name."},
++            "task": {"type": "string", "description": "New task or directive from the Boss/Manager."},
++            "wait": {"type": "boolean", "description": "Wait for completion before returning.", "default": False},
++        },
++        "required": ["agent_id", "task"],
++    },
++)
++
++LIST_TEAM_AGENTS_TOOL = ToolDefinition(
++    name="list_team_agents",
++    description="List all managed worker agents on the shared workspace with live status, rounds, touched files, and summaries.",
++    input_schema={"type": "object", "properties": {}},
++)
++
++INSPECT_AGENT_OUTPUT_TOOL = ToolDefinition(
++    name="inspect_agent_output",
++    description="Inspect a specific team agent's full summary, touched files, conflict warnings, and trace path.",
++    input_schema={
++        "type": "object",
++        "properties": {
++            "agent_id": {"type": "string", "description": "Target agent ID or name."},
++        },
++        "required": ["agent_id"],
++    },
++)
++
++STOP_TEAM_AGENT_TOOL = ToolDefinition(
++    name="stop_team_agent",
++    description="Stop a single running team agent cleanly.",
++    input_schema={
++        "type": "object",
++        "properties": {
++            "agent_id": {"type": "string", "description": "Target agent ID or name."},
++        },
++        "required": ["agent_id"],
++    },
++)
++
++STOP_ALL_TEAM_AGENTS_TOOL = ToolDefinition(
++    name="stop_all_team_agents",
++    description="Stop all running team agents on the shared workspace immediately.",
++    input_schema={"type": "object", "properties": {}},
++)
++
++DISMISS_TEAM_AGENT_TOOL = ToolDefinition(
++    name="dismiss_team_agent",
++    description="Dismiss a finished or stopped team agent and immediately free its memory.",
++    input_schema={
++        "type": "object",
++        "properties": {
++            "agent_id": {"type": "string", "description": "Target agent ID or name."},
++        },
++        "required": ["agent_id"],
++    },
++)
++
++BROADCAST_DIRECTIVE_TOOL = ToolDefinition(
++    name="broadcast_directive",
++    description="Broadcast a Boss/Manager directive to all managed worker agents on the shared workspace.",
++    input_schema={
++        "type": "object",
++        "properties": {
++            "message": {"type": "string", "description": "Directive message to broadcast to all agents."},
++        },
++        "required": ["message"],
++    },
++)
++
++TEAM_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
++    CREATE_TEAM_AGENT_TOOL,
++    ASSIGN_AGENT_TASK_TOOL,
++    LIST_TEAM_AGENTS_TOOL,
++    INSPECT_AGENT_OUTPUT_TOOL,
++    STOP_TEAM_AGENT_TOOL,
++    STOP_ALL_TEAM_AGENTS_TOOL,
++    DISMISS_TEAM_AGENT_TOOL,
++    BROADCAST_DIRECTIVE_TOOL,
++)
++
++TEAM_TOOL_NAMES: frozenset[str] = frozenset(td.name for td in TEAM_TOOL_DEFINITIONS)
++TEAM_READONLY_OR_CONTROL_TOOLS: frozenset[str] = frozenset(
++    {
++        "list_team_agents",
++        "inspect_agent_output",
++        "stop_team_agent",
++        "stop_all_team_agents",
++        "dismiss_team_agent",
++    }
++)
++
++
++async def run_team_tool(
++    *,
++    parent_manager: Any,
++    tool_name: str,
++    arguments: dict[str, Any],
++    provider: LLMProvider | None,
++    approval_policy: ApprovalPolicy | Callable[[], ApprovalPolicy] = "auto_safe",
++    approval_callback: Callable[[ToolCall, ToolSafetyInfo], Any] | None = None,
++    fetch_transport: Any | None = None,
++    tool_timeout_seconds: float = 5.0,
++    tool_max_memory_mb: int = 64,
++) -> dict[str, Any]:
++    """Execute a Boss/Manager team orchestration tool against the shared WorkspaceAgentOrchestrator."""
++    orch = parent_manager.get_team_orchestrator()
++    if tool_name == "create_team_agent":
++        rec = await orch.spawn_agent(
++            name=str(arguments.get("name") or ""),
++            role=str(arguments.get("role") or "Worker"),
++            task=str(arguments.get("task") or ""),
++            mode=str(arguments.get("mode") or "agent"),
++            provider=provider,
++            approval_policy=approval_policy,
++            approval_callback=approval_callback,
++            fetch_transport=fetch_transport,
++            max_rounds=int(arguments.get("max_rounds") or 12),
++            tool_timeout_seconds=tool_timeout_seconds,
++            tool_max_memory_mb=tool_max_memory_mb,
++            wait=bool(arguments.get("wait", False)),
++        )
++        return {
++            "status": "spawned",
++            "workspace": str(parent_manager.workspace),
++            "workspace_image": getattr(parent_manager, "_workspace_image", None) or "host",
++            "agent": rec.to_dict(),
++        }
++
++    if tool_name == "assign_agent_task":
++        rec = await orch.assign_task(
++            str(arguments.get("agent_id") or ""),
++            str(arguments.get("task") or ""),
++            provider=provider,
++            approval_policy=approval_policy,
++            approval_callback=approval_callback,
++            fetch_transport=fetch_transport,
++            tool_timeout_seconds=tool_timeout_seconds,
++            tool_max_memory_mb=tool_max_memory_mb,
++            wait=bool(arguments.get("wait", False)),
++        )
++        return {"status": "assigned", "agent": rec.to_dict()}
++
++    if tool_name == "list_team_agents":
++        agents = [a.to_dict() for a in orch.list_agents()]
++        return {
++            "workspace": str(parent_manager.workspace),
++            "workspace_image": getattr(parent_manager, "_workspace_image", None) or "host",
++            "active_count": orch.active_count,
++            "total_count": orch.total_count,
++            "agents": agents,
++        }
++
++    if tool_name == "inspect_agent_output":
++        rec = orch.get_agent(str(arguments.get("agent_id") or ""))
++        if rec is None:
++            return {"error": f"Unknown team agent: {arguments.get('agent_id')!r}"}
++        return {"agent": rec.to_dict()}
++
++    if tool_name == "stop_team_agent":
++        stopped = orch.stop_agent(str(arguments.get("agent_id") or ""))
++        return {"stopped": stopped, "agent_id": str(arguments.get("agent_id") or "")}
++
++    if tool_name == "stop_all_team_agents":
++        count = orch.stop_all()
++        return {"stopped_count": count}
++
++    if tool_name == "dismiss_team_agent":
++        dismissed = orch.dismiss_agent(str(arguments.get("agent_id") or ""))
++        return {"dismissed": dismissed, "agent_id": str(arguments.get("agent_id") or "")}
++
++    if tool_name == "broadcast_directive":
++        notified = orch.broadcast_directive(str(arguments.get("message") or ""))
++        return {"broadcast_count": len(notified), "agent_ids": notified}
++
++    raise KeyError(f"Unknown team tool: {tool_name!r}")
++
++
++__all__ = [
++    "ASSIGN_AGENT_TASK_TOOL",
++    "BROADCAST_DIRECTIVE_TOOL",
++    "CREATE_TEAM_AGENT_TOOL",
++    "DISMISS_TEAM_AGENT_TOOL",
++    "INSPECT_AGENT_OUTPUT_TOOL",
++    "LIST_TEAM_AGENTS_TOOL",
++    "STOP_ALL_TEAM_AGENTS_TOOL",
++    "STOP_TEAM_AGENT_TOOL",
++    "TEAM_READONLY_OR_CONTROL_TOOLS",
++    "TEAM_TOOL_DEFINITIONS",
++    "TEAM_TOOL_NAMES",
++    "run_team_tool",
++]
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index 58e18d3..e1a8947 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -356,6 +356,7 @@ class EMHarnessApp(App[None]):
+         self._mcp_startup_task: asyncio.Task[None] | None = None
+         self._mode_sync_task: asyncio.Task[None] | None = None
+         self._active_turn_task: asyncio.Task[None] | None = None
++        self._compaction_task: asyncio.Task[None] | None = None
+         self._title_task: asyncio.Task[None] | None = None
+         self._pending_approval_future: asyncio.Future[bool] | None = None
+         self._pending_approval_call: ToolCall | None = None
+@@ -397,6 +398,7 @@ class EMHarnessApp(App[None]):
+                 yield Button("Workspace", id="btn-workspace", tooltip="Switch active ${workspace} directory")
+                 yield Button("F3 Secrets", id="btn-secrets", tooltip="Manage vaulted API keys & secrets [F3]")
+                 yield Button("F4 Modes", id="btn-modes", tooltip="Switch or configure modes, tools, skills & MCPs [F4]")
++                yield Button("Team", id="btn-team", tooltip="Boss / Manager: run & manage multiple agents on same workspace")
+                 yield Button("F5 Chats", id="btn-chats", tooltip="Browse, open, or start chat sessions [F5]")
+                 yield Button("F6 Review", id="btn-review", tooltip="Review & commit staged customization diffs [F6]")
+                 yield Button(
+@@ -471,7 +473,15 @@ class EMHarnessApp(App[None]):
+         self._scroll_chat_to_end(chat, force=force_scroll)
+ 
+     def _append_notice(self, message: str, *, level: NoticeLevel = "info") -> None:
+-        self._append_chat_widget(SystemNoticeBox(message, level=level), force_scroll=False)
++        self._append_chat_widget(
++            SystemNoticeBox(
++                message,
++                level=level,
++                text_direction=self.settings.text_direction,
++                rtl_shaping=self.settings.rtl_shaping_enabled,
++            ),
++            force_scroll=False,
++        )
+ 
+     @staticmethod
+     def _format_attachments_banner(attachments: list[FileAttachment]) -> str:
+@@ -586,6 +596,8 @@ class EMHarnessApp(App[None]):
+             message_index=message_index,
+             edited=edited,
+             attachments_text=self._format_attachments_banner(attachments or []),
++            text_direction=self.settings.text_direction,
++            rtl_shaping=self.settings.rtl_shaping_enabled,
+         )
+         self._append_chat_widget(box, force_scroll=True)
+         return box
+@@ -607,6 +619,8 @@ class EMHarnessApp(App[None]):
+             stats=stats,
+             message_id=message_id,
+             message_index=message_index,
++            text_direction=self.settings.text_direction,
++            rtl_shaping=self.settings.rtl_shaping_enabled,
+         )
+         box.display = self.settings.llm.show_thinking
+         self._append_chat_widget(box, force_scroll=False)
+@@ -633,6 +647,8 @@ class EMHarnessApp(App[None]):
+             message_id=message_id,
+             message_index=message_index,
+             edited=edited,
++            text_direction=self.settings.text_direction,
++            rtl_shaping=self.settings.rtl_shaping_enabled,
+         )
+         self._append_chat_widget(box, force_scroll=False)
+         return box
+@@ -694,13 +710,17 @@ class EMHarnessApp(App[None]):
+ 
+         try:
+             compact_btn = self.query_one("#btn-compact", Button)
+-            compact_btn.disabled = self._busy or self._compacting
+             if self._compacting:
+-                compact_btn.label = "Compacting..."
+-                compact_btn.variant = "warning"
++                compact_btn.label = "Stop Compact"
++                compact_btn.variant = "error"
++                compact_btn.disabled = False
++                # Clear Textual's 200ms `-active` press-effect class from the starting Compact
++                # click so an immediate Stop Compact click is never swallowed.
++                compact_btn.remove_class("-active")
+             else:
+                 compact_btn.label = "Compact"
+                 compact_btn.variant = "default"
++                compact_btn.disabled = self._busy
+         except NoMatches:
+             pass
+ 
+@@ -715,8 +735,13 @@ class EMHarnessApp(App[None]):
+         if self.mode_manager.active_mode.metadata.name == "customization":
+             return None
+         if not self.active_session_id:
++            is_oci = self.mode_manager.has_virtual_workspace()
+             meta = self.history_store.create_session(
+-                mode=self.mode_manager.active_mode.metadata.name
++                mode=self.mode_manager.active_mode.metadata.name,
++                workspace_backend="oci" if is_oci else "host",
++                workspace_image=str(getattr(self.mode_manager, "_workspace_image", "") or ""),
++                workspace_id=str(getattr(self.mode_manager, "_workspace_session_id", "") or ""),
++                workspace_path=str(self.workspace),
+             )
+             self.active_session_id = meta.session_id
+         return self.active_session_id
+@@ -910,6 +935,15 @@ class EMHarnessApp(App[None]):
+             self._auto_reclaim_timer = None
+         if self._active_turn_task is not None and not self._active_turn_task.done():
+             self._active_turn_task.cancel()
++        if self._compaction_task is not None and not self._compaction_task.done():
++            self._compaction_task.cancel()
++        orch = getattr(self.mode_manager, "_team_orchestrator", None)
++        if orch is not None:
++            try:
++                orch.stop_all()
++                orch.purge_finished()
++            except Exception:
++                pass
+         if self._mcp_startup_task is not None and not self._mcp_startup_task.done():
+             self._mcp_startup_task.cancel()
+         if self._mode_sync_task is not None and not self._mode_sync_task.done():
+@@ -1066,8 +1100,16 @@ class EMHarnessApp(App[None]):
+         )
+         rss_mb = get_process_rss_mb()
+         rss_label = f"RAM: {rss_mb:.1f}MB" if rss_mb > 0 else "RAM: lean"
++        ws_img = getattr(self.mode_manager, "_workspace_image", None)
++        ws_part = f" | WS: oci({sanitize_terminal_text(ws_img)})" if ws_img else ""
++        orch = getattr(self.mode_manager, "_team_orchestrator", None)
++        team_part = (
++            f" | TEAM: {orch.active_count}/{orch.total_count}"
++            if orch is not None and orch.total_count > 0
++            else ""
++        )
+         return (
+-            f"EM Harness v{__version__} | MODE: {mode} | CTX: {ctx_short} | APPROVAL: {approval_short} | "
++            f"EM Harness v{__version__} | MODE: {mode}{ws_part}{team_part} | CTX: {ctx_short} | APPROVAL: {approval_short} | "
+             f"STREAM: {stream_state} | THINK: {think_state} | {mcp_label} | {rss_label} | {provider}"
+         )
+ 
+@@ -1162,6 +1204,8 @@ class EMHarnessApp(App[None]):
+             self.action_open_secrets()
+         elif bid == "btn-modes":
+             self.action_open_modes()
++        elif bid == "btn-team":
++            self.action_open_team_manager()
+         elif bid == "btn-chats":
+             self.action_open_chats()
+         elif bid == "btn-review":
+@@ -1176,7 +1220,10 @@ class EMHarnessApp(App[None]):
+             else:
+                 await self._submit_composer_input()
+         elif bid == "btn-compact":
+-            self.action_compact_context()
++            if self._compacting:
++                self.action_stop_compaction()
++            else:
++                self.action_compact_context()
+         elif bid == "btn-thinking":
+             self.action_toggle_thinking()
+         elif bid == "btn-git":
+@@ -1243,18 +1290,33 @@ class EMHarnessApp(App[None]):
+         self._refresh_status_bar()
+         self._apply_live_approval_policy_change()
+ 
++    def action_stop_compaction(self) -> bool:
++        """Cancel an in-progress conversation compaction cleanly without losing messages."""
++        if not self._compacting:
++            return False
++        task = self._compaction_task
++        if task is not None and not task.done():
++            task.cancel()
++            return True
++        self._compacting = False
++        self._set_thinking_banner(False)
++        self._sync_action_buttons()
++        return True
++
+     def action_compact_context(self) -> None:
+-        """Trigger manual conversation compaction from the Compact button."""
++        """Trigger manual conversation compaction (or stop it if already compacting)."""
++        if self._compacting:
++            self.action_stop_compaction()
++            return
+         if self._busy:
+             self._append_notice(
+                 "[compact] Wait for active generation to finish or click Stop before compacting.",
+                 level="warning",
+             )
+             return
+-        if self._compacting:
+-            return
+         self._compacting = True
+-        asyncio.create_task(self._run_manual_compaction_task())
++        self._sync_action_buttons()
++        self._compaction_task = asyncio.create_task(self._run_manual_compaction_task())
+ 
+     async def _run_manual_compaction_task(self) -> None:
+         self._compacting = True
+@@ -1262,11 +1324,18 @@ class EMHarnessApp(App[None]):
+         self._set_thinking_banner(True, phase="Compacting conversation")
+         try:
+             await self._run_compaction(auto=False)
++        except asyncio.CancelledError:
++            pass
+         except Exception:
+             pass
+         finally:
+             self._compacting = False
++            self._compaction_task = None
+             self._set_thinking_banner(False)
++            self.memory_manager.unload_unused(
++                mode_manager=self.mode_manager,
++                messages=self.mode_manager.conversation,
++            )
+             self._refresh_status_bar()
+ 
+     def action_open_approval_policy(self) -> None:
+@@ -1321,6 +1390,7 @@ class EMHarnessApp(App[None]):
+                 level="success",
+             )
+             self._sync_thinking_box_visibility()
++            self._sync_rtl_boxes()
+             self._refresh_status_bar()
+             self._apply_live_approval_policy_change()
+             if self._current_context_window() is None:
+@@ -1347,15 +1417,366 @@ class EMHarnessApp(App[None]):
+         )
+         self._refresh_status_bar()
+ 
++    def _sync_rtl_boxes(self) -> None:
++        """Apply updated RTL/BiDi direction & shaping settings to all mounted chat message boxes."""
++        from em_harness.tui.widgets import MarkdownMessageBox
++
++        for box in self.query(MarkdownMessageBox):
++            box.set_rtl_options(
++                text_direction=self.settings.text_direction,
++                rtl_shaping=self.settings.rtl_shaping_enabled,
++            )
++
++    def _sync_active_session_workspace(self) -> None:
++        """Persist current host/virtual workspace binding onto the active chat session metadata."""
++        if self.mode_manager.active_mode.metadata.name == "customization":
++            return
++        sid = self._ensure_regular_session()
++        if not sid:
++            return
++        is_oci = self.mode_manager.has_virtual_workspace()
++        self.history_store.update_session_workspace(
++            sid,
++            workspace_backend="oci" if is_oci else "host",
++            workspace_image=str(getattr(self.mode_manager, "_workspace_image", "") or ""),
++            workspace_id=str(getattr(self.mode_manager, "_workspace_session_id", "") or ""),
++            workspace_path=str(self.workspace),
++        )
++
++    def _create_empty_ubuntu_workspace(self, *, allow_network: bool = False) -> None:
++        """Create and attach a fresh empty Ubuntu Docker/OCI virtual workspace to the current chat."""
++        sid = self._ensure_regular_session() if self.mode_manager.active_mode.metadata.name != "customization" else None
++        ws_id = sid or f"ubuntu-{int(time.time())}"
++        try:
++            runner, upperdir = self.mode_manager.create_empty_ubuntu_workspace(
++                session_id=ws_id,
++                idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
++                allow_network=allow_network,
++            )
++            self.settings.workspace_backend = "oci"
++            self.settings.workspace_image = runner.image_ref
++            save_settings(self.settings, harness_home=self.harness_home)
++            self._sync_active_session_workspace()
++            self.memory_manager.unload_unused(
++                mode_manager=self.mode_manager,
++                messages=self.mode_manager.conversation,
++            )
++            self._append_notice(
++                f"[oci] Created empty Ubuntu virtual workspace ({sanitize_terminal_text(runner.image_ref)}) "
++                f"at {sanitize_terminal_text(str(upperdir))}. Export anytime via Workspace -> Export or /workspace export.",
++                level="success",
++            )
++            self._refresh_status_bar()
++        except Exception as exc:
++            self._append_notice(
++                f"[oci] Failed to create empty Ubuntu workspace: {sanitize_terminal_text(str(exc))}",
++                level="error",
++            )
++
++    def _import_workspace_image(self, tar_path_str: str, *, image_name: str = "") -> None:
++        """Import a user's Docker/OCI .tar/.tar.gz image and activate a virtual workspace for this chat."""
++        sid = self._ensure_regular_session() if self.mode_manager.active_mode.metadata.name != "customization" else None
++        ws_id = sid or f"img-{int(time.time())}"
++        try:
++            meta, runner = self.mode_manager.import_workspace_image(
++                Path(tar_path_str).expanduser().resolve(),
++                image_name=image_name.strip() or None,
++                activate=True,
++                session_id=ws_id,
++                idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
++                seed_host_workspace=False,
++            )
++            self.settings.workspace_backend = "oci"
++            self.settings.workspace_image = meta.full_ref
++            save_settings(self.settings, harness_home=self.harness_home)
++            self._sync_active_session_workspace()
++            self.memory_manager.unload_unused(
++                mode_manager=self.mode_manager,
++                messages=self.mode_manager.conversation,
++            )
++            self._append_notice(
++                f"[oci] Imported image '{sanitize_terminal_text(meta.full_ref)}' and activated virtual workspace "
++                f"(id={sanitize_terminal_text(ws_id)}).",
++                level="success",
++            )
++            self._refresh_status_bar()
++        except Exception as exc:
++            self._append_notice(
++                f"[oci] Failed to import image: {sanitize_terminal_text(str(exc))}",
++                level="error",
++            )
++
++    def _attach_virtual_workspace_image(self, image_ref: str) -> None:
++        """Attach an existing local OCI image as this chat's virtual workspace."""
++        sid = self._ensure_regular_session() if self.mode_manager.active_mode.metadata.name != "customization" else None
++        ws_id = sid or "default"
++        try:
++            runner = self.mode_manager.set_workspace_image(
++                image_ref,
++                mount_mode=self.settings.workspace_mount_mode,
++                idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
++                allow_network=False,
++                session_id=ws_id,
++                seed_host_workspace=False,
++                reuse_existing_upperdir=True,
++            )
++            self.settings.workspace_backend = "oci" if runner is not None else "host"
++            if runner is not None:
++                self.settings.workspace_image = runner.image_ref
++            save_settings(self.settings, harness_home=self.harness_home)
++            self._sync_active_session_workspace()
++            self._append_notice(
++                f"[oci] Virtual workspace active: {sanitize_terminal_text(runner.image_ref if runner else 'host')}",
++                level="success",
++            )
++            self._refresh_status_bar()
++        except Exception as exc:
++            self._append_notice(
++                f"[oci] Failed to attach virtual workspace image: {sanitize_terminal_text(str(exc))}",
++                level="error",
++            )
++
++    def _export_virtual_workspace(
++        self,
++        *,
++        output_path: str | Path | None = None,
++        session_id: str | None = None,
++    ) -> Any | None:
++        """Export the active or specified chat's virtual workspace to a docker-load .tar archive."""
++        target_image: str | None = None
++        target_ws_id: str | None = None
++        if session_id is not None:
++            meta = self.history_store.get_session_meta(session_id)
++            if meta is None or not meta.has_virtual_workspace:
++                self._append_notice(
++                    f"[oci] Chat session '{sanitize_terminal_text(session_id)}' does not have a virtual workspace to export.",
++                    level="warning",
++                )
++                return None
++            target_image = meta.workspace_image
++            target_ws_id = meta.workspace_id or meta.session_id
++            default_name = f"em-workspace-{meta.session_id}.tar"
++        else:
++            if not self.mode_manager.has_virtual_workspace():
++                self._append_notice(
++                    "[oci] Current chat does not have an active virtual workspace to export.",
++                    level="warning",
++                )
++                return None
++            default_name = f"em-workspace-{self.active_session_id or 'active'}.tar"
++
++        dest = Path(output_path).expanduser() if output_path else (self.workspace / default_name)
++        if not dest.is_absolute():
++            dest = (self.workspace / dest).resolve()
++        try:
++            res = self.mode_manager.export_virtual_workspace(
++                dest,
++                image_ref=target_image,
++                session_id=target_ws_id,
++            )
++            self.memory_manager.unload_unused(
++                mode_manager=self.mode_manager,
++                messages=self.mode_manager.conversation,
++            )
++            exported_label = target_image or getattr(self.mode_manager, "_workspace_image", None) or "oci"
++            self._append_notice(
++                f"[oci] Exported virtual workspace ({sanitize_terminal_text(str(exported_label))}) to "
++                f"{sanitize_terminal_text(str(res.tar_path))} "
++                f"(+{len(res.added_files)} ~{len(res.modified_files)} -{len(res.deleted_files)}, "
++                f"{res.bytes_written:,} bytes, sha256={res.tar_sha256[:12]}...).",
++                level="success",
++            )
++            return res
++        except Exception as exc:
++            self._append_notice(
++                f"[oci] Export failed: {sanitize_terminal_text(str(exc))}",
++                level="error",
++            )
++            return None
++
+     def action_open_workspace(self) -> None:
+         from em_harness.tui.modals import WorkspacePickerModal
+ 
+-        def _after_pick(picked: Path | None) -> None:
+-            if picked is not None:
++        active_img = getattr(self.mode_manager, "_workspace_image", None)
++        try:
++            available_imgs = [m.full_ref for m in self.mode_manager.get_oci_store().list_images()]
++        except Exception:
++            available_imgs = []
++        default_export = str(
++            self.workspace / f"em-workspace-{self.active_session_id or 'active'}.tar"
++        )
++
++        def _after_pick(picked: Path | dict[str, Any] | None) -> None:
++            if isinstance(picked, Path):
+                 self._apply_workspace(picked)
++            elif isinstance(picked, dict):
++                act = picked.get("action")
++                if act == "create_ubuntu":
++                    self._create_empty_ubuntu_workspace(allow_network=False)
++                elif act == "import_image":
++                    self._import_workspace_image(
++                        str(picked.get("tar_path") or ""),
++                        image_name=str(picked.get("image_name") or ""),
++                    )
++                elif act == "use_image":
++                    self._attach_virtual_workspace_image(str(picked.get("image_ref") or ""))
++                elif act == "export_workspace":
++                    self._export_virtual_workspace(output_path=str(picked.get("output_path") or ""))
++                elif act == "use_host":
++                    self.mode_manager.set_workspace_image(None)
++                    self.settings.workspace_backend = "host"
++                    save_settings(self.settings, harness_home=self.harness_home)
++                    self._sync_active_session_workspace()
++                    ws_raw = str(picked.get("workspace") or "")
++                    if ws_raw:
++                        try:
++                            from em_harness.security.paths import canonicalize_workspace
++
++                            canon = canonicalize_workspace(ws_raw)
++                            if canon != self.workspace:
++                                self._apply_workspace(canon)
++                        except Exception:
++                            pass
++                    self._append_notice("[oci] Switched back to host directory workspace.", level="info")
++                    self._refresh_status_bar()
++            self._restore_composer_focus()
++
++        self.push_screen(
++            WorkspacePickerModal(
++                self.workspace,
++                active_oci_image=active_img,
++                available_oci_images=available_imgs,
++                can_export_virtual=self.mode_manager.has_virtual_workspace(),
++                default_export_path=default_export,
++            ),
++            callback=_after_pick,
++        )
++
++    def action_open_team_manager(self) -> None:
++        """Open the Boss / Manager modal for orchestrating multiple agents on the same workspace."""
++        from em_harness.tui.modals import TeamManagerModal
++
++        orch = self.mode_manager.get_team_orchestrator()
++        ws_img = getattr(self.mode_manager, "_workspace_image", None)
++        ws_label = f"Virtual OCI ({ws_img})" if ws_img else str(self.workspace)
++        agents_snapshot = [a.to_dict() for a in orch.list_agents()]
++
++        async def _after_team_action(res: dict[str, Any] | None) -> None:
++            if not res:
++                self._restore_composer_focus()
++                return
++            act = res.get("action")
++            if act == "switch_manager_mode":
++                await self.mode_manager.switch_mode("manager", user_approved=True)
++                self._append_notice(
++                    "[manager] Switched to Boss / Manager mode. Spawn and coordinate multiple agents on the same workspace.",
++                    level="success",
++                )
++            elif act == "spawn_agent":
++                try:
++                    provider = self._create_llm_provider()
++                except Exception:
++                    provider = None
++                try:
++                    rec = await orch.spawn_agent(
++                        name=str(res.get("name") or "Worker"),
++                        role=str(res.get("role") or "Workspace Worker"),
++                        task=str(res.get("task") or ""),
++                        mode=str(res.get("mode") or "agent"),
++                        provider=provider,
++                        approval_policy=lambda: self.settings.approval_policy,
++                        approval_callback=self._request_tool_approval,
++                        tool_timeout_seconds=self.settings.tool_timeout_seconds,
++                        tool_max_memory_mb=self.settings.tool_max_memory_mb,
++                        wait=False,
++                    )
++                    self._append_notice(
++                        f"[team] Spawned agent '{sanitize_terminal_text(rec.name)}' ({rec.agent_id}, mode={rec.mode}) "
++                        f"on shared workspace ({sanitize_terminal_text(ws_label)}).",
++                        level="success",
++                    )
++                except Exception as exc:
++                    self._append_notice(
++                        f"[team] Could not spawn agent: {sanitize_terminal_text(str(exc))}",
++                        level="error",
++                    )
++            elif act == "assign_task":
++                try:
++                    provider = self._create_llm_provider()
++                except Exception:
++                    provider = None
++                try:
++                    rec = await orch.assign_task(
++                        str(res.get("agent_id") or ""),
++                        str(res.get("task") or ""),
++                        provider=provider,
++                        approval_policy=lambda: self.settings.approval_policy,
++                        approval_callback=self._request_tool_approval,
++                        tool_timeout_seconds=self.settings.tool_timeout_seconds,
++                        tool_max_memory_mb=self.settings.tool_max_memory_mb,
++                        wait=False,
++                    )
++                    self._append_notice(
++                        f"[team] Assigned directive to '{sanitize_terminal_text(rec.name)}' ({rec.agent_id}).",
++                        level="info",
++                    )
++                except Exception as exc:
++                    self._append_notice(
++                        f"[team] Directive failed: {sanitize_terminal_text(str(exc))}",
++                        level="error",
++                    )
++            elif act == "broadcast":
++                try:
++                    ids = orch.broadcast_directive(str(res.get("message") or ""))
++                    self._append_notice(
++                        f"[team] Broadcast Boss directive to {len(ids)} agent(s).",
++                        level="info",
++                    )
++                except Exception as exc:
++                    self._append_notice(
++                        f"[team] Broadcast failed: {sanitize_terminal_text(str(exc))}",
++                        level="error",
++                    )
++            elif act == "stop_agent":
++                aid = str(res.get("agent_id") or "")
++                ok = orch.stop_agent(aid)
++                self._append_notice(
++                    f"[team] {'Stopped' if ok else 'Could not stop'} agent '{sanitize_terminal_text(aid)}'.",
++                    level="warning" if ok else "info",
++                )
++            elif act == "stop_all":
++                cnt = orch.stop_all()
++                self._append_notice(f"[team] Stopped {cnt} running agent(s).", level="warning")
++            elif act == "dismiss_agent":
++                aid = str(res.get("agent_id") or "")
++                ok = orch.dismiss_agent(aid)
++                report = self.memory_manager.unload_unused(
++                    mode_manager=self.mode_manager, messages=self.mode_manager.conversation
++                )
++                self._append_notice(
++                    f"[team] {'Dismissed' if ok else 'Unknown'} agent '{sanitize_terminal_text(aid)}' (RAM {report.rss_mb:.1f}MB).",
++                    level="info",
++                )
++            elif act == "purge_finished":
++                cnt = orch.purge_finished()
++                report = self.memory_manager.unload_unused(
++                    mode_manager=self.mode_manager, messages=self.mode_manager.conversation
++                )
++                self._append_notice(
++                    f"[team] Purged {cnt} finished agent(s) and freed RAM ({report.rss_mb:.1f}MB).",
++                    level="success",
++                )
++            self._refresh_status_bar()
+             self._restore_composer_focus()
+ 
+-        self.push_screen(WorkspacePickerModal(self.workspace), callback=_after_pick)
++        self.push_screen(
++            TeamManagerModal(
++                workspace_label=ws_label,
++                agents=agents_snapshot,
++                active_mode=self.mode_manager.active_mode.metadata.name,
++            ),
++            callback=lambda res: asyncio.create_task(_after_team_action(res)),
++        )
+ 
+     def action_open_secrets(self) -> None:
+         from em_harness.tui.modals import SecretsModal
+@@ -1688,8 +2109,29 @@ class EMHarnessApp(App[None]):
+         self._pending_title_user_text = ""
+         self._last_cache_telemetry = None
+         self.mode_manager.conversation = ensure_message_ids(msgs)
++        ws_note = ""
++        if meta is not None and meta.has_virtual_workspace:
++            try:
++                self.mode_manager.set_workspace_image(
++                    meta.workspace_image,
++                    mount_mode=self.settings.workspace_mount_mode,
++                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
++                    allow_network=False,
++                    session_id=meta.workspace_id or meta.session_id,
++                    seed_host_workspace=False,
++                    reuse_existing_upperdir=True,
++                )
++                ws_note = f" [virtual workspace: {sanitize_terminal_text(meta.workspace_image)}]"
++            except Exception as exc:
++                ws_note = f" [virtual workspace unavailable: {sanitize_terminal_text(str(exc))}]"
++        elif self.mode_manager.has_virtual_workspace():
++            # Detach previous chat's virtual workspace to free RAM immediately
++            self.mode_manager.set_workspace_image(None)
++        self.memory_manager.unload_unused(
++            mode_manager=self.mode_manager, messages=self.mode_manager.conversation
++        )
+         self._rebuild_chat_timeline(
+-            notice=f"[history] Loaded chat session '{session_id}' ({len(msgs)} message(s)).",
++            notice=f"[history] Loaded chat session '{session_id}' ({len(msgs)} message(s)).{ws_note}",
+             notice_level="info",
+         )
+ 
+@@ -1704,6 +2146,8 @@ class EMHarnessApp(App[None]):
+                 self._start_new_chat()
+             elif action == "open" and result.get("session_id"):
+                 self._load_chat_session(result["session_id"])
++            elif action == "export_workspace" and result.get("session_id"):
++                self._export_virtual_workspace(session_id=result["session_id"])
+             elif action == "delete" and result.get("session_id"):
+                 sid = result["session_id"]
+                 try:
+@@ -1906,7 +2350,7 @@ class EMHarnessApp(App[None]):
+                 on_progress=_on_compact_progress,
+             )
+         except asyncio.CancelledError:
+-            activity_box.mark_failed("[compact] Cancelled.")
++            activity_box.mark_failed("[compact] Stopped by user — original conversation preserved.")
+             raise
+         except Exception as exc:
+             err_msg = sanitize_terminal_text(
+@@ -2556,7 +3000,7 @@ class EMHarnessApp(App[None]):
+         if cmd == "/help":
+             self._append_notice(
+                 "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
+-                "/settings | /workspace [path] | /workspace-image [image|host] | /provider [list|use <id> [model]] | "
++                "/settings | /workspace [path|create ubuntu|import <tar> [tag]|export [tar]|host] | /workspace-image [image|host] | /rtl [auto|rtl|ltr|shape on|off] | /manager | /agents | /agent [list|spawn|stop|broadcast|purge] | /provider [list|use <id> [model]] | "
+                 "/model [model_id] | /secrets | /modes | /mode <base|agent|documents|explorer|customization|...> | "
+                 "/eval [mode] | /attach [path] | /detach [idx|all] | /attachments | /edit <idx> <new text> | /delete <idx> | "
+                 "/chats | /new | /rename <title> | /thinking [on|off|show|hide|low|medium|high] | /compact | "
+@@ -2564,10 +3008,12 @@ class EMHarnessApp(App[None]):
+                 level="info",
+             )
+         elif cmd == "/stop":
+-            if self._busy:
++            if self._compacting:
++                self.action_stop_compaction()
++            elif self._busy:
+                 self.action_stop_generation()
+             else:
+-                self._append_notice("[stop] No active generation is running.", level="info")
++                self._append_notice("[stop] No active generation or compaction is running.", level="info")
+         elif cmd == "/approval":
+             if len(parts) < 2:
+                 self.action_open_approval_policy()
+@@ -2618,6 +3064,48 @@ class EMHarnessApp(App[None]):
+             if not raw_ws:
+                 self.action_open_workspace()
+                 return
++            sub = parts[1].lower()
++            if sub == "create":
++                target_kind = parts[2].lower() if len(parts) >= 3 else "ubuntu"
++                if target_kind in {"ubuntu", "empty", "docker"}:
++                    self._create_empty_ubuntu_workspace(allow_network=False)
++                else:
++                    self._attach_virtual_workspace_image(parts[2])
++                return
++            if sub == "import":
++                if len(parts) < 3:
++                    self._append_notice(
++                        "[error] Usage: /workspace import <path-to-image.tar[.gz]> [image:tag]",
++                        level="error",
++                    )
++                    return
++                tar_arg = parts[2]
++                name_arg = parts[3] if len(parts) >= 4 else ""
++                self._import_workspace_image(tar_arg, image_name=name_arg)
++                return
++            if sub == "export":
++                out_arg = cmd_line.split(None, 2)[2].strip() if len(parts) >= 3 else None
++                self._export_virtual_workspace(output_path=out_arg)
++                return
++            if sub == "host":
++                self.mode_manager.set_workspace_image(None)
++                self.settings.workspace_backend = "host"
++                save_settings(self.settings, harness_home=self.harness_home)
++                self._sync_active_session_workspace()
++                if len(parts) >= 3:
++                    try:
++                        from em_harness.security.paths import canonicalize_workspace
++
++                        self._apply_workspace(canonicalize_workspace(cmd_line.split(None, 2)[2].strip()))
++                    except Exception as exc:
++                        self._append_notice(
++                            f"[workspace] Invalid directory: {sanitize_terminal_text(str(exc))}",
++                            level="error",
++                        )
++                else:
++                    self._append_notice("[oci] Switched back to host directory workspace.", level="info")
++                    self._refresh_status_bar()
++                return
+             try:
+                 from em_harness.security.paths import canonicalize_workspace
+ 
+@@ -2886,6 +3374,115 @@ class EMHarnessApp(App[None]):
+             self.edit_message_at_index(idx, new_text, truncate_downstream=True)
+         elif cmd == "/compact":
+             self.action_compact_context()
++        elif cmd == "/rtl":
++            if len(parts) < 2:
++                self._append_notice(
++                    f"[rtl] Direction: {self.settings.text_direction} | Shaping: {'on' if self.settings.rtl_shaping_enabled else 'off'}. "
++                    "Usage: /rtl [auto|rtl|ltr|shape on|shape off]",
++                    level="info",
++                )
++                return
++            sub = parts[1].lower()
++            if sub in {"auto", "rtl", "ltr"}:
++                self.settings.text_direction = sub  # type: ignore[assignment]
++            elif sub == "shape" and len(parts) >= 3 and parts[2].lower() in {"on", "off"}:
++                self.settings.rtl_shaping_enabled = parts[2].lower() == "on"
++            else:
++                self._append_notice("[error] Usage: /rtl [auto|rtl|ltr|shape on|shape off]", level="error")
++                return
++            save_settings(self.settings, harness_home=self.harness_home)
++            self._sync_rtl_boxes()
++            self._append_notice(
++                f"[rtl] Updated TUI text direction={self.settings.text_direction}, "
++                f"shaping={'on' if self.settings.rtl_shaping_enabled else 'off'}.",
++                level="success",
++            )
++        elif cmd in {"/manager", "/agents", "/team"}:
++            if cmd == "/manager" and len(parts) >= 2 and parts[1].lower() == "mode":
++                self._prompt_mode_switch("manager", "User switched to Boss / Manager mode")
++            else:
++                self.action_open_team_manager()
++        elif cmd == "/agent":
++            orch = self.mode_manager.get_team_orchestrator()
++            if len(parts) < 2:
++                self.action_open_team_manager()
++                return
++            sub = parts[1].lower()
++            if sub == "list":
++                agents = orch.list_agents()
++                if not agents:
++                    self._append_notice("[team] No worker agents on this workspace yet.", level="info")
++                else:
++                    lines = [f"Managed Agents on shared workspace ({len(agents)}):"]
++                    for a in agents:
++                        lines.append(
++                            f"  - {a.agent_id} | {a.name} ({a.role}) [{a.status}] mode={a.mode} rounds={a.rounds_used}"
++                        )
++                    self._append_notice("\n".join(lines), level="info")
++            elif sub == "spawn":
++                rest = cmd_line.split(None, 2)[2] if len(parts) >= 3 else ""
++                segs = [s.strip() for s in rest.split("|")]
++                if len(segs) < 2:
++                    self._append_notice(
++                        "[error] Usage: /agent spawn <name> | <role> | <task> (or <name> | <task>)",
++                        level="error",
++                    )
++                    return
++                name_s = segs[0]
++                role_s = segs[1] if len(segs) >= 3 else "Workspace Worker"
++                task_s = segs[2] if len(segs) >= 3 else segs[1]
++                try:
++                    provider = self._create_llm_provider()
++                except Exception:
++                    provider = None
++                try:
++                    rec = await orch.spawn_agent(
++                        name=name_s,
++                        role=role_s,
++                        task=task_s,
++                        provider=provider,
++                        approval_policy=lambda: self.settings.approval_policy,
++                        approval_callback=self._request_tool_approval,
++                        wait=False,
++                    )
++                    self._append_notice(
++                        f"[team] Spawned '{sanitize_terminal_text(rec.name)}' ({rec.agent_id}) on shared workspace.",
++                        level="success",
++                    )
++                    self._refresh_status_bar()
++                except Exception as exc:
++                    self._append_notice(f"[team] Failed to spawn agent: {sanitize_terminal_text(str(exc))}", level="error")
++            elif sub == "stop":
++                target = parts[2] if len(parts) >= 3 else "all"
++                if target.lower() == "all":
++                    cnt = orch.stop_all()
++                    self._append_notice(f"[team] Stopped {cnt} running agent(s).", level="warning")
++                else:
++                    ok = orch.stop_agent(target)
++                    self._append_notice(
++                        f"[team] {'Stopped' if ok else 'Could not stop'} agent '{sanitize_terminal_text(target)}'.",
++                        level="warning" if ok else "info",
++                    )
++                self._refresh_status_bar()
++            elif sub == "purge":
++                cnt = orch.purge_finished()
++                rep = self.memory_manager.unload_unused(
++                    mode_manager=self.mode_manager, messages=self.mode_manager.conversation
++                )
++                self._append_notice(
++                    f"[team] Purged {cnt} finished agent(s) (RAM {rep.rss_mb:.1f}MB).",
++                    level="success",
++                )
++                self._refresh_status_bar()
++            elif sub == "broadcast" and len(parts) >= 3:
++                msg = cmd_line.split(None, 2)[2].strip()
++                ids = orch.broadcast_directive(msg)
++                self._append_notice(f"[team] Broadcast directive to {len(ids)} agent(s).", level="info")
++            else:
++                self._append_notice(
++                    "[error] Usage: /agent [list | spawn <name> | <role> | <task> | stop <id|all> | broadcast <msg> | purge]",
++                    level="error",
++                )
+         elif cmd == "/context":
+             if len(parts) < 2:
+                 self._prompt_unknown_context_window()
+diff --git a/src/em_harness/tui/bidi.py b/src/em_harness/tui/bidi.py
+new file mode 100644
+index 0000000..b85ed51
+--- /dev/null
++++ b/src/em_harness/tui/bidi.py
+@@ -0,0 +1,564 @@
++"""Pure-Python RTL/BiDi and Arabic/Persian contextual shaping for EM Harness TUI.
++
++Design goals:
++  - 100% Python standard library (zero external dependencies; preserves standalone binary).
++  - Full Persian & Arabic contextual letter shaping (Isolated, Final, Initial, Medial)
++    including Persian-specific letters (پ چ ژ گ ک ی ه ۀ), Lam-Alef ligatures (لا لأ لإ لآ),
++    transparent diacritics/harakat, and ZWNJ (U+200C half-space) / ZWJ (U+200D).
++  - UAX #9 compatible visual BiDi reordering for mixed Persian/Arabic + English + numbers,
++    keeping Latin words, identifiers, URLs, and digits (both ASCII 0-9 and Persian ۰-۹)
++    left-to-right while reversing RTL runs and mirroring paired brackets.
++  - Markdown-aware formatter that preserves fenced code blocks, inline code spans, and
++    Markdown syntax tokens without corrupting code or raw logical text used for Copy/LLM.
++  - Bounded LRU caches with explicit ``clear_bidi_caches()`` hook for memory unloading.
++"""
++
++from __future__ import annotations
++
++from functools import lru_cache
++import re
++from typing import Literal
++import unicodedata
++
++TextDirection = Literal["auto", "rtl", "ltr"]
++
++ZWNJ = "\u200c"
++ZWJ = "\u200d"
++LRM = "\u200e"
++RLM = "\u200f"
++
++# Arabic / Persian letter contextual forms:
++# codepoint -> (isolated, final, initial, medial)
++# None means that form does not exist (e.g. right-joining-only letters have no initial/medial).
++_ARABIC_SHAPES: dict[str, tuple[str, str | None, str | None, str | None]] = {
++    "\u0621": ("\ufe80", None, None, None),  # HAMZA
++    "\u0622": ("\ufe81", "\ufe82", None, None),  # ALEF WITH MADDA ABOVE
++    "\u0623": ("\ufe83", "\ufe84", None, None),  # ALEF WITH HAMZA ABOVE
++    "\u0624": ("\ufe85", "\ufe86", None, None),  # WAW WITH HAMZA ABOVE
++    "\u0625": ("\ufe87", "\ufe88", None, None),  # ALEF WITH HAMZA BELOW
++    "\u0626": ("\ufe89", "\ufe8a", "\ufe8b", "\ufe8c"),  # YEH WITH HAMZA ABOVE
++    "\u0627": ("\ufe8d", "\ufe8e", None, None),  # ALEF
++    "\u0628": ("\ufe8f", "\ufe90", "\ufe91", "\ufe92"),  # BEH
++    "\u0629": ("\ufe93", "\ufe94", None, None),  # TEH MARBUTA
++    "\u062a": ("\ufe95", "\ufe96", "\ufe97", "\ufe98"),  # TEH
++    "\u062b": ("\ufe99", "\ufe9a", "\ufe9b", "\ufe9c"),  # THEH
++    "\u062c": ("\ufe9d", "\ufe9e", "\ufe9f", "\ufea0"),  # JEEM
++    "\u062d": ("\ufea1", "\ufea2", "\ufea3", "\ufea4"),  # HAH
++    "\u062e": ("\ufea5", "\ufea6", "\ufea7", "\ufea8"),  # KHAH
++    "\u062f": ("\ufea9", "\ufeaa", None, None),  # DAL
++    "\u0630": ("\ufeab", "\ufeac", None, None),  # THAL
++    "\u0631": ("\ufead", "\ufeae", None, None),  # REH
++    "\u0632": ("\ufeaf", "\ufeb0", None, None),  # ZAIN
++    "\u0633": ("\ufeb1", "\ufeb2", "\ufeb3", "\ufeb4"),  # SEEN
++    "\u0634": ("\ufeb5", "\ufeb6", "\ufeb7", "\ufeb8"),  # SHEEN
++    "\u0635": ("\ufeb9", "\ufeba", "\ufebb", "\ufebc"),  # SAD
++    "\u0636": ("\ufebd", "\ufebe", "\ufebf", "\ufec0"),  # DAD
++    "\u0637": ("\ufec1", "\ufec2", "\ufec3", "\ufec4"),  # TAH
++    "\u0638": ("\ufec5", "\ufec6", "\ufec7", "\ufec8"),  # ZAH
++    "\u0639": ("\ufec9", "\ufeca", "\ufecb", "\ufecc"),  # AIN
++    "\u063a": ("\ufecd", "\ufece", "\ufecf", "\ufed0"),  # GHAIN
++    "\u0640": ("\u0640", "\u0640", "\u0640", "\u0640"),  # TATWEEL (kashida)
++    "\u0641": ("\ufed1", "\ufed2", "\ufed3", "\ufed4"),  # FEH
++    "\u0642": ("\ufed5", "\ufed6", "\ufed7", "\ufed8"),  # QAF
++    "\u0643": ("\ufed9", "\ufeda", "\ufedb", "\ufedc"),  # ARABIC KAF
++    "\u0644": ("\ufedd", "\ufede", "\ufedf", "\ufee0"),  # LAM
++    "\u0645": ("\ufee1", "\ufee2", "\ufee3", "\ufee4"),  # MEEM
++    "\u0646": ("\ufee5", "\ufee6", "\ufee7", "\ufee8"),  # NOON
++    "\u0647": ("\ufee9", "\ufeea", "\ufeeb", "\ufeec"),  # HEH
++    "\u0648": ("\ufeed", "\ufeee", None, None),  # WAW
++    "\u0649": ("\ufeef", "\ufef0", None, None),  # ALEF MAKSURA
++    "\u064a": ("\ufef1", "\ufef2", "\ufef3", "\ufef4"),  # ARABIC YEH
++    # Persian & extended Arabic letters (Presentation Forms-A)
++    "\u0671": ("\ufb50", "\ufb51", None, None),  # ALEF WASLA
++    "\u067e": ("\ufb56", "\ufb57", "\ufb58", "\ufb59"),  # PEH (پ)
++    "\u0686": ("\ufb7a", "\ufb7b", "\ufb7c", "\ufb7d"),  # TCHEH (چ)
++    "\u0698": ("\ufb8a", "\ufb8b", None, None),  # JEH (ژ)
++    "\u06a9": ("\ufb8e", "\ufb8f", "\ufb90", "\ufb91"),  # KEHEH / Persian KAF (ک)
++    "\u06af": ("\ufb92", "\ufb93", "\ufb94", "\ufb95"),  # GAF (گ)
++    "\u06c0": ("\ufba4", "\ufba5", None, None),  # HEH WITH YEH ABOVE (ۀ)
++    "\u06c1": ("\ufba6", "\ufba7", "\ufba8", "\ufba9"),  # HEH GOAL
++    "\u06cc": ("\ufbfc", "\ufbfd", "\ufbfe", "\ufbff"),  # FARSI YEH (ی)
++    "\u06d2": ("\ufbae", "\ufbaf", None, None),  # YEH BARREE
++}
++
++# Mandatory Lam + Alef ligatures -> (isolated, final)
++_LAM_ALEF_LIGATURES: dict[str, tuple[str, str]] = {
++    "\u0622": ("\ufef5", "\ufef6"),  # LAM + ALEF MADDA
++    "\u0623": ("\ufef7", "\ufef8"),  # LAM + ALEF HAMZA ABOVE
++    "\u0625": ("\ufef9", "\ufefa"),  # LAM + ALEF HAMZA BELOW
++    "\u0627": ("\ufefb", "\ufefc"),  # LAM + ALEF
++}
++
++# Paired characters mirrored in RTL visual runs (UAX #9 Bidi_Mirrored subset)
++_MIRROR_PAIRS: dict[str, str] = {
++    "(": ")",
++    ")": "(",
++    "[": "]",
++    "]": "[",
++    "{": "}",
++    "}": "{",
++    "<": ">",
++    ">": "<",
++    "«": "»",
++    "»": "«",
++    "‹": "›",
++    "›": "‹",
++}
++
++_INLINE_CODE_OR_URL_RE = re.compile(r"(`+[^`]*`+|https?://\S+)")
++_MD_PREFIX_RE = re.compile(r"^(\s*(?:#{1,6}\s+|(?:[-*+]|\d+[.)])\s+|>\s+))(.*)$")
++_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
++
++
++def _is_transparent(ch: str) -> bool:
++    """Return True for Arabic/Persian combining marks (harakat) that do not break joining."""
++    code = ord(ch)
++    if 0x064B <= code <= 0x065F or code == 0x0670 or 0x06D6 <= code <= 0x06ED:
++        return True
++    return unicodedata.category(ch) == "Mn"
++
++
++def _connects_left(ch: str) -> bool:
++    """Return True if ``ch`` can join to the following (leftward in RTL) letter."""
++    if ch == ZWJ:
++        return True
++    forms = _ARABIC_SHAPES.get(ch)
++    return forms is not None and forms[2] is not None
++
++
++def _connects_right(ch: str) -> bool:
++    """Return True if ``ch`` can join to the preceding (rightward in RTL) letter."""
++    if ch == ZWJ:
++        return True
++    forms = _ARABIC_SHAPES.get(ch)
++    return forms is not None and forms[1] is not None
++
++
++def is_rtl_char(ch: str) -> bool:
++    """Return True if ``ch`` has strong RTL directionality (Persian, Arabic, Hebrew, etc.)."""
++    if not ch:
++        return False
++    bid = unicodedata.bidirectional(ch)
++    return bid in ("R", "AL")
++
++
++def contains_rtl(text: str) -> bool:
++    """Return True if ``text`` contains any strong RTL character."""
++    return any(is_rtl_char(ch) for ch in text)
++
++
++def detect_paragraph_direction(text: str) -> Literal["rtl", "ltr"]:
++    """Detect paragraph base direction using UAX #9 P2/P3 (first strong character)."""
++    for ch in text:
++        bid = unicodedata.bidirectional(ch)
++        if bid in ("R", "AL"):
++            return "rtl"
++        if bid == "L":
++            return "ltr"
++    return "ltr"
++
++
++def detect_text_direction(
++    text: str,
++    preference: TextDirection = "auto",
++) -> Literal["rtl", "ltr"]:
++    """Resolve effective direction ('rtl' or 'ltr') given user preference and text content."""
++    if preference == "rtl":
++        return "rtl"
++    if preference == "ltr":
++        return "ltr"
++    # Auto: inspect non-code lines first; if any strong RTL appears before strong LTR, pick RTL.
++    in_fence = False
++    for raw_line in text.splitlines():
++        if _FENCE_RE.match(raw_line):
++            in_fence = not in_fence
++            continue
++        if in_fence:
++            continue
++        stripped = raw_line.strip()
++        if not stripped:
++            continue
++        # Strip inline code before sniffing natural-language direction
++        prose = _INLINE_CODE_OR_URL_RE.sub(" ", stripped)
++        for ch in prose:
++            bid = unicodedata.bidirectional(ch)
++            if bid in ("R", "AL"):
++                return "rtl"
++            if bid == "L":
++                return "ltr"
++    return "ltr"
++
++
++@lru_cache(maxsize=256)
++def shape_arabic_persian(text: str) -> str:
++    """Convert logical Arabic/Persian Unicode letters into contextual presentation glyphs.
++
++    Handles:
++      - Dual-joining and right-joining Arabic & Persian letters (پ چ ژ گ ک ی ه ۀ).
++      - Mandatory Lam-Alef ligatures (لا لأ لإ لآ).
++      - ZWNJ (U+200C) as a clean joining breaker (removed after breaking join so terminals
++        don't render tofu/spaces for Persian half-spaces like 'می‌خواهم').
++      - Transparent combining diacritics without interrupting neighbor joining.
++    """
++    if not text or not any(ch in _ARABIC_SHAPES for ch in text):
++        return text
++
++    chars = list(text)
++    n = len(chars)
++    out: list[str] = []
++
++    def _prev_non_transparent(idx: int) -> str | None:
++        j = idx - 1
++        while j >= 0:
++            c = chars[j]
++            if not _is_transparent(c):
++                return c
++            j -= 1
++        return None
++
++    def _next_non_transparent(idx: int) -> tuple[int, str] | None:
++        j = idx + 1
++        while j < n:
++            c = chars[j]
++            if not _is_transparent(c):
++                return (j, c)
++            j += 1
++        return None
++
++    i = 0
++    while i < n:
++        ch = chars[i]
++        if ch == ZWNJ:
++            # ZWNJ already broke joining between neighbors; omit zero-width glyph in TUI output
++            # so fixed-width terminals do not miscalculate cell width.
++            i += 1
++            continue
++        if ch == ZWJ:
++            i += 1
++            continue
++
++        forms = _ARABIC_SHAPES.get(ch)
++        if forms is None:
++            out.append(ch)
++            i += 1
++            continue
++
++        prev_ch = _prev_non_transparent(i)
++        join_prev = prev_ch is not None and _connects_left(prev_ch) and _connects_right(ch)
++
++        # Check mandatory Lam + Alef ligature
++        if ch == "\u0644":
++            nxt = _next_non_transparent(i)
++            if nxt is not None and nxt[1] in _LAM_ALEF_LIGATURES:
++                lig_iso, lig_fin = _LAM_ALEF_LIGATURES[nxt[1]]
++                out.append(lig_fin if join_prev else lig_iso)
++                # Preserve any transparent marks between Lam and Alef
++                for k in range(i + 1, nxt[0]):
++                    out.append(chars[k])
++                i = nxt[0] + 1
++                continue
++
++        nxt = _next_non_transparent(i)
++        next_ch = nxt[1] if nxt is not None else None
++        join_next = next_ch is not None and _connects_left(ch) and _connects_right(next_ch)
++
++        iso_f, fin_f, ini_f, med_f = forms
++        if join_prev and join_next and med_f is not None:
++            out.append(med_f)
++        elif join_prev and fin_f is not None:
++            out.append(fin_f)
++        elif join_next and ini_f is not None:
++            out.append(ini_f)
++        else:
++            out.append(iso_f)
++        i += 1
++
++    return "".join(out)
++
++
++def _char_bidi_class(ch: str) -> str:
++    """Classify a character into simplified UAX #9 run buckets: R, L, N (digits), or W (neutral/ws)."""
++    if ch in (RLM,):
++        return "R"
++    if ch in (LRM,):
++        return "L"
++    bid = unicodedata.bidirectional(ch)
++    if bid in ("R", "AL"):
++        return "R"
++    if bid == "L":
++        return "L"
++    if bid in ("EN", "AN"):
++        return "N"
++    if bid in ("ES", "ET", "CS"):
++        return "NS"  # numeric separator / terminator (e.g. '.', ':', ',', '-', '/', '+')
++    return "W"
++
++
++@lru_cache(maxsize=256)
++def reorder_bidi_line(
++    line: str,
++    *,
++    base_dir: Literal["auto", "rtl", "ltr"] = "auto",
++    shape_rtl: bool = True,
++) -> str:
++    """Shape and visually reorder a single line of text for terminal display.
++
++    - Preserves pure-LTR lines untouched (fast path, zero overhead).
++    - Supports pure Persian/Arabic, mixed Persian-English, and embedded digits/versions
++      (e.g. 'نسخه 0.3.3 آماده است' or 'استفاده از Docker در اوبونتو').
++    """
++    if not line:
++        return ""
++    if not contains_rtl(line):
++        return line
++
++    resolved_base: Literal["rtl", "ltr"] = (
++        detect_paragraph_direction(line) if base_dir == "auto" else base_dir
++    )
++    working = shape_arabic_persian(line) if shape_rtl else line
++
++    # Step 1: Assign per-character classes
++    classes = [_char_bidi_class(ch) for ch in working]
++    n = len(working)
++
++    # Resolve numeric separators ('.', ':', '-', '/', ',') flanked by digits so '0.3.3' stays one LTR run
++    for i in range(n):
++        if classes[i] == "NS":
++            prev_c = classes[i - 1] if i > 0 else ""
++            next_c = classes[i + 1] if i + 1 < n else ""
++            if prev_c == "N" and next_c == "N":
++                classes[i] = "N"
++            elif prev_c == "L" and next_c in ("L", "N"):
++                classes[i] = "L"
++            else:
++                classes[i] = "W"
++
++    # Step 2: Resolve neutrals ('W') according to surrounding strong directions (UAX #9 N1/N2)
++    base_strong = "R" if resolved_base == "rtl" else "L"
++    effective: list[str] = list(classes)
++
++    def _strong_for_neutral(cls: str) -> str:
++        # In UAX #9 N1, numbers act as R inside RTL context and L inside LTR context unless flanked by L
++        if cls in ("R", "L"):
++            return cls
++        if cls == "N":
++            return "R" if resolved_base == "rtl" else "L"
++        return ""
++
++    i = 0
++    while i < n:
++        if effective[i] != "W":
++            i += 1
++            continue
++        start = i
++        while i < n and effective[i] == "W":
++            i += 1
++        end = i
++        left_strong = base_strong
++        for j in range(start - 1, -1, -1):
++            s = _strong_for_neutral(effective[j])
++            if s:
++                left_strong = s
++                break
++        right_strong = base_strong
++        for j in range(end, n):
++            s = _strong_for_neutral(effective[j])
++            if s:
++                right_strong = s
++                break
++        fill = left_strong if left_strong == right_strong else base_strong
++        for j in range(start, end):
++            effective[j] = fill
++
++    # Step 3: Assign embedding levels (UAX #9 I1/I2)
++    #   base LTR (0): L -> 0, R -> 1, N -> 0 (or 2 inside R)
++    #   base RTL (1): R -> 1, L -> 2, N -> 2
++    levels: list[int] = []
++    for idx, cls in enumerate(effective):
++        orig = classes[idx]
++        if resolved_base == "rtl":
++            if orig == "N" or cls == "L":
++                levels.append(2)
++            else:
++                levels.append(1)
++        else:
++            if cls == "R":
++                levels.append(1)
++            else:
++                levels.append(0)
++
++    # Step 4: Mirror paired punctuation at odd (RTL) levels
++    chars = list(working)
++    for idx, lvl in enumerate(levels):
++        if lvl % 2 == 1 and chars[idx] in _MIRROR_PAIRS:
++            chars[idx] = _MIRROR_PAIRS[chars[idx]]
++
++    # Step 5: Reverse contiguous runs from max_level down to 1 (UAX #9 L2)
++    max_level = max(levels) if levels else 0
++    for target_lvl in range(max_level, 0, -1):
++        idx = 0
++        while idx < n:
++            if levels[idx] >= target_lvl:
++                start = idx
++                while idx < n and levels[idx] >= target_lvl:
++                    idx += 1
++                chars[start:idx] = reversed(chars[start:idx])
++                levels[start:idx] = reversed(levels[start:idx])
++            else:
++                idx += 1
++
++    return "".join(chars)
++
++
++def _format_prose_line_preserving_inline_code(
++    line: str,
++    *,
++    base_dir: TextDirection = "auto",
++    shape_rtl: bool = True,
++) -> str:
++    """Format a single Markdown prose line while keeping inline `code` and URLs verbatim."""
++    if not contains_rtl(line):
++        return line
++
++    # Replace inline code spans and URLs with LTR placeholder tokens so their internal
++    # characters are never reshaped, mirrored, or reversed, while still participating
++    # as LTR islands in mixed Persian-English sentences.
++    placeholders: list[tuple[str, str]] = []
++
++    def _stash(match: re.Match[str]) -> str:
++        token = f"EMCODE{len(placeholders)}X"
++        placeholders.append((token, match.group(0)))
++        return token
++
++    protected = _INLINE_CODE_OR_URL_RE.sub(_stash, line)
++    reordered = reorder_bidi_line(protected, base_dir=base_dir, shape_rtl=shape_rtl)
++    for token, original in placeholders:
++        reordered = reordered.replace(token, original)
++    return reordered
++
++
++def prepare_markdown_for_tui(
++    text: str,
++    *,
++    direction: TextDirection = "auto",
++    shape_rtl: bool = True,
++) -> str:
++    """Prepare Markdown prose for RTL/BiDi display in the Textual TUI.
++
++    - Leaves fenced code blocks (``` / ~~~), inline `code`, and URLs completely untouched.
++    - Preserves Markdown structural prefixes (# headings, - / * / 1. list items, > quotes)
++      so Rich Markdown still parses headings, lists, and blockquotes cleanly.
++    - Shapes Arabic/Persian text and applies BiDi visual ordering to natural-language lines.
++    """
++    if not text:
++        return ""
++    if not contains_rtl(text):
++        return text
++
++    out_lines: list[str] = []
++    in_fence = False
++    for raw_line in text.splitlines():
++        if _FENCE_RE.match(raw_line):
++            in_fence = not in_fence
++            out_lines.append(raw_line)
++            continue
++        if in_fence or not contains_rtl(raw_line):
++            out_lines.append(raw_line)
++            continue
++
++        # Handle Markdown table rows cell-by-cell so column pipes stay intact
++        stripped = raw_line.strip()
++        if stripped.startswith("|") and stripped.endswith("|") and raw_line.count("|") >= 2:
++            # Skip table alignment separator row (e.g. | --- | ---: |)
++            if re.fullmatch(r"[\s|:\-]+", stripped):
++                out_lines.append(raw_line)
++                continue
++            cells = raw_line.split("|")
++            shaped_cells = [
++                cells[0],
++                *[
++                    (
++                        " "
++                        + _format_prose_line_preserving_inline_code(
++                            c.strip(), base_dir=direction, shape_rtl=shape_rtl
++                        )
++                        + " "
++                    )
++                    if c.strip()
++                    else c
++                    for c in cells[1:-1]
++                ],
++                cells[-1],
++            ]
++            out_lines.append("|".join(shaped_cells))
++            continue
++
++        m = _MD_PREFIX_RE.match(raw_line)
++        if m:
++            prefix, rest = m.group(1), m.group(2)
++            out_lines.append(
++                prefix
++                + _format_prose_line_preserving_inline_code(
++                    rest, base_dir=direction, shape_rtl=shape_rtl
++                )
++            )
++        else:
++            out_lines.append(
++                _format_prose_line_preserving_inline_code(
++                    raw_line, base_dir=direction, shape_rtl=shape_rtl
++                )
++            )
++
++    result = "\n".join(out_lines)
++    if text.endswith("\n"):
++        result += "\n"
++    return result
++
++
++def format_bidi_text(
++    text: str,
++    *,
++    direction: TextDirection = "auto",
++    shape_rtl: bool = True,
++) -> str:
++    """Format plain single-line or multi-line UI labels/notices/titles with RTL/BiDi support."""
++    if not text or not contains_rtl(text):
++        return text
++    lines = text.splitlines()
++    reordered = [
++        reorder_bidi_line(ln, base_dir=direction, shape_rtl=shape_rtl) if contains_rtl(ln) else ln
++        for ln in lines
++    ]
++    out = "\n".join(reordered)
++    if text.endswith("\n"):
++        out += "\n"
++    return out
++
++
++def clear_bidi_caches() -> bool:
++    """Clear bounded BiDi/shaping LRU caches to reclaim memory when idle."""
++    had_entries = (
++        shape_arabic_persian.cache_info().currsize > 0
++        or reorder_bidi_line.cache_info().currsize > 0
++    )
++    shape_arabic_persian.cache_clear()
++    reorder_bidi_line.cache_clear()
++    return had_entries
++
++
++__all__ = [
++    "LRM",
++    "RLM",
++    "TextDirection",
++    "ZWJ",
++    "ZWNJ",
++    "clear_bidi_caches",
++    "contains_rtl",
++    "detect_paragraph_direction",
++    "detect_text_direction",
++    "format_bidi_text",
++    "is_rtl_char",
++    "prepare_markdown_for_tui",
++    "reorder_bidi_line",
++    "shape_arabic_persian",
++]
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index f4189e5..a8a1d9d 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -57,6 +57,7 @@ from em_harness.security.approval import (
+ )
+ from em_harness.security.paths import canonicalize_workspace
+ from em_harness.security.sanitizer import sanitize_terminal_text
++from em_harness.tui.bidi import format_bidi_text
+ from em_harness.security.secrets import SecretNotFoundError, SecretVault
+ from em_harness.security.staging import StagingReview
+ from em_harness.versioning.git_store import CommitRecord
+@@ -780,6 +781,22 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                     yield Input(value=str(self._settings.tool_max_memory_mb), id="set-tool-mem")
+                 yield Static("Max TUI Scrollback Lines (lower = less RAM)", classes="field-label")
+                 yield Input(value=str(self._settings.max_scrollback_lines), id="set-scrollback")
++                yield Static("TUI Text Direction (Persian / Arabic / Mixed RTL-LTR)", classes="field-label")
++                yield Select(
++                    [
++                        ("Auto (detect Persian / Arabic / English)", "auto"),
++                        ("RTL (Right-to-Left)", "rtl"),
++                        ("LTR (Left-to-Right)", "ltr"),
++                    ],
++                    value=self._settings.text_direction,
++                    allow_blank=False,
++                    id="set-text-direction",
++                )
++                yield Checkbox(
++                    "Enable Arabic/Persian contextual RTL shaping (standalone pure-Python)",
++                    value=self._settings.rtl_shaping_enabled,
++                    id="set-rtl-shaping",
++                )
+ 
+             yield Static("", id="settings-error", markup=False)
+             with Horizontal(id="settings-actions"):
+@@ -1298,8 +1315,8 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             except Exception:
+                 start_dir = self._workspace
+ 
+-            def _after_browse(picked: Path | None) -> None:
+-                if picked is None:
++            def _after_browse(picked: Path | dict[str, Any] | None) -> None:
++                if not isinstance(picked, Path):
+                     return
+                 picked_str = str(picked.resolve())
+                 self.query_one("#set-workspace", Input).value = picked_str
+@@ -1330,6 +1347,10 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             tool_timeout = float(self.query_one("#set-tool-timeout", Input).value.strip())
+             tool_mem = int(self.query_one("#set-tool-mem", Input).value.strip())
+             scrollback = int(self.query_one("#set-scrollback", Input).value.strip())
++            text_direction = str(self.query_one("#set-text-direction", Select).value or "auto")
++            if text_direction not in ("auto", "rtl", "ltr"):
++                text_direction = "auto"
++            rtl_shaping_enabled = bool(self.query_one("#set-rtl-shaping", Checkbox).value)
+ 
+             new_windows = dict(self._settings.model_context_windows)
+             active_entry = active_prof.get_model_entry()
+@@ -1348,6 +1369,8 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                         "tool_timeout_seconds": tool_timeout,
+                         "tool_max_memory_mb": tool_mem,
+                         "max_scrollback_lines": scrollback,
++                        "text_direction": text_direction,
++                        "rtl_shaping_enabled": rtl_shaping_enabled,
+                     }
+                 ).model_dump()
+             )
+@@ -2588,12 +2611,24 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
+                     yield Static("No saved chat sessions yet.", markup=False)
+                 for meta in sessions:
+                     active_mark = " *" if meta.session_id == self._active_session_id else ""
++                    ws_badge = (
++                        f" [OCI:{sanitize_terminal_text(meta.workspace_image)}]"
++                        if meta.has_virtual_workspace
++                        else ""
++                    )
++                    shaped_title = format_bidi_text(sanitize_terminal_text(meta.title))
+                     with Horizontal(classes="chat-row"):
+                         yield Button("Open", id=f"open--{meta.session_id}", variant="success")
++                        if meta.has_virtual_workspace:
++                            yield Button(
++                                "Export WS",
++                                id=f"export-ws--{meta.session_id}",
++                                variant="primary",
++                            )
+                         yield Button("Del", id=f"del--{meta.session_id}", variant="error")
+                         yield Static(
+-                            f"  [{sanitize_terminal_text(meta.mode)}] ({meta.message_count} msgs){active_mark} "
+-                            f"{sanitize_terminal_text(meta.title)}  ({meta.updated_at})",
++                            f"  [{sanitize_terminal_text(meta.mode)}]{ws_badge} ({meta.message_count} msgs){active_mark} "
++                            f"{shaped_title}  ({meta.updated_at})",
+                             markup=False,
+                         )
+             yield Static("", id="chats-hint", markup=False)
+@@ -2612,6 +2647,8 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
+             self.dismiss({"action": "new"})
+         elif bid.startswith("open--"):
+             self.dismiss({"action": "open", "session_id": bid[len("open--") :]})
++        elif bid.startswith("export-ws--"):
++            self.dismiss({"action": "export_workspace", "session_id": bid[len("export-ws--") :]})
+         elif bid.startswith("del--"):
+             sid = bid[len("del--") :]
+             if self._pending_delete_id != sid:
+@@ -3320,19 +3357,18 @@ class AttachFileModal(ModalScreen[str | None]):
+ 
+ 
+ 
+-class WorkspacePickerModal(ModalScreen[Path | None]):
+-    """Interactive workspace directory picker with quick locations, live folder browsing, and path suggestions."""
++class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
++    """Interactive workspace picker supporting Host directories AND standalone Virtual Docker/OCI workspaces."""
+ 
+     BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+-
+     DEFAULT_CSS = """
+     WorkspacePickerModal {
+         align: center middle;
+         background: rgba(8, 13, 25, 0.88);
+     }
+     #ws-dialog {
+-        width: 92;
+-        max-width: 94%;
++        width: 94;
++        max-width: 95%;
+         height: 92%;
+         min-height: 16;
+         max-height: 94%;
+@@ -3372,12 +3408,36 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+         margin-bottom: 0;
+     }
+     #ws-dir-list {
+-        height: 8;
++        height: 7;
+         min-height: 4;
+         border: round #1e293b;
+         background: #090e1a;
++        margin-bottom: 1;
++    }
++    #ws-virtual-section {
++        height: auto;
++        border: round #1e3a5f;
++        background: #0b1324;
++        padding: 1;
++        margin-top: 1;
++    }
++    #ws-virtual-title {
++        color: #7dd3fc;
++        text-style: bold;
+         margin-bottom: 0;
+     }
++    #ws-virtual-status {
++        color: #cbd5e1;
++        margin-bottom: 1;
++    }
++    .ws-virtual-row {
++        height: auto;
++        margin-bottom: 1;
++        align-vertical: middle;
++    }
++    .ws-virtual-row Button {
++        margin-right: 1;
++    }
+     #ws-error {
+         color: #fca5a5;
+         height: auto;
+@@ -3393,9 +3453,23 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+     }
+     """
+ 
+-    def __init__(self, current_workspace: Path) -> None:
++    def __init__(
++        self,
++        current_workspace: Path,
++        *,
++        active_oci_image: str | None = None,
++        available_oci_images: list[str] | None = None,
++        can_export_virtual: bool = False,
++        default_export_path: str = "",
++    ) -> None:
+         super().__init__()
+         self._current_workspace = current_workspace.expanduser().resolve()
++        self._active_oci_image = (active_oci_image or "").strip()
++        self._available_oci_images = list(available_oci_images or [])
++        self._can_export_virtual = bool(can_export_virtual or self._active_oci_image)
++        self._default_export_path = default_export_path.strip() or str(
++            self._current_workspace / "em-workspace-export.tar"
++        )
+         self._quick_options = discover_workspace_options(self._current_workspace)
+         self._browsing_dir, self._dir_entries = list_directory_suggestions(
+             str(self._current_workspace),
+@@ -3409,10 +3483,10 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+ 
+     def compose(self) -> ComposeResult:
+         with Vertical(id="ws-dialog"):
+-            yield Static("Select Workspace Directory (${workspace})", id="ws-title", markup=False)
++            yield Static("Select Host or Virtual Workspace (${workspace})", id="ws-title", markup=False)
+             with VerticalScroll(id="ws-body-scroll"):
+                 yield Static(
+-                    "Pick a quick location, click a folder below, or type a path.",
++                    "Host directory: pick a quick location, click a folder below, or type a path.",
+                     id="ws-hint",
+                     markup=False,
+                 )
+@@ -3445,6 +3519,73 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+                 with ListView(id="ws-dir-list"):
+                     for label, _path_str in self._dir_entries:
+                         yield ListItem(Static(label, markup=False))
++
++                with Vertical(id="ws-virtual-section"):
++                    yield Static(
++                        "Virtual Docker / OCI Workspace (Standalone — Zero Docker Daemon Required)",
++                        id="ws-virtual-title",
++                        markup=False,
++                    )
++                    status_line = (
++                        f"Active runtime: Virtual OCI ({sanitize_terminal_text(self._active_oci_image)})"
++                        if self._active_oci_image
++                        else "Active runtime: Host directory (create or import a virtual workspace below)"
++                    )
++                    yield Static(status_line, id="ws-virtual-status", markup=False)
++                    with Horizontal(classes="ws-virtual-row"):
++                        yield Button(
++                            "Create Empty Ubuntu Workspace",
++                            id="btn-ws-create-ubuntu",
++                            variant="primary",
++                        )
++                        if self._active_oci_image:
++                            yield Button(
++                                "Use Host Directory",
++                                id="btn-ws-host-mode",
++                                variant="default",
++                            )
++                    if self._available_oci_images:
++                        img_opts = [(img, img) for img in self._available_oci_images]
++                        yield Select(
++                            img_opts,
++                            allow_blank=True,
++                            prompt="Select an existing local OCI image...",
++                            id="ws-oci-image-select",
++                        )
++                        with Horizontal(classes="ws-virtual-row"):
++                            yield Button("Attach Selected Image", id="btn-ws-use-image")
++                    yield Static(
++                        "Import your own Docker/OCI image (.tar / .tar.gz from `docker save` or OCI layout):",
++                        markup=False,
++                    )
++                    yield Input(
++                        value="",
++                        placeholder="/path/to/my-image.tar or .tar.gz",
++                        id="ws-import-path",
++                    )
++                    yield Input(
++                        value="",
++                        placeholder="Optional image name:tag (e.g. my-dev:latest)",
++                        id="ws-import-name",
++                    )
++                    with Horizontal(classes="ws-virtual-row"):
++                        yield Button("Import & Use Image", id="btn-ws-import-image", variant="success")
++                    yield Static(
++                        "Export active virtual workspace (Docker-loadable .tar + SHA256SUMS):",
++                        markup=False,
++                    )
++                    yield Input(
++                        value=self._default_export_path,
++                        placeholder="/path/to/exported-workspace.tar",
++                        id="ws-export-path",
++                    )
++                    with Horizontal(classes="ws-virtual-row"):
++                        yield Button(
++                            "Export Virtual Workspace",
++                            id="btn-ws-export-oci",
++                            variant="warning",
++                            disabled=not self._can_export_virtual,
++                        )
+             yield Static("", id="ws-error", markup=False)
+             with Horizontal(id="ws-actions"):
+                 yield Button("Cancel", id="btn-ws-cancel")
+@@ -3561,3 +3702,252 @@ class WorkspacePickerModal(ModalScreen[Path | None]):
+         elif bid == "btn-ws-cwd":
+             self._last_quick_value = None
+             await self._set_input_path(str(Path.cwd().resolve()))
++        elif bid == "btn-ws-create-ubuntu":
++            self.dismiss({"action": "create_ubuntu"})
++        elif bid == "btn-ws-host-mode":
++            raw = self.query_one("#ws-path-input", Input).value.strip()
++            try:
++                canon = canonicalize_workspace(raw) if raw else self._current_workspace
++            except Exception:
++                canon = self._current_workspace
++            self.dismiss({"action": "use_host", "workspace": str(canon)})
++        elif bid == "btn-ws-use-image":
++            try:
++                sel = self.query_one("#ws-oci-image-select", Select)
++                if _is_blank_select_value(sel.value):
++                    self.query_one("#ws-error", Static).update("Select a local OCI image first.")
++                    return
++                self.dismiss({"action": "use_image", "image_ref": str(sel.value)})
++            except NoMatches:
++                self.query_one("#ws-error", Static).update("No local OCI images available yet.")
++        elif bid == "btn-ws-import-image":
++            tar_raw = self.query_one("#ws-import-path", Input).value.strip()
++            img_name = self.query_one("#ws-import-name", Input).value.strip()
++            if not tar_raw:
++                self.query_one("#ws-error", Static).update(
++                    "Enter the path to a Docker/OCI .tar or .tar.gz image archive to import."
++                )
++                return
++            tar_path = Path(tar_raw).expanduser()
++            if not tar_path.is_file():
++                self.query_one("#ws-error", Static).update(
++                    f"Image archive not found: {sanitize_terminal_text(str(tar_path))}"
++                )
++                return
++            self.dismiss(
++                {
++                    "action": "import_image",
++                    "tar_path": str(tar_path.resolve()),
++                    "image_name": img_name,
++                }
++            )
++        elif bid == "btn-ws-export-oci":
++            if not self._can_export_virtual:
++                self.query_one("#ws-error", Static).update(
++                    "No virtual workspace is active for this chat."
++                )
++                return
++            out_raw = self.query_one("#ws-export-path", Input).value.strip()
++            if not out_raw:
++                self.query_one("#ws-error", Static).update("Enter an output .tar path to export to.")
++                return
++            self.dismiss({"action": "export_workspace", "output_path": out_raw})
++
++
++class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
++    """Boss / Manager control modal for orchestrating multiple agents on the same workspace."""
++
++    BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
++    DEFAULT_CSS = """
++    TeamManagerModal {
++        align: center middle;
++        background: rgba(8, 13, 25, 0.88);
++    }
++    #tm-dialog {
++        width: 96;
++        max-width: 96%;
++        height: 92%;
++        min-height: 16;
++        max-height: 94%;
++        background: #0f172a;
++        border: heavy #38bdf8;
++        padding: 1 2;
++    }
++    #tm-title {
++        color: #f8fafc;
++        text-style: bold;
++    }
++    #tm-subtitle {
++        color: #7dd3fc;
++        margin-bottom: 1;
++    }
++    #tm-body-scroll {
++        height: 1fr;
++        min-height: 6;
++    }
++    .tm-agent-row {
++        height: auto;
++        border: round #1e293b;
++        background: #0b1324;
++        padding: 0 1;
++        margin-bottom: 1;
++    }
++    .tm-agent-actions {
++        height: auto;
++        margin-top: 0;
++    }
++    .tm-agent-actions Button {
++        margin-right: 1;
++    }
++    .tm-section-title {
++        color: #fde68a;
++        text-style: bold;
++        margin-top: 1;
++    }
++    #tm-error {
++        color: #fca5a5;
++        height: auto;
++    }
++    #tm-actions {
++        height: auto;
++        margin-top: 1;
++        align-horizontal: right;
++    }
++    #tm-actions Button {
++        margin-left: 1;
++    }
++    """
++
++    def __init__(
++        self,
++        *,
++        workspace_label: str,
++        agents: list[dict[str, Any]],
++        active_mode: str,
++    ) -> None:
++        super().__init__()
++        self._workspace_label = sanitize_terminal_text(workspace_label)
++        self._agents = list(agents)
++        self._active_mode = active_mode
++
++    def compose(self) -> ComposeResult:
++        with Vertical(id="tm-dialog"):
++            yield Static("BOSS / MANAGER — MULTI-AGENT WORKSPACE CONTROL", id="tm-title", markup=False)
++            yield Static(
++                f"Shared Workspace: {self._workspace_label} | Mode: {self._active_mode} | Agents: {len(self._agents)}",
++                id="tm-subtitle",
++                markup=False,
++            )
++            with VerticalScroll(id="tm-body-scroll"):
++                yield Static("Active & Managed Agents (Shared Workspace)", classes="tm-section-title", markup=False)
++                if not self._agents:
++                    yield Static(
++                        "No worker agents spawned yet. Create one below or switch to 'manager' mode.",
++                        markup=False,
++                    )
++                for ag in self._agents:
++                    aid = str(ag.get("agent_id", ""))
++                    name = sanitize_terminal_text(str(ag.get("name", aid)))
++                    role = sanitize_terminal_text(str(ag.get("role", "")))
++                    mode = sanitize_terminal_text(str(ag.get("mode", "agent")))
++                    status = sanitize_terminal_text(str(ag.get("status", "idle")))
++                    rounds = int(ag.get("rounds_used", 0) or 0)
++                    touched = ag.get("touched_files") or []
++                    touched_str = ", ".join(touched[:4]) + (" ..." if len(touched) > 4 else "")
++                    summary_snip = format_bidi_text(
++                        sanitize_terminal_text(str(ag.get("summary") or ag.get("task") or ""))[:180]
++                    )
++                    with Vertical(classes="tm-agent-row"):
++                        yield Static(
++                            f"[{status.upper()}] {name} ({aid}) | Role: {role} | Mode: {mode} | Rounds: {rounds}",
++                            markup=False,
++                        )
++                        if touched_str:
++                            yield Static(f"  Touched files: {touched_str}", markup=False)
++                        if summary_snip:
++                            yield Static(f"  {summary_snip}", markup=False)
++                        with Horizontal(classes="tm-agent-actions"):
++                            if status == "running":
++                                yield Button("Stop", id=f"tm-stop--{aid}", variant="error")
++                            yield Button("Dismiss (Free RAM)", id=f"tm-dismiss--{aid}")
++
++                yield Static("Spawn New Worker Agent on Same Workspace", classes="tm-section-title", markup=False)
++                yield Input(value="", placeholder="Agent Name (e.g. Backend-Coder)", id="tm-new-name")
++                yield Input(value="", placeholder="Role (e.g. Implement API & unit tests)", id="tm-new-role")
++                yield Select(
++                    [
++                        ("agent (full coding & shell tools)", "agent"),
++                        ("explorer (read-only codebase search)", "explorer"),
++                        ("documents (DOCX/PPTX/XLSX/PDF/OCR)", "documents"),
++                    ],
++                    value="agent",
++                    allow_blank=False,
++                    id="tm-new-mode",
++                )
++                yield Input(value="", placeholder="Concrete task for this worker agent...", id="tm-new-task")
++                yield Button("Spawn Agent", id="btn-tm-spawn", variant="success")
++
++                yield Static("Send Boss Directive / Broadcast", classes="tm-section-title", markup=False)
++                yield Input(value="", placeholder="Target agent ID or name (blank for Broadcast All)", id="tm-dir-agent")
++                yield Input(value="", placeholder="Boss directive or follow-up instruction...", id="tm-dir-text")
++                with Horizontal(classes="tm-agent-actions"):
++                    yield Button("Send Directive", id="btn-tm-direct", variant="primary")
++                    yield Button("Broadcast All", id="btn-tm-broadcast")
++            yield Static("", id="tm-error", markup=False)
++            with Horizontal(id="tm-actions"):
++                if self._active_mode != "manager":
++                    yield Button("Enter Manager Mode", id="btn-tm-mode", variant="primary")
++                yield Button("Stop All", id="btn-tm-stop-all", variant="error")
++                yield Button("Purge Finished", id="btn-tm-purge")
++                yield Button("Close", id="btn-tm-close")
++
++    def action_cancel(self) -> None:
++        self.dismiss(None)
++
++    def on_button_pressed(self, event: Button.Pressed) -> None:
++        bid = event.button.id or ""
++        if bid == "btn-tm-close":
++            self.dismiss(None)
++        elif bid == "btn-tm-mode":
++            self.dismiss({"action": "switch_manager_mode"})
++        elif bid == "btn-tm-stop-all":
++            self.dismiss({"action": "stop_all"})
++        elif bid == "btn-tm-purge":
++            self.dismiss({"action": "purge_finished"})
++        elif bid.startswith("tm-stop--"):
++            self.dismiss({"action": "stop_agent", "agent_id": bid[len("tm-stop--") :]})
++        elif bid.startswith("tm-dismiss--"):
++            self.dismiss({"action": "dismiss_agent", "agent_id": bid[len("tm-dismiss--") :]})
++        elif bid == "btn-tm-spawn":
++            name = self.query_one("#tm-new-name", Input).value.strip()
++            role = self.query_one("#tm-new-role", Input).value.strip() or "Workspace Worker"
++            mode = str(self.query_one("#tm-new-mode", Select).value or "agent")
++            task = self.query_one("#tm-new-task", Input).value.strip()
++            if not task:
++                self.query_one("#tm-error", Static).update("Enter a task for the worker agent.")
++                return
++            self.dismiss(
++                {
++                    "action": "spawn_agent",
++                    "name": name or f"Agent-{len(self._agents) + 1}",
++                    "role": role,
++                    "mode": mode,
++                    "task": task,
++                }
++            )
++        elif bid == "btn-tm-direct":
++            target = self.query_one("#tm-dir-agent", Input).value.strip()
++            directive = self.query_one("#tm-dir-text", Input).value.strip()
++            if not directive:
++                self.query_one("#tm-error", Static).update("Enter a directive message first.")
++                return
++            if not target:
++                self.dismiss({"action": "broadcast", "message": directive})
++            else:
++                self.dismiss({"action": "assign_task", "agent_id": target, "task": directive})
++        elif bid == "btn-tm-broadcast":
++            directive = self.query_one("#tm-dir-text", Input).value.strip()
++            if not directive:
++                self.query_one("#tm-error", Static).update("Enter a directive message to broadcast.")
++                return
++            self.dismiss({"action": "broadcast", "message": directive})
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index 41572a7..49a0077 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -20,6 +20,12 @@ from textual.message import Message as TextualMessage
+ from textual.widgets import Button, Input, Static, TextArea
+ 
+ from em_harness.security.sanitizer import sanitize_terminal_text
++from em_harness.tui.bidi import (
++    TextDirection,
++    detect_text_direction,
++    format_bidi_text,
++    prepare_markdown_for_tui,
++)
+ 
+ NoticeLevel = Literal["info", "tool", "success", "warning", "error"]
+ 
+@@ -48,15 +54,23 @@ def build_markdown_renderable(
+     *,
+     placeholder: str = "",
+     code_theme: str = "monokai",
++    text_direction: TextDirection = "auto",
++    rtl_shaping: bool = True,
+ ) -> RichMarkdown:
+-    """Sanitize untrusted text and build a safe Rich Markdown renderable.
++    """Sanitize untrusted text and build a safe Rich Markdown renderable with RTL/BiDi support.
+ 
+     Disables terminal OSC-8 hyperlinks (`hyperlinks=False`) to preserve EM Harness's
+     terminal escape isolation policy while rendering headings, lists, tables,
+-    blockquotes, inline code, and syntax-highlighted fenced code blocks.
++    blockquotes, inline code, syntax-highlighted fenced code blocks, and Persian/Arabic
++    or mixed RTL/LTR prose cleanly.
+     """
+     safe = sanitize_terminal_text(text)
+-    rendered_source = safe if safe.strip() else placeholder
++    if safe.strip():
++        rendered_source = prepare_markdown_for_tui(
++            safe, direction=text_direction, shape_rtl=rtl_shaping
++        )
++    else:
++        rendered_source = placeholder
+     return RichMarkdown(rendered_source, code_theme=code_theme, hyperlinks=False)
+ 
+ 
+@@ -331,6 +345,9 @@ class MarkdownMessageBox(Vertical):
+         padding: 0;
+         background: transparent;
+     }
++    MarkdownMessageBox .msg-body.rtl-body {
++        text-align: right;
++    }
+     MarkdownMessageBox .msg-raw-view {
+         height: auto;
+         min-height: 3;
+@@ -373,10 +390,14 @@ class MarkdownMessageBox(Vertical):
+         editable: bool = True,
+         deletable: bool = True,
+         attachments_text: str = "",
++        text_direction: TextDirection = "auto",
++        rtl_shaping: bool = True,
+         **kwargs: Any,
+     ) -> None:
+         super().__init__(**kwargs)
+         self._raw_text = sanitize_terminal_text(initial_text)
++        self._text_direction: TextDirection = text_direction
++        self._rtl_shaping: bool = bool(rtl_shaping)
+         self._base_title = sanitize_terminal_text(title)
+         self._stats_text = sanitize_terminal_text(stats).strip()
+         self._placeholder = placeholder
+@@ -649,12 +670,28 @@ class MarkdownMessageBox(Vertical):
+             self.request_delete()
+             return
+ 
++    @property
++    def effective_direction(self) -> Literal["rtl", "ltr"]:
++        return detect_text_direction(self._raw_text, self._text_direction)
++
++    def set_rtl_options(self, *, text_direction: TextDirection, rtl_shaping: bool) -> None:
++        self._text_direction = text_direction
++        self._rtl_shaping = bool(rtl_shaping)
++        self._render_now()
++
+     def _render_now(self) -> None:
+         self._pending_render = False
+         self._last_render_at = time.monotonic()
+         if self._body_widget is not None and self._body_widget.is_mounted:
++            is_rtl = self.effective_direction == "rtl"
++            self._body_widget.set_class(is_rtl, "rtl-body")
+             self._body_widget.update(
+-                build_markdown_renderable(self._raw_text, placeholder=self._placeholder)
++                build_markdown_renderable(
++                    self._raw_text,
++                    placeholder=self._placeholder,
++                    text_direction=self._text_direction,
++                    rtl_shaping=self._rtl_shaping,
++                )
+             )
+             if self._raw_view is not None and self._raw_view.is_mounted:
+                 try:
+@@ -913,6 +950,9 @@ class SystemNoticeBox(Horizontal):
+         height: auto;
+         background: transparent;
+     }
++    SystemNoticeBox .notice-body.rtl-body {
++        text-align: right;
++    }
+     SystemNoticeBox .notice-copy-btn {
+         height: 1;
+         min-height: 1;
+@@ -938,6 +978,8 @@ class SystemNoticeBox(Horizontal):
+         message: str,
+         *,
+         level: NoticeLevel = "info",
++        text_direction: TextDirection = "auto",
++        rtl_shaping: bool = True,
+         **kwargs: Any,
+     ) -> None:
+         safe = sanitize_terminal_text(message)
+@@ -946,6 +988,8 @@ class SystemNoticeBox(Horizontal):
+         super().__init__(classes=combined_classes, **kwargs)
+         self.notice_text = safe
+         self.notice_level = level
++        self._text_direction: TextDirection = text_direction
++        self._rtl_shaping: bool = bool(rtl_shaping)
+         self._body_widget: Static | None = None
+         self._copy_btn: Button | None = None
+ 
+@@ -954,7 +998,15 @@ class SystemNoticeBox(Horizontal):
+         return self.notice_text
+ 
+     def compose(self) -> ComposeResult:
+-        self._body_widget = Static(self.notice_text, markup=False, classes="notice-body")
++        display_text = format_bidi_text(
++            self.notice_text, direction=self._text_direction, shape_rtl=self._rtl_shaping
++        )
++        body_classes = (
++            "notice-body rtl-body"
++            if detect_text_direction(self.notice_text, self._text_direction) == "rtl"
++            else "notice-body"
++        )
++        self._body_widget = Static(display_text, markup=False, classes=body_classes)
+         self._copy_btn = CompactActionButton(
+             "Copy Notice",
+             classes="notice-copy-btn",
+@@ -1732,6 +1784,11 @@ class PromptTextArea(ClipboardTextArea):
+             **kwargs,
+         )
+ 
++    @property
++    def detected_direction(self) -> Literal["rtl", "ltr"]:
++        """Return detected paragraph direction ('rtl' or 'ltr') for current composer content."""
++        return detect_text_direction(self.text, "auto")
++
+     @property
+     def value(self) -> str:
+         """Backwards-compatible text accessor mirroring Textual Input.value."""
+diff --git a/tests/test_rsi_gates.py b/tests/test_rsi_gates.py
+index 7542f63..fee1759 100644
+--- a/tests/test_rsi_gates.py
++++ b/tests/test_rsi_gates.py
+@@ -36,7 +36,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_five_module_mode_metadata_and_version_zero_new_deps() -> None:
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert 'version = "0.3.1"' in pyproject_text
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 466f4c3..5a9dbf8 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,7 +33,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
+index 29fea96..a27327f 100644
+--- a/tests/test_upgrade_conversation_editing.py
++++ b/tests/test_upgrade_conversation_editing.py
+@@ -278,7 +278,7 @@ def test_release_version_bumped_to_v021() -> None:
+     from em_harness import __version__
+ 
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.1 Highlights" in readme
+diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
+index 7b7ec14..d610c72 100644
+--- a/tests/test_v0110_audit_fixes.py
++++ b/tests/test_v0110_audit_fixes.py
+@@ -71,7 +71,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     repo_root = Path(__file__).resolve().parent.parent
+     assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+index e92f314..292febc 100644
+--- a/tests/test_v0111_ux_models_titles_errors.py
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -51,7 +51,7 @@ from em_harness.tui.widgets import (
+ 
+ 
+ def test_v0111_version_metadata() -> None:
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     repo_root = Path(__file__).resolve().parent.parent
+     assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index 346701d..d8129ff 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,7 +61,7 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+     assert 'version = "0.3.1"' in pyproject_text
+ 
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index 20ceac6..195301f 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,7 +44,7 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index 5084768..2771099 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,7 +194,7 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index 9ed1365..fd20d28 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,7 +78,7 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index cc36c92..d46f3eb 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,7 +98,7 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index 42d1f64..0a6132c 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,7 +215,7 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index 8026b51..3f2935c 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,7 +151,7 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     assert 'version = "0.3.1"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
+ 
+@@ -456,7 +456,7 @@ async def test_compact_button_shows_live_animation_and_phases(tmp_path: Path) ->
+         # While compacting: CompactionActivityBox is animating AND Compact button indicates progress
+         compact_box = list(app.query(CompactionActivityBox))[0]
+         assert compact_box.is_animating is True
+-        assert str(app.query_one("#btn-compact", Button).label) == "Compacting..."
++        assert str(app.query_one("#btn-compact", Button).label) == "Stop Compact"
+         assert "Compacting" in compact_box.notice_text
+ 
+         # Release the compaction provider and wait for compaction to finish cleanly
+diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
+index 1aa5caf..bdf2a9f 100644
+--- a/tests/test_v022_fixes_and_features.py
++++ b/tests/test_v022_fixes_and_features.py
+@@ -49,7 +49,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ def test_release_version_bumped_to_v022() -> None:
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.1"
++    assert __version__ == "0.3.3"
+     assert 'version = "0.3.1"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.2 Highlights" in readme
+diff --git a/tests/test_v033_features.py b/tests/test_v033_features.py
+new file mode 100644
+index 0000000..bf54244
+--- /dev/null
++++ b/tests/test_v033_features.py
+@@ -0,0 +1,418 @@
++"""Verification tests for EM Harness v0.3.3:
++  1. Compact button turns into clickable 'Stop Compact' and cancels compaction safely.
++  2. Virtual workspace creation (empty Ubuntu OCI workspace), custom image import,
++     per-chat virtual workspace binding, and virtual workspace export (Workspace + Chats modals).
++  3. Pure-Python RTL/BiDi & Persian/Arabic shaping + mixed Persian-English TUI rendering.
++  4. Boss / Manager mode (`manager`) & multi-agent orchestration on the SAME workspace.
++  5. Deterministic memory unloading of unused subsystems & standalone zero-new-deps compliance.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import io
++import json
++from pathlib import Path
++import tarfile
++from typing import Any
++
++import pytest
++from textual.widgets import Button, Input
++
++from em_harness import __version__
++from em_harness.history.store import ChatHistoryStore
++from em_harness.llm.base import LLMProvider, LLMResponse, Message, ToolCall
++from em_harness.modes.manager import ModeManager
++from em_harness.runtime.memory import MemoryManager
++from em_harness.runtime.team_manager import WorkspaceAgentOrchestrator, WorkspaceLockTable
++from em_harness.sandbox.oci_store import OCIImageStore
++from em_harness.security.policy import IMMUTABLE_MODES, ImmutabilityError
++from em_harness.security.secrets import SecretVault
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.bidi import (
++    clear_bidi_caches,
++    contains_rtl,
++    detect_text_direction,
++    format_bidi_text,
++    prepare_markdown_for_tui,
++    reorder_bidi_line,
++    shape_arabic_persian,
++)
++from em_harness.tui.modals import ChatHistoryModal, TeamManagerModal, WorkspacePickerModal
++from em_harness.tui.widgets import CompactionActivityBox, UserMessageBox
++from em_harness.versioning.git_store import DulwichConfigStore
++
++
++def _make_docker_save_tar(dest: Path, *, repo_tag: str = "custom-dev:1.0") -> Path:
++    """Create a valid minimal `docker save`-format tar archive purely in Python."""
++    layer_buf = io.BytesIO()
++    with tarfile.open(fileobj=layer_buf, mode="w") as ltar:
++        data = b"hello from custom image\n"
++        info = tarfile.TarInfo("workspace/welcome.txt")
++        info.size = len(data)
++        ltar.addfile(info, io.BytesIO(data))
++    layer_bytes = layer_buf.getvalue()
++
++    cfg_obj = {
++        "architecture": "amd64",
++        "os": "linux",
++        "config": {
++            "Env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
++            "WorkingDir": "/workspace",
++            "User": "ubuntu",
++            "Cmd": ["/bin/sh"],
++        },
++        "rootfs": {"type": "layers", "diff_ids": ["sha256:0000"]},
++    }
++    cfg_bytes = json.dumps(cfg_obj).encode("utf-8")
++    manifest = [{"Config": "config.json", "RepoTags": [repo_tag], "Layers": ["layer1/layer.tar"]}]
++    manifest_bytes = json.dumps(manifest).encode("utf-8")
++
++    with tarfile.open(dest, mode="w") as outer:
++        for name, payload in [
++            ("manifest.json", manifest_bytes),
++            ("config.json", cfg_bytes),
++            ("layer1/layer.tar", layer_bytes),
++        ]:
++            ti = tarfile.TarInfo(name)
++            ti.size = len(payload)
++            outer.addfile(ti, io.BytesIO(payload))
++    return dest
++
++
++async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
++    loop = asyncio.get_running_loop()
++    deadline = loop.time() + timeout
++    while loop.time() < deadline:
++        if predicate():
++            return
++        await pilot.pause(0.05)
++    raise AssertionError("Timed out waiting for condition")
++
++
++def test_v033_version_and_standalone_packaging() -> None:
++    assert __version__ == "0.3.3"
++    assert "manager" in IMMUTABLE_MODES
++
++
++# ---------------------------------------------------------------------------
++# 1. Stop Compaction Button
++# ---------------------------------------------------------------------------
++class _BlockingCompactProvider(LLMProvider):
++    def __init__(self) -> None:
++        super().__init__(base_url="http://localhost", model="gpt-4o", api_key="")
++        self.entered = asyncio.Event()
++        self.release = asyncio.Event()
++
++    def build_request(self, *, system_prompt, messages, tools=None):
++        return ("http://localhost/chat", {}, {})
++
++    def parse_response(self, data):
++        return LLMResponse(content="summary")
++
++    async def complete(self, *, system_prompt, messages, tools=None):
++        self.entered.set()
++        await self.release.wait()
++        return LLMResponse(content="### Compacted Summary\nAll turns summarized.")
++
++
++@pytest.mark.asyncio
++async def test_compact_button_turns_into_stop_compact_and_cancels_cleanly(tmp_path: Path) -> None:
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    home = tmp_path / ".em-harness"
++    provider = _BlockingCompactProvider()
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
++
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++        original_msgs = [
++            Message(role="user", content="Turn 1 user prompt"),
++            Message(role="assistant", content="Turn 1 assistant reply"),
++            Message(role="user", content="Turn 2 user prompt"),
++            Message(role="assistant", content="Turn 2 assistant reply"),
++        ]
++        app.mode_manager.conversation = list(original_msgs)
++
++        # Click Compact -> button becomes clickable red "Stop Compact"
++        await pilot.click("#btn-compact")
++        await _wait_until(lambda: provider.entered.is_set(), pilot, timeout=5.0)
++        await pilot.pause()
++
++        compact_btn = app.query_one("#btn-compact", Button)
++        assert app._compacting is True
++        assert str(compact_btn.label) == "Stop Compact"
++        assert compact_btn.variant == "error"
++        assert compact_btn.disabled is False
++
++        # Click Stop Compact -> cancels compaction and preserves all original messages
++        await pilot.click("#btn-compact")
++        await _wait_until(lambda: not app._compacting, pilot, timeout=5.0)
++        await pilot.pause()
++
++        assert str(compact_btn.label) == "Compact"
++        assert compact_btn.variant == "default"
++        assert len(app.mode_manager.conversation) == len(original_msgs)
++        assert app.mode_manager.conversation[0].content == "Turn 1 user prompt"
++        boxes = list(app.query(CompactionActivityBox))
++        assert boxes and "Stopped by user" in boxes[-1].notice_text
++
++
++# ---------------------------------------------------------------------------
++# 2. Virtual Workspace Creation (Empty Ubuntu / Import Image) & Export
++# ---------------------------------------------------------------------------
++@pytest.mark.asyncio
++async def test_virtual_workspace_create_empty_ubuntu_import_and_export(tmp_path: Path) -> None:
++    ws = tmp_path / "host_ws"
++    ws.mkdir()
++    (ws / "host_only_secret.txt").write_text("should NOT appear in empty ubuntu workspace\n", encoding="utf-8")
++    home = tmp_path / ".em-harness"
++    custom_tar = _make_docker_save_tar(tmp_path / "my-custom.tar", repo_tag="my-custom:1.0")
++
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++
++        # Open Workspace modal -> click Create Empty Ubuntu Workspace
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++        await pilot.click("#btn-ws-create-ubuntu")
++        await pilot.pause()
++
++        assert app.mode_manager.has_virtual_workspace() is True
++        assert app.mode_manager._workspace_image == "ubuntu:24.04"
++        eff_ws = app.mode_manager.effective_workspace()
++        assert eff_ws.is_dir()
++        # Truly empty: host directory files must NOT have leaked into the empty Ubuntu workspace
++        assert not (eff_ws / "host_only_secret.txt").exists()
++
++        # Write a file inside the virtual workspace and verify chat metadata recorded the virtual workspace
++        (eff_ws / "created_in_ubuntu.txt").write_text("hello virtual ubuntu\n", encoding="utf-8")
++        assert app.active_session_id is not None
++        meta = app.history_store.get_session_meta(app.active_session_id)
++        assert meta is not None and meta.has_virtual_workspace is True
++        assert meta.workspace_image == "ubuntu:24.04"
++
++        # Export virtual workspace via Workspace modal
++        export_tar = tmp_path / "exported_ubuntu.tar"
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++        export_btn = app.screen.query_one("#btn-ws-export-oci", Button)
++        assert export_btn.disabled is False
++        app.screen.query_one("#ws-export-path", Input).value = str(export_tar)
++        await pilot.click("#btn-ws-export-oci")
++        await pilot.pause()
++
++        assert export_tar.is_file() and export_tar.stat().st_size > 0
++
++        # ChatHistoryModal also exposes an Export WS button for chats with virtual workspaces
++        await pilot.click("#btn-chats")
++        await pilot.pause()
++        assert isinstance(app.screen, ChatHistoryModal)
++        assert app.screen.query_one(f"#export-ws--{app.active_session_id}", Button) is not None
++        await pilot.click("#close")
++        await pilot.pause()
++
++        # Import user's own Docker/OCI image tarball via /workspace import
++        await app._handle_slash_command(f"/workspace import {custom_tar} my-custom:1.0")
++        await pilot.pause()
++        assert app.mode_manager.has_virtual_workspace() is True
++        assert app.mode_manager._workspace_image == "my-custom:1.0"
++        custom_ws = app.mode_manager.effective_workspace()
++        assert (custom_ws / "welcome.txt").is_file()
++
++
++# ---------------------------------------------------------------------------
++# 3. RTL / BiDi Persian, Arabic & Mixed Persian-English Support
++# ---------------------------------------------------------------------------
++def test_rtl_persian_arabic_and_mixed_shaping_and_memory_cleanup() -> None:
++    persian = "سلام دنیا! من می‌خواهم از Docker نسخه 0.3.3 استفاده کنم."
++    arabic = "مرحبا بالعالم في تطبيق EM Harness 2026"
++    english = "Hello pure English text 123"
++
++    assert contains_rtl(persian) is True
++    assert contains_rtl(arabic) is True
++    assert contains_rtl(english) is False
++    assert detect_text_direction(persian, "auto") == "rtl"
++    assert detect_text_direction(arabic, "auto") == "rtl"
++    assert detect_text_direction(english, "auto") == "ltr"
++    assert detect_text_direction(english, "rtl") == "rtl"
++
++    # Contextual shaping removes ZWNJ after breaking join and forms Lam-Alef ligatures
++    shaped = shape_arabic_persian("می‌خواهم پچ گچ پژ لا")
++    assert "\u200c" not in shaped
++    assert "\ufefb" in shaped or "\ufefc" in shaped
++
++    # Mixed Persian-English keeps English words and version numbers readable LTR
++    reordered = reorder_bidi_line(persian, base_dir="auto", shape_rtl=True)
++    assert "Docker" in reordered
++    assert "0.3.3" in reordered
++
++    # Markdown code blocks & inline code remain completely untouched
++    md_src = "# عنوان فارسی\n\nتوضیح درباره `my_func()` در پایتون:\n\n```python\nmsg = 'سلام'\n```\n"
++    md_out = prepare_markdown_for_tui(md_src, direction="auto", shape_rtl=True)
++    assert md_out.startswith("# ")
++    assert "`my_func()`" in md_out
++    assert "msg = 'سلام'" in md_out
++
++    # Memory unloading frees BiDi shaping caches
++    assert clear_bidi_caches() is True
++    assert clear_bidi_caches() is False
++
++
++@pytest.mark.asyncio
++async def test_tui_rtl_message_alignment_and_logical_copy_preserved(tmp_path: Path) -> None:
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    home = tmp_path / ".em-harness"
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++    async with app.run_test(size=(120, 36)) as pilot:
++        await pilot.pause()
++        raw_fa = "سلام! لطفا فایل `main.py` را بررسی کن."
++        box = app._append_user_box(raw_fa)
++        await pilot.pause()
++        assert isinstance(box, UserMessageBox)
++        assert box.effective_direction == "rtl"
++        # Copyable logical Unicode is NEVER corrupted by presentation glyphs
++        assert box.copyable_text == raw_fa
++        assert box._body_widget is not None and box._body_widget.has_class("rtl-body")
++
++        # /rtl command updates setting and re-renders mounted boxes
++        await app._handle_slash_command("/rtl ltr")
++        await pilot.pause()
++        assert app.settings.text_direction == "ltr"
++        assert box.effective_direction == "ltr"
++
++
++# ---------------------------------------------------------------------------
++# 4. Boss / Manager Mode & Multi-Agent Orchestration on SAME Workspace
++# ---------------------------------------------------------------------------
++class _MultiAgentMockProvider(LLMProvider):
++    def __init__(self) -> None:
++        super().__init__(base_url="http://localhost", model="gpt-4o", api_key="")
++        self.calls = 0
++
++    def build_request(self, *, system_prompt, messages, tools=None):
++        return ("http://localhost/chat", {}, {})
++
++    def parse_response(self, data):
++        return LLMResponse(content="done")
++
++    async def complete(self, *, system_prompt, messages, tools=None):
++        self.calls += 1
++        user_txt = messages[-1].content if messages else ""
++        if "agent_a.txt" in user_txt and self.calls <= 4 and tools:
++            return LLMResponse(
++                content="",
++                tool_calls=[
++                    ToolCall(
++                        id=f"tc_a_{self.calls}",
++                        name="write_file",
++                        arguments={"path": "agent_a.txt", "content": "from agent A\n"},
++                    )
++                ],
++            )
++        if "agent_b.txt" in user_txt and self.calls <= 4 and tools:
++            return LLMResponse(
++                content="",
++                tool_calls=[
++                    ToolCall(
++                        id=f"tc_b_{self.calls}",
++                        name="write_file",
++                        arguments={"path": "agent_b.txt", "content": "from agent B\n"},
++                    )
++                ],
++            )
++        return LLMResponse(content="Worker task completed on shared workspace.")
++
++
++@pytest.mark.asyncio
++async def test_boss_manager_mode_runs_multiple_agents_on_same_workspace_and_frees_memory(
++    tmp_path: Path,
++) -> None:
++    ws = tmp_path / "shared_ws"
++    ws.mkdir()
++    home = tmp_path / ".em-harness"
++    vault = SecretVault(fallback_path=tmp_path / "vault" / "secrets.json", use_keyring=False)
++    git_store = DulwichConfigStore(home)
++    mgr = ModeManager(harness_home=home, workspace=ws, vault=vault, git_store=git_store)
++
++    # Manager mode is immutable and listed in available modes
++    mode_names = [m.name for m in mgr.list_modes()]
++    assert "manager" in mode_names
++    with pytest.raises(ImmutabilityError):
++        mgr.policy.validate_target_mode_name("manager")
++
++    await mgr.switch_mode("manager", user_approved=True)
++    tool_names = {td.name for td in mgr.get_available_tools()}
++    assert "create_team_agent" in tool_names
++    assert "list_team_agents" in tool_names
++    assert "broadcast_directive" in tool_names
++    assert "stop_all_team_agents" in tool_names
++    assert "dismiss_team_agent" in tool_names
++
++    # Spawn two concurrent worker agents running on the exact SAME workspace
++    orch: WorkspaceAgentOrchestrator = mgr.get_team_orchestrator()
++    prov = _MultiAgentMockProvider()
++
++    rec_a, rec_b = await asyncio.gather(
++        orch.spawn_agent(
++            name="AgentA",
++            role="Writer A",
++            task="Create agent_a.txt on the shared workspace",
++            mode="agent",
++            provider=prov,
++            approval_policy="auto_approve",
++            wait=True,
++        ),
++        orch.spawn_agent(
++            name="AgentB",
++            role="Writer B",
++            task="Create agent_b.txt on the shared workspace",
++            mode="agent",
++            provider=prov,
++            approval_policy="auto_approve",
++            wait=True,
++        ),
++    )
++
++    assert rec_a.status == "completed"
++    assert rec_b.status == "completed"
++    assert (ws / "agent_a.txt").read_text(encoding="utf-8") == "from agent A\n"
++    assert (ws / "agent_b.txt").read_text(encoding="utf-8") == "from agent B\n"
++
++    # Broadcast Boss directive & verify lock overlap detection
++    notified = orch.broadcast_directive("Ensure all tests pass before finishing.")
++    assert set(notified) == {rec_a.agent_id, rec_b.agent_id}
++    warn = orch.locks.record_write(rec_b.agent_id, "agent_a.txt")
++    assert warn is not None and "agent_a.txt" in warn
++
++    # Purge finished agents & verify MemoryManager reclaims idle subsystems cleanly
++    purged = orch.purge_finished()
++    assert purged == 2
++    assert orch.total_count == 0
++    # Populate BiDi cache to confirm MemoryManager clears it automatically too
++    format_bidi_text("سلام مدیریت عامل‌ها")
++    mem = MemoryManager()
++    report = mem.unload_unused(mode_manager=mgr, messages=[], force_idle_shutdown=True)
++    assert "bidi_shaping_cache" in report.unloaded_subsystems
++    assert "team_orchestrator" in report.unloaded_subsystems
++
++
++@pytest.mark.asyncio
++async def test_team_manager_modal_opens_from_action_bar(tmp_path: Path) -> None:
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    home = tmp_path / ".em-harness"
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++    async with app.run_test(size=(120, 36)) as pilot:
++        await pilot.pause()
++        await pilot.click("#btn-team")
++        await pilot.pause()
++        assert isinstance(app.screen, TeamManagerModal)
++        await pilot.click("#btn-tm-mode")
++        await pilot.pause()
++        assert app.mode_manager.active_mode.metadata.name == "manager"
