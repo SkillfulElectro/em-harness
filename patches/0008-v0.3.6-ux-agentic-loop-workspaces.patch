@@ -1,0 +1,3424 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 07a80c2..08b9fc6 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.3.5"
++version = "0.3.6"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index 69545f4..47f6bb6 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.3.5"
++__version__ = "0.3.6"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index 79362c9..58ca8f6 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -529,6 +529,109 @@ class ModeManager:
+             new_tag=new_tag,
+         )
+ 
++    def create_named_virtual_workspace(
++        self,
++        *,
++        workspace_id: str,
++        image_ref: str = "ubuntu:24.04",
++        activate: bool = True,
++        mount_mode: str = "isolated",
++        idle_timeout_seconds: float = 30.0,
++        allow_network: bool = False,
++    ) -> tuple[Any | None, Path]:
++        """Create a named virtual workspace from an image (default ubuntu:24.04) and optionally activate it."""
++        import secrets as _secrets
++
++        clean_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", workspace_id.strip()).strip("_")[:48]
++        if not clean_id:
++            clean_id = f"ws-{_secrets.token_hex(3)}"
++        store = self.get_oci_store()
++        target_img = image_ref.strip() or "ubuntu:24.04"
++        meta = store.get_image(target_img)
++        if meta is None:
++            meta, upperdir = store.create_empty_ubuntu_workspace(
++                session_id=clean_id,
++                image_ref=target_img,
++                allow_network=allow_network,
++            )
++        else:
++            upperdir = store.create_workspace_upperdir(
++                meta.full_ref,
++                session_id=clean_id,
++                reuse_existing=False,
++            )
++            ws_rel = (meta.workdir or "/workspace").lstrip("/") or "workspace"
++            (upperdir / ws_rel).mkdir(parents=True, exist_ok=True)
++        runner = None
++        if activate:
++            runner = self.set_workspace_image(
++                meta.full_ref,
++                mount_mode=mount_mode,
++                idle_timeout_seconds=idle_timeout_seconds,
++                allow_network=False,
++                session_id=clean_id,
++                seed_host_workspace=False,
++                reuse_existing_upperdir=True,
++            )
++        return runner, upperdir
++
++    def rename_virtual_workspace(
++        self,
++        image_ref: str,
++        *,
++        old_workspace_id: str,
++        new_workspace_id: str,
++        mount_mode: str = "isolated",
++        idle_timeout_seconds: float = 30.0,
++    ) -> Path:
++        """Rename a persisted virtual workspace and rebind runner if it is currently active."""
++        store = self.get_oci_store()
++        was_active = (
++            self.has_virtual_workspace()
++            and (self._workspace_image or "") == image_ref.strip()
++            and (self._workspace_session_id or "") == old_workspace_id.strip()
++        )
++        if was_active and self._rootfs_runner is not None:
++            self._rootfs_runner.close(delete_upperdir=False)
++            self._rootfs_runner = None
++        new_upper = store.rename_workspace_upperdir(
++            image_ref,
++            old_session_id=old_workspace_id,
++            new_session_id=new_workspace_id,
++        )
++        clean_new = re.sub(r"[^a-zA-Z0-9_-]+", "_", new_workspace_id.strip()).strip("_")[:48]
++        if was_active:
++            self.set_workspace_image(
++                image_ref,
++                mount_mode=mount_mode,
++                idle_timeout_seconds=idle_timeout_seconds,
++                allow_network=False,
++                session_id=clean_new,
++                seed_host_workspace=False,
++                reuse_existing_upperdir=True,
++            )
++        return new_upper
++
++    def delete_virtual_workspace(
++        self,
++        image_ref: str,
++        *,
++        workspace_id: str,
++    ) -> bool:
++        """Delete a virtual workspace from disk (detaching back to host if currently active)."""
++        store = self.get_oci_store()
++        clean_img = image_ref.strip()
++        clean_ws = workspace_id.strip()
++        is_active = (
++            self.has_virtual_workspace()
++            and (self._workspace_image or "") == clean_img
++            and (self._workspace_session_id or "") == clean_ws
++        )
++        if is_active:
++            self.set_workspace_image(None)
++        upper = store.workspace_upperdir_path(clean_img, session_id=clean_ws)
++        return store.delete_workspace_upperdir(upper)
++
+     def get_cta_distiller(self) -> Any:
+         if self._cta_distiller is None:
+             from em_harness.history.trajectory import ContrastiveTrajectoryDistiller
+@@ -2043,6 +2146,7 @@ class ModeManager:
+         on_tool_start: Callable[[ToolCall], None] | None = None,
+         on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
+         on_message_appended: Callable[[Message], None] | None = None,
++        drain_user_messages: Callable[[], list[Message]] | None = None,
+     ) -> AgentTurnResult:
+         """Run a full multi-step LLM + tool-calling loop until completion, stop, or HITL pause."""
+         result = AgentTurnResult(final_text="")
+@@ -2151,6 +2255,14 @@ class ModeManager:
+                 result.final_text = clean_content
+ 
+             if not response.tool_calls:
++                if drain_user_messages is not None:
++                    queued = drain_user_messages()
++                    if queued:
++                        for q_msg in queued:
++                            self.conversation.append(q_msg)
++                            if on_message_appended:
++                                on_message_appended(q_msg)
++                        continue
+                 break
+ 
+             pause_for_hitl = False
+@@ -2319,6 +2431,13 @@ class ModeManager:
+             if pause_for_hitl:
+                 break
+ 
++            if drain_user_messages is not None:
++                queued = drain_user_messages()
++                for q_msg in queued:
++                    self.conversation.append(q_msg)
++                    if on_message_appended:
++                        on_message_appended(q_msg)
++
+         # If customization mode staged files in this turn, prompt review automatically
+         if (
+             self.active_mode.metadata.name == "customization"
+diff --git a/src/em_harness/sandbox/oci_store.py b/src/em_harness/sandbox/oci_store.py
+index 55d260f..2c88647 100644
+--- a/src/em_harness/sandbox/oci_store.py
++++ b/src/em_harness/sandbox/oci_store.py
+@@ -100,6 +100,7 @@ class VirtualWorkspaceRecord:
+     upperdir_path: Path
+     dir_name: str
+     exists_on_disk: bool = True
++    file_count: int = 0
+ 
+ 
+ @dataclass(slots=True)
+@@ -1276,6 +1277,14 @@ class OCIImageStore:
+                     matched_ref = meta.full_ref
+                     matched_id = dname[len(prefix) :] or "active"
+                     break
++            ws_workdir = ws_dir / DEFAULT_UBUNTU_WORKDIR.lstrip("/")
++            fcount = 0
++            if ws_workdir.is_dir():
++                try:
++                    for _r, _dirs, _files in os.walk(ws_workdir, followlinks=False):
++                        fcount += len(_files)
++                except Exception:
++                    fcount = 0
+             records.append(
+                 VirtualWorkspaceRecord(
+                     workspace_id=matched_id,
+@@ -1283,6 +1292,7 @@ class OCIImageStore:
+                     upperdir_path=ws_dir,
+                     dir_name=dname,
+                     exists_on_disk=True,
++                    file_count=fcount,
+                 )
+             )
+         return records
+@@ -1300,6 +1310,140 @@ class OCIImageStore:
+             return True
+         return False
+ 
++    def rename_workspace_upperdir(
++        self,
++        image_ref: str,
++        *,
++        old_session_id: str,
++        new_session_id: str,
++    ) -> Path:
++        """Rename a persisted virtual workspace upperdir to a new workspace ID."""
++        clean_old = old_session_id.strip()
++        clean_new = re.sub(r"[^a-zA-Z0-9_-]+", "_", new_session_id.strip()).strip("_")[:48]
++        if not clean_old or not clean_new:
++            raise OCIImageError("Both old and new virtual workspace IDs are required.")
++        meta = self.get_image(image_ref)
++        resolved_ref = meta.full_ref if meta is not None else image_ref.strip()
++        src = self.workspace_upperdir_path(resolved_ref, session_id=clean_old)
++        dst = self.workspace_upperdir_path(resolved_ref, session_id=clean_new)
++        if not src.is_dir():
++            raise OCIImageError(
++                f"Virtual workspace '{clean_old}' for image '{resolved_ref}' not found on disk."
++            )
++        if src.resolve() == dst.resolve():
++            return dst
++        if dst.exists():
++            raise OCIImageError(f"A virtual workspace named '{clean_new}' already exists.")
++        dst.parent.mkdir(parents=True, exist_ok=True)
++        src.rename(dst)
++        return dst
++
++    def _resolve_workspace_subdir_file(
++        self,
++        image_ref: str,
++        *,
++        session_id: str,
++        rel_path: str = "",
++    ) -> tuple[Path, Path]:
++        """Return (workspace_dir, target_path) inside a virtual workspace upperdir's `/workspace`."""
++        meta = self.get_image(image_ref)
++        resolved_ref = meta.full_ref if meta is not None else image_ref.strip()
++        upper = self.workspace_upperdir_path(resolved_ref, session_id=session_id)
++        if not upper.is_dir():
++            raise OCIImageError(
++                f"Virtual workspace '{session_id}' for '{resolved_ref}' does not exist."
++            )
++        ws_rel = (
++            (meta.workdir if meta is not None else DEFAULT_UBUNTU_WORKDIR).lstrip("/")
++            or "workspace"
++        )
++        ws_root = (upper / ws_rel).resolve()
++        ws_root.mkdir(parents=True, exist_ok=True)
++        clean_rel = rel_path.strip().lstrip("/").replace("\\", "/")
++        if not clean_rel:
++            return ws_root, ws_root
++        candidate = (ws_root / clean_rel).resolve()
++        try:
++            candidate.relative_to(ws_root)
++        except ValueError as exc:
++            raise OCIImageError(f"Refusing path outside virtual workspace: {rel_path!r}") from exc
++        return ws_root, candidate
++
++    def list_workspace_files(
++        self,
++        image_ref: str,
++        *,
++        session_id: str,
++        max_files: int = 200,
++    ) -> list[str]:
++        """List relative file paths stored inside a virtual workspace's `/workspace` directory."""
++        ws_root, _ = self._resolve_workspace_subdir_file(image_ref, session_id=session_id)
++        files: list[str] = []
++        for walk_root, dirnames, filenames in os.walk(ws_root, followlinks=False):
++            dirnames.sort()
++            filenames.sort()
++            wp = Path(walk_root)
++            for fname in filenames:
++                full = wp / fname
++                files.append(full.relative_to(ws_root).as_posix())
++                if len(files) >= max_files:
++                    return files
++        return files
++
++    def read_workspace_file(
++        self,
++        image_ref: str,
++        *,
++        session_id: str,
++        rel_path: str,
++        max_bytes: int = 262_144,
++    ) -> str:
++        """Read UTF-8 text from a file inside a virtual workspace's `/workspace` directory."""
++        _ws_root, target = self._resolve_workspace_subdir_file(
++            image_ref, session_id=session_id, rel_path=rel_path
++        )
++        if not target.is_file():
++            raise OCIImageError(f"File not found in virtual workspace: {rel_path!r}")
++        raw = target.read_bytes()[:max_bytes]
++        return raw.decode("utf-8", errors="replace")
++
++    def write_workspace_file(
++        self,
++        image_ref: str,
++        *,
++        session_id: str,
++        rel_path: str,
++        content: str,
++    ) -> Path:
++        """Create or modify a text file inside a virtual workspace's `/workspace` directory."""
++        ws_root, target = self._resolve_workspace_subdir_file(
++            image_ref, session_id=session_id, rel_path=rel_path
++        )
++        if target == ws_root:
++            raise OCIImageError("File path cannot be empty.")
++        target.parent.mkdir(parents=True, exist_ok=True)
++        target.write_text(content, encoding="utf-8")
++        return target
++
++    def delete_workspace_file(
++        self,
++        image_ref: str,
++        *,
++        session_id: str,
++        rel_path: str,
++    ) -> bool:
++        """Delete a file inside a virtual workspace's `/workspace` directory."""
++        ws_root, target = self._resolve_workspace_subdir_file(
++            image_ref, session_id=session_id, rel_path=rel_path
++        )
++        if target == ws_root or not target.exists():
++            return False
++        if target.is_dir():
++            shutil.rmtree(target)
++            return True
++        target.unlink()
++        return True
++
+     def diff_rootfs(
+         self,
+         image_ref: str,
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index 7633ec6..205b669 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -3,6 +3,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++import json
+ from pathlib import Path
+ import time
+ from typing import Any
+@@ -74,6 +75,7 @@ from em_harness.tui.widgets import (
+     TeamAgentActivityBox,
+     ThinkingMessageBox,
+     ToolActivityBox,
++    ToolExecutionBox,
+     UserMessageBox,
+ )
+ from em_harness.versioning.git_store import DulwichConfigStore
+@@ -198,6 +200,26 @@ class EMHarnessApp(App[None]):
+         background: #1d3557;
+         color: #e0f2fe;
+     }
++    #btn-send-queued {
++        height: 1;
++        min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 10;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        background: #1e3a8a;
++        color: #e0f2fe;
++        display: none;
++    }
++    #btn-send-queued.visible {
++        display: block;
++    }
++    #btn-send-queued:hover {
++        background: #2563eb;
++        color: #ffffff;
++    }
+     #composer-attachments {
+         height: auto;
+         width: 100%;
+@@ -251,7 +273,9 @@ class EMHarnessApp(App[None]):
+     MarkdownMessageBox .msg-copy-btn,
+     MarkdownMessageBox .msg-delete-btn,
+     SystemNoticeBox .notice-copy-btn,
+-    ToolActivityBox .activity-copy-btn {
++    ToolActivityBox .activity-copy-btn,
++    ToolActivityBox .activity-inspect-btn,
++    ToolExecutionBox .tool-inspect-btn {
+         height: 1;
+         min-height: 1;
+         max-height: 1;
+@@ -273,7 +297,9 @@ class EMHarnessApp(App[None]):
+     MarkdownMessageBox .msg-edit-btn:hover,
+     MarkdownMessageBox .msg-copy-btn:hover,
+     SystemNoticeBox .notice-copy-btn:hover,
+-    ToolActivityBox .activity-copy-btn:hover {
++    ToolActivityBox .activity-copy-btn:hover,
++    ToolActivityBox .activity-inspect-btn:hover,
++    ToolExecutionBox .tool-inspect-btn:hover {
+         background: #28354d;
+         color: #f8fafc;
+         border: none;
+@@ -373,6 +399,8 @@ class EMHarnessApp(App[None]):
+         self._last_cache_telemetry: dict[str, Any] | None = None
+         self._last_round_response_box: AssistantResponseBox | None = None
+         self._last_round_thinking_box: ThinkingMessageBox | None = None
++        self._mid_loop_user_messages: list[Message] = []
++        self._rendered_msg_ids: set[str] = set()
+         self._team_agent_boxes: dict[str, TeamAgentActivityBox] = {}
+         self.mode_manager.set_team_status_callback(self._on_team_agent_status_change)
+ 
+@@ -506,6 +534,11 @@ class EMHarnessApp(App[None]):
+                         id="btn-attach",
+                         tooltip="Attach workspace files (images, PDF, DOCX, PPTX, XLSX, code) [Ctrl+O]",
+                     )
++                    yield CompactActionButton(
++                        "Send Msg",
++                        id="btn-send-queued",
++                        tooltip="Send typed message into the running agentic loop",
++                    )
+                 yield Horizontal(id="composer-attachments")
+                 with Horizontal(id="composer-bar"):
+                     yield PromptTextArea(
+@@ -557,6 +590,30 @@ class EMHarnessApp(App[None]):
+             force_scroll=False,
+         )
+ 
++    def _append_tool_notice(
++        self,
++        message: str,
++        *,
++        tool_name: str,
++        arguments: dict[str, Any] | None = None,
++        outcome: dict[str, Any] | None = None,
++        status: str = "completed",
++        level: NoticeLevel = "tool",
++    ) -> None:
++        self._append_chat_widget(
++            ToolExecutionBox(
++                message,
++                tool_name=tool_name,
++                arguments=arguments,
++                outcome=outcome,
++                status=status,
++                level=level,
++                text_direction=self.settings.text_direction,
++                rtl_shaping=self.settings.rtl_shaping_enabled,
++            ),
++            force_scroll=False,
++        )
++
+     @staticmethod
+     def _format_attachments_banner(attachments: list[FileAttachment]) -> str:
+         if not attachments:
+@@ -737,6 +794,8 @@ class EMHarnessApp(App[None]):
+         chat = self._chat_scroll()
+         chat.remove_children()
+         self._team_agent_boxes.clear()
++        self._rendered_msg_ids.clear()
++        self._mid_loop_user_messages.clear()
+         chat.enable_auto_follow(scroll_now=False)
+ 
+     def _sync_thinking_box_visibility(self) -> None:
+@@ -786,6 +845,17 @@ class EMHarnessApp(App[None]):
+         except NoMatches:
+             has_input = bool(self._pending_attachments)
+ 
++        try:
++            send_q_btn = self.query_one("#btn-send-queued", Button)
++            if self._busy:
++                send_q_btn.add_class("visible")
++                send_q_btn.disabled = not has_input
++            else:
++                send_q_btn.remove_class("visible")
++                send_q_btn.disabled = True
++        except NoMatches:
++            pass
++
+         if self._busy:
+             stop_btn.label = "Stop"
+             stop_btn.variant = "error"
+@@ -1332,6 +1402,8 @@ class EMHarnessApp(App[None]):
+             self.action_open_git_history()
+         elif bid == "btn-attach":
+             self.action_attach_file()
++        elif bid == "btn-send-queued":
++            await self._submit_composer_input()
+         elif bid == "btn-unload":
+             self.action_unload_memory()
+ 
+@@ -1595,19 +1667,30 @@ class EMHarnessApp(App[None]):
+                 level="error",
+             )
+ 
+-    def _import_workspace_image(self, tar_path_str: str, *, image_name: str = "") -> None:
+-        """Import a user's Docker/OCI .tar/.tar.gz image and activate a virtual workspace for this chat."""
+-        sid = self._ensure_regular_session() if self.mode_manager.active_mode.metadata.name != "customization" else None
++    def _import_workspace_image(
++        self, tar_path_str: str, *, image_name: str = "", activate: bool = True
++    ) -> None:
++        """Import a user's Docker/OCI .tar/.tar.gz image and optionally activate a virtual workspace."""
++        sid = self._ensure_regular_session() if (activate and self.mode_manager.active_mode.metadata.name != "customization") else None
+         ws_id = sid or f"img-{int(time.time())}"
+         try:
+             meta, runner = self.mode_manager.import_workspace_image(
+                 Path(tar_path_str).expanduser().resolve(),
+                 image_name=image_name.strip() or None,
+-                activate=True,
++                activate=activate,
+                 session_id=ws_id,
+                 idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                 seed_host_workspace=False,
+             )
++            if not activate:
++                store = self.mode_manager.get_oci_store()
++                store.create_workspace_upperdir(meta.full_ref, session_id=ws_id, reuse_existing=True)
++                self._append_notice(
++                    f"[oci] Imported image '{sanitize_terminal_text(meta.full_ref)}' as virtual workspace '{sanitize_terminal_text(ws_id)}'.",
++                    level="success",
++                )
++                self._refresh_status_bar()
++                return
+             self.settings.workspace_backend = "oci"
+             self.settings.workspace_image = meta.full_ref
+             save_settings(self.settings, harness_home=self.harness_home)
+@@ -1628,6 +1711,43 @@ class EMHarnessApp(App[None]):
+                 level="error",
+             )
+ 
++    def _collect_all_virtual_workspaces(self) -> list[dict[str, Any]]:
++        """Collect all persisted virtual workspaces on disk with active status & file counts."""
++        store = self.mode_manager.get_oci_store()
++        active_img = str(getattr(self.mode_manager, "_workspace_image", "") or "").strip()
++        active_ws_id = str(getattr(self.mode_manager, "_workspace_session_id", "") or "").strip()
++        is_active_virtual = self.mode_manager.has_virtual_workspace()
++        items: list[dict[str, Any]] = []
++        seen_keys: set[tuple[str, str]] = set()
++        for rec in store.list_virtual_workspace_records():
++            img = rec.image_ref or "ubuntu:24.04"
++            pair = (img, rec.workspace_id)
++            seen_keys.add(pair)
++            is_act = is_active_virtual and img == active_img and rec.workspace_id == active_ws_id
++            items.append(
++                {
++                    "workspace_id": rec.workspace_id,
++                    "image_ref": img,
++                    "dir_name": rec.dir_name,
++                    "upperdir_path": str(rec.upperdir_path),
++                    "file_count": int(getattr(rec, "file_count", 0) or 0),
++                    "is_active": is_act,
++                }
++            )
++        if is_active_virtual and active_img and active_ws_id and (active_img, active_ws_id) not in seen_keys:
++            items.insert(
++                0,
++                {
++                    "workspace_id": active_ws_id,
++                    "image_ref": active_img,
++                    "dir_name": f"{active_img}_{active_ws_id}",
++                    "upperdir_path": str(self.mode_manager.effective_workspace()),
++                    "file_count": 0,
++                    "is_active": True,
++                },
++            )
++        return items
++
+     def _collect_reusable_virtual_workspaces(self) -> list[dict[str, str]]:
+         """List virtual workspaces from other chats (and unassigned on-disk upperdirs) for reuse."""
+         items: list[dict[str, str]] = []
+@@ -1823,11 +1943,16 @@ class EMHarnessApp(App[None]):
+         *,
+         output_path: str | Path | None = None,
+         session_id: str | None = None,
++        image_ref: str | None = None,
+     ) -> Any | None:
+         """Export the active or specified chat's virtual workspace to a docker-load .tar archive."""
+         target_image: str | None = None
+         target_ws_id: str | None = None
+-        if session_id is not None:
++        if session_id is not None and image_ref is not None:
++            target_image = image_ref
++            target_ws_id = session_id
++            default_name = f"em-workspace-{session_id}.tar"
++        elif session_id is not None:
+             meta = self.history_store.get_session_meta(session_id)
+             if meta is None or not meta.has_virtual_workspace:
+                 self._append_notice(
+@@ -1889,16 +2014,82 @@ class EMHarnessApp(App[None]):
+         )
+ 
+         def _after_pick(picked: Path | dict[str, Any] | None) -> None:
++            if picked is None:
++                if not self.mode_manager.has_virtual_workspace() and self.settings.workspace_backend == "oci":
++                    self.settings.workspace_backend = "host"
++                    save_settings(self.settings, harness_home=self.harness_home)
++                self._sync_active_session_workspace()
++                self._refresh_status_bar()
++                self._restore_composer_focus()
++                return
+             if isinstance(picked, Path):
+                 self._apply_workspace(picked)
+             elif isinstance(picked, dict):
+                 act = picked.get("action")
+                 if act == "create_ubuntu":
+                     self._create_empty_ubuntu_workspace(allow_network=False)
++                elif act == "create_virtual":
++                    ws_name = str(picked.get("workspace_id") or "").strip()
++                    img_ref = str(picked.get("image_ref") or "ubuntu:24.04").strip()
++                    sid = self._ensure_regular_session() if self.mode_manager.active_mode.metadata.name != "customization" else None
++                    target_id = ws_name or sid or f"ws-{int(time.time())}"
++                    try:
++                        runner, upperdir = self.mode_manager.create_named_virtual_workspace(
++                            workspace_id=target_id,
++                            image_ref=img_ref,
++                            activate=True,
++                            mount_mode=self.settings.workspace_mount_mode,
++                            idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
++                            allow_network=False,
++                        )
++                        self.settings.workspace_backend = "oci"
++                        if runner is not None:
++                            self.settings.workspace_image = runner.image_ref
++                        save_settings(self.settings, harness_home=self.harness_home)
++                        self._sync_active_session_workspace()
++                        self._append_notice(
++                            f"[oci] Created & attached virtual workspace '{sanitize_terminal_text(target_id)}' "
++                            f"({sanitize_terminal_text(runner.image_ref if runner else img_ref)}) at {sanitize_terminal_text(str(upperdir))}.",
++                            level="success",
++                        )
++                        self._refresh_status_bar()
++                    except Exception as exc:
++                        self._append_notice(
++                            f"[oci] Failed to create virtual workspace: {sanitize_terminal_text(str(exc))}",
++                            level="error",
++                        )
++                elif act == "attach_virtual":
++                    self._use_virtual_workspace_from_chat(
++                        image_ref=str(picked.get("image_ref") or ""),
++                        workspace_id=str(picked.get("workspace_id") or ""),
++                        clone=False,
++                    )
++                elif act == "export_virtual_target":
++                    self._export_virtual_workspace(
++                        output_path=str(picked.get("output_path") or ""),
++                        session_id=str(picked.get("workspace_id") or ""),
++                        image_ref=str(picked.get("image_ref") or ""),
++                    )
++                elif act == "delete_virtual":
++                    ok = self.mode_manager.delete_virtual_workspace(
++                        str(picked.get("image_ref") or ""),
++                        workspace_id=str(picked.get("workspace_id") or ""),
++                    )
++                    if ok:
++                        if not self.mode_manager.has_virtual_workspace():
++                            self.settings.workspace_backend = "host"
++                            save_settings(self.settings, harness_home=self.harness_home)
++                            self._sync_active_session_workspace()
++                        self._append_notice(
++                            f"[oci] Removed virtual workspace '{sanitize_terminal_text(str(picked.get('workspace_id') or ''))}'.",
++                            level="warning",
++                        )
++                        self._refresh_status_bar()
+                 elif act == "import_image":
+                     self._import_workspace_image(
+                         str(picked.get("tar_path") or ""),
+                         image_name=str(picked.get("image_name") or ""),
++                        activate=bool(picked.get("activate", True)),
+                     )
+                 elif act == "attach_chat_workspace":
+                     self._use_virtual_workspace_from_chat(
+@@ -1939,12 +2130,16 @@ class EMHarnessApp(App[None]):
+ 
+         ws_info = self._workspace_mode_info()
+         chat_workspaces = self._collect_reusable_virtual_workspaces()
++        all_vws = self._collect_all_virtual_workspaces()
+         self.push_screen(
+             WorkspacePickerModal(
+                 self.workspace,
+                 active_oci_image=active_img,
+                 available_oci_images=available_imgs,
+                 available_chat_workspaces=chat_workspaces,
++                virtual_workspaces=all_vws,
++                oci_store=self.mode_manager.get_oci_store(),
++                mode_manager=self.mode_manager,
+                 can_export_virtual=self.mode_manager.has_virtual_workspace(),
+                 default_export_path=default_export,
+                 effective_workspace=Path(ws_info["effective_path"]),
+@@ -2248,6 +2443,47 @@ class EMHarnessApp(App[None]):
+             callback=_after_pick,
+         )
+ 
++    def _open_tool_inspector(
++        self,
++        *,
++        tool_name: str,
++        arguments: dict[str, Any] | None = None,
++        outcome: dict[str, Any] | None = None,
++        status: str = "completed",
++    ) -> None:
++        from em_harness.tui.modals import ToolInspectionModal
++
++        self.push_screen(
++            ToolInspectionModal(
++                tool_name=tool_name,
++                arguments=arguments,
++                outcome=outcome,
++                status=status,
++            )
++        )
++
++    def on_tool_activity_box_inspect_requested(
++        self, event: ToolActivityBox.InspectRequested
++    ) -> None:
++        event.stop()
++        self._open_tool_inspector(
++            tool_name=event.tool_name,
++            arguments=event.arguments,
++            outcome=event.outcome,
++            status=event.status,
++        )
++
++    def on_tool_execution_box_inspect_requested(
++        self, event: ToolExecutionBox.InspectRequested
++    ) -> None:
++        event.stop()
++        self._open_tool_inspector(
++            tool_name=event.tool_name,
++            arguments=event.arguments,
++            outcome=event.outcome,
++            status=event.status,
++        )
++
+     def _rebuild_chat_timeline(self, *, notice: str | None = None, notice_level: NoticeLevel = "info") -> None:
+         """Re-render chat widgets cleanly from self.mode_manager.conversation."""
+         msgs = ensure_message_ids(self.mode_manager.conversation)
+@@ -2307,7 +2543,30 @@ class EMHarnessApp(App[None]):
+             elif msg.role == "tool":
+                 tname = sanitize_terminal_text(msg.tool_name or "tool")
+                 preview = sanitize_terminal_text(msg.content[:140])
+-                self._append_notice(f"[tool:{tname}] {preview}", level="tool")
++                matched_args: dict[str, Any] = {}
++                if msg.tool_call_id:
++                    for prev_msg in reversed(running_msgs[:-1]):
++                        if prev_msg.role == "assistant" and prev_msg.tool_calls:
++                            for tc in prev_msg.tool_calls:
++                                if getattr(tc, "id", "") == msg.tool_call_id:
++                                    matched_args = dict(getattr(tc, "arguments", {}) or {})
++                                    break
++                            if matched_args:
++                                break
++                try:
++                    parsed_out = json.loads(msg.content)
++                    if not isinstance(parsed_out, dict):
++                        parsed_out = {"result": parsed_out}
++                except Exception:
++                    parsed_out = {"raw_output": msg.content}
++                self._append_tool_notice(
++                    f"[tool:{tname}] {preview}",
++                    tool_name=tname,
++                    arguments=matched_args,
++                    outcome=parsed_out,
++                    status="error" if "error" in parsed_out else "completed",
++                    level="error" if "error" in parsed_out else "tool",
++                )
+         self._refresh_context_bar()
+         self._refresh_status_bar()
+ 
+@@ -2903,12 +3162,7 @@ class EMHarnessApp(App[None]):
+         if self._compacting:
+             self._append_notice("[compact] Please wait until compaction finishes.", level="warning")
+             return False
+-        if self._busy:
+-            self._append_notice(
+-                "[busy] Model is still generating. Press Esc or click Stop to cancel first.",
+-                level="warning",
+-            )
+-            return False
++        # Allow user to send messages in the middle of an active agentic loop!
+ 
+         if self._current_context_window() is None:
+             self._append_notice(
+@@ -2931,6 +3185,31 @@ class EMHarnessApp(App[None]):
+             attachments=attached_files,
+         )
+         self.clear_pending_attachments()
++        if self._busy:
++            ctx_used, _, _ = self._current_chat_context()
++            user_stats = build_message_stats(
++                role="user",
++                content=safe_user_text,
++                context_used=ctx_used,
++                context_window=self._current_context_window(),
++            )
++            user_msg.stats = user_stats
++            self._rendered_msg_ids.add(user_msg.id)
++            self._mid_loop_user_messages.append(user_msg)
++            self._append_user_box(
++                safe_user_text,
++                stats=format_message_stats(user_stats),
++                message_id=user_msg.id,
++                message_index=len(self.mode_manager.conversation) + len(self._mid_loop_user_messages) - 1,
++                attachments=attached_files,
++            )
++            self._append_notice(
++                "[queued] Sent message into running agentic loop (will be delivered on next step).",
++                level="info",
++            )
++            self._refresh_context_bar()
++            return True
++
+         self.mode_manager.conversation.append(user_msg)
+         user_idx = len(self.mode_manager.conversation) - 1
+         ctx_used, _, _ = self._current_chat_context()
+@@ -2969,6 +3248,13 @@ class EMHarnessApp(App[None]):
+         self._active_turn_task = asyncio.create_task(self._execute_active_turn())
+         return True
+ 
++    def _drain_mid_loop_user_messages(self) -> list[Message]:
++        if not self._mid_loop_user_messages:
++            return []
++        drained = list(self._mid_loop_user_messages)
++        self._mid_loop_user_messages.clear()
++        return drained
++
+     def _clear_active_tool_exec_box(self) -> None:
+         if self._active_tool_exec_box is not None:
+             try:
+@@ -2990,6 +3276,8 @@ class EMHarnessApp(App[None]):
+         round_stream_content_chars = 0
+         round_stream_tool_chars = 0
+         round_final_stats_text = ""
++        pending_tool_args_queue: dict[str, list[dict[str, Any]]] = {}
++        active_tool_args_by_name: dict[str, dict[str, Any]] = {}
+ 
+         try:
+             if self._mcp_startup_task and not self._mcp_startup_task.done():
+@@ -3039,6 +3327,8 @@ class EMHarnessApp(App[None]):
+                 round_stream_content_chars = 0
+                 round_stream_tool_chars = 0
+                 round_final_stats_text = ""
++                pending_tool_args_queue.clear()
++                active_tool_args_by_name.clear()
+                 round_base_ctx_tokens, _, _ = self._current_chat_context()
+                 self._set_banner_phase("")
+ 
+@@ -3101,6 +3391,22 @@ class EMHarnessApp(App[None]):
+                 content = str(info.get("content", "") or "")
+                 thinking = str(info.get("thinking", "") or "")
+                 tool_calls = info.get("tool_calls") or []
++                for tc in tool_calls:
++                    tc_name = str(getattr(tc, "name", "") or "")
++                    tc_args = dict(getattr(tc, "arguments", {}) or {})
++                    pending_tool_args_queue.setdefault(tc_name, []).append(tc_args)
++                if round_tool_box is not None and tool_calls:
++                    round_tool_box._tool_calls_meta = [
++                        {
++                            "name": str(getattr(tc, "name", "") or ""),
++                            "arguments": dict(getattr(tc, "arguments", {}) or {}),
++                        }
++                        for tc in tool_calls
++                    ]
++                    if len(tool_calls) == 1:
++                        round_tool_box._tool_arguments = dict(
++                            getattr(tool_calls[0], "arguments", {}) or {}
++                        )
+                 tool_chars = sum(
+                     len(getattr(tc, "name", "")) + len(str(getattr(tc, "arguments", "")))
+                     for tc in tool_calls
+@@ -3188,7 +3494,12 @@ class EMHarnessApp(App[None]):
+             def _on_tool_start(call: ToolCall) -> None:
+                 self._clear_active_tool_exec_box()
+                 self._set_banner_phase(f"Running tool: {call.name}")
+-                box = ToolActivityBox(phase="running", tool_name=call.name)
++                call_args = dict(getattr(call, "arguments", {}) or {})
++                active_tool_args_by_name[call.name] = call_args
++                q = pending_tool_args_queue.get(call.name)
++                if q:
++                    q.pop(0)
++                box = ToolActivityBox(phase="running", tool_name=call.name, tool_arguments=call_args)
+                 self._active_tool_exec_box = box
+                 self._append_chat_widget(box, force_scroll=False)
+ 
+@@ -3200,58 +3511,101 @@ class EMHarnessApp(App[None]):
+                 self._clear_active_tool_exec_box()
+                 self._set_banner_phase("")
+                 safe_tool = _safe_text(tool_name)
++                call_args = active_tool_args_by_name.pop(tool_name, None)
++                if call_args is None:
++                    q = pending_tool_args_queue.get(tool_name)
++                    call_args = q.pop(0) if q else {}
+                 if outcome.get("status") == "denied_by_user":
+-                    self._append_notice(
++                    self._append_tool_notice(
+                         f"[tool:{safe_tool} denied] {_safe_text(outcome.get('error', 'Denied by user'))}",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status="denied",
+                         level="warning",
+                     )
+                 elif "error" in outcome:
+-                    self._append_notice(
++                    self._append_tool_notice(
+                         f"[tool:{safe_tool} blocked/error] {_safe_text(outcome['error'])}",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status="error",
+                         level="error",
+                     )
+                 elif tool_name == "shell":
+                     exit_code = outcome.get("exit_code", 0)
+                     cmd_preview = _safe_text(outcome.get("command", ""), 80)
+                     lvl: NoticeLevel = "tool" if exit_code == 0 and not outcome.get("timed_out") else "warning"
+-                    self._append_notice(
++                    self._append_tool_notice(
+                         f"[tool:shell] exit={exit_code} | {cmd_preview}",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status=f"exit={exit_code}",
+                         level=lvl,
+                     )
+                 elif tool_name == "fetch":
+                     status_code = outcome.get("status_code", 200)
+                     conv = _safe_text(outcome.get("converter", "markitdown"))
+                     url_preview = _safe_text(outcome.get("url", ""), 80)
+-                    self._append_notice(
++                    self._append_tool_notice(
+                         f"[tool:fetch] HTTP {status_code} ({conv}) | {url_preview}",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status=f"HTTP {status_code}",
+                         level="tool",
+                     )
+                 elif tool_name == "markitdown":
+                     conv = _safe_text(outcome.get("converter", "markitdown"))
+                     src_preview = _safe_text(outcome.get("source", ""), 80)
+-                    self._append_notice(
++                    self._append_tool_notice(
+                         f"[tool:markitdown] ({conv}) | {src_preview}",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status="completed",
+                         level="tool",
+                     )
+                 elif tool_name == "stage_mode_file":
+-                    self._append_notice(
++                    self._append_tool_notice(
+                         f"[staged] {_safe_text(outcome.get('action', 'write'))}: "
+                         f"modes/{_safe_text(outcome.get('mode_name'))}/{_safe_text(outcome.get('relative_path'))}",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status="staged",
+                         level="tool",
+                     )
+                 elif tool_name == "stage_delete_mode_file":
+-                    self._append_notice(
++                    self._append_tool_notice(
+                         f"[staged delete] modes/{_safe_text(outcome.get('mode_name'))}/{_safe_text(outcome.get('relative_path'))}",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status="staged",
+                         level="tool",
+                     )
+                 elif outcome.get("mcp_server"):
+                     srv_label = _safe_text(outcome.get("mcp_server"))
+-                    self._append_notice(
++                    self._append_tool_notice(
+                         f"[mcp:{srv_label} -> {safe_tool}] completed.",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status="completed",
+                         level="tool",
+                     )
+                 else:
+-                    self._append_notice(f"[tool:{safe_tool}] completed.", level="tool")
++                    self._append_tool_notice(
++                        f"[tool:{safe_tool}] completed.",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status="completed",
++                        level="tool",
++                    )
+ 
+             turn = await self.mode_manager.run_agent_turn(
+                 provider=provider,
+@@ -3267,6 +3621,7 @@ class EMHarnessApp(App[None]):
+                 on_tool_start=_on_tool_start,
+                 on_tool_event=_on_tool_event,
+                 on_message_appended=self._on_turn_message_appended,
++                drain_user_messages=self._drain_mid_loop_user_messages,
+             )
+         except asyncio.CancelledError:
+             partial_thinking = ""
+@@ -3316,6 +3671,9 @@ class EMHarnessApp(App[None]):
+                     round_thinking_box.message_id = partial_msg.id
+                     round_thinking_box.message_index = partial_idx
+                 self._persist_message_if_allowed(partial_msg)
++            for q_msg in self._drain_mid_loop_user_messages():
++                self.mode_manager.conversation.append(q_msg)
++                self._persist_message_if_allowed(q_msg)
+             if self.is_running:
+                 try:
+                     self._append_notice("[stopped] Generation stopped by user.", level="warning")
+@@ -3383,17 +3741,63 @@ class EMHarnessApp(App[None]):
+ 
+         if turn.requested_mode_switch:
+             target, reason = turn.requested_mode_switch
+-            self._prompt_mode_switch(target, reason)
++            self._prompt_mode_switch(target, reason, from_tool_call=True)
+         elif turn.should_open_diff_review:
+             self.action_open_review()
++        elif self._mid_loop_user_messages and not self._busy:
++            leftover = self._drain_mid_loop_user_messages()
++            if leftover:
++                for q_msg in leftover:
++                    self.mode_manager.conversation.append(q_msg)
++                    self._persist_message_if_allowed(q_msg)
++                self._busy = True
++                self._sync_action_buttons()
++                self._set_thinking_banner(True)
++                self._active_turn_task = asyncio.create_task(self._execute_active_turn())
++
++    def _update_pending_mode_switch_tool_result(
++        self, *, approved: bool, active_mode: str, target_mode: str
++    ) -> bool:
++        """Update the trailing `request_mode_switch` tool result in conversation after user decision."""
++        for msg in reversed(self.mode_manager.conversation):
++            if msg.role == "tool" and msg.tool_name == "request_mode_switch":
++                if approved:
++                    payload = {
++                        "status": "approved",
++                        "target_mode": target_mode,
++                        "active_mode": active_mode,
++                        "message": (
++                            f"Mode switch to '{active_mode}' approved and now active. "
++                            f"Proceed with your work using '{active_mode}' mode tools."
++                        ),
++                    }
++                else:
++                    payload = {
++                        "status": "denied_by_user",
++                        "target_mode": target_mode,
++                        "active_mode": self.mode_manager.active_mode.metadata.name,
++                        "message": "User rejected the mode switch request. Continue in the current mode.",
++                    }
++                msg.content = json.dumps(payload, ensure_ascii=False)
++                return True
++        return False
+ 
+-    def _prompt_mode_switch(self, target_mode: str, reason: str) -> None:
++    def _prompt_mode_switch(
++        self, target_mode: str, reason: str, *, from_tool_call: bool = False
++    ) -> None:
+         from em_harness.tui.modals import ModeSwitchModal
+ 
+         will_wipe = target_mode.strip().lower() == "customization"
+ 
+         async def _after_decision(approved: bool | None) -> None:
+             if not approved:
++                if from_tool_call:
++                    self._update_pending_mode_switch_tool_result(
++                        approved=False,
++                        active_mode=self.mode_manager.active_mode.metadata.name,
++                        target_mode=target_mode,
++                    )
++                    self._persist_rewritten_conversation()
+                 self._append_notice(
+                     f"[denied] Mode switch to '{sanitize_terminal_text(target_mode)}' rejected.",
+                     level="warning",
+@@ -3422,6 +3826,20 @@ class EMHarnessApp(App[None]):
+                     mode_manager=self.mode_manager, messages=self.mode_manager.conversation
+                 )
+                 self._refresh_status_bar()
++                if from_tool_call and not will_wipe and not self._busy:
++                    updated = self._update_pending_mode_switch_tool_result(
++                        approved=True,
++                        active_mode=bundle.metadata.name,
++                        target_mode=target_mode,
++                    )
++                    if updated:
++                        self._persist_rewritten_conversation()
++                    self._busy = True
++                    self._sync_action_buttons()
++                    self._set_thinking_banner(
++                        True, phase=f"Working in {bundle.metadata.name} mode"
++                    )
++                    self._active_turn_task = asyncio.create_task(self._execute_active_turn())
+             except Exception as exc:
+                 self._append_notice(self._format_error_notice(exc), level="error")
+ 
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index 0c0ad37..71cae4e 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -3381,7 +3381,7 @@ class AttachFileModal(ModalScreen[str | None]):
+ 
+ 
+ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+-    """Interactive workspace picker supporting Host directories AND standalone Virtual Docker/OCI workspaces."""
++    """Interactive workspace picker supporting Host directories AND Virtual OCI workspaces."""
+ 
+     BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+     DEFAULT_CSS = """
+@@ -3390,8 +3390,8 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         background: rgba(8, 13, 25, 0.88);
+     }
+     #ws-dialog {
+-        width: 96;
+-        max-width: 95%;
++        width: 102;
++        max-width: 96%;
+         height: 94%;
+         min-height: 16;
+         max-height: 96%;
+@@ -3420,6 +3420,38 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         color: #fde68a;
+         border-left: thick #f59e0b;
+     }
++    #ws-top-activation-bar {
++        height: auto;
++        padding: 0 1;
++        margin-bottom: 0;
++        background: #0b1324;
++        border: solid #1e293b;
++        align-vertical: middle;
++    }
++    .ws-top-label {
++        width: auto;
++        color: #cbd5e1;
++        margin-right: 1;
++    }
++    #ws-top-activation-bar Button {
++        margin-right: 2;
++        height: 1;
++        min-height: 1;
++        padding: 0 1;
++    }
++    .ws-section-header {
++        height: auto;
++        align-vertical: middle;
++        margin-bottom: 0;
++    }
++    .ws-section-header Static {
++        width: 1fr;
++    }
++    .ws-section-header Button {
++        height: 1;
++        min-height: 1;
++        padding: 0 1;
++    }
+     #ws-host-section {
+         height: auto;
+         border: round #1e293b;
+@@ -3462,16 +3494,16 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+     #ws-path-input {
+         margin-bottom: 0;
+     }
+-    #ws-browsing-label {
+-        color: #7dd3fc;
+-        margin-bottom: 0;
+-    }
+     #ws-dir-list {
+-        height: 3;
++        height: 5;
+         min-height: 2;
+         border: round #1e293b;
+         background: #090e1a;
+         margin-bottom: 0;
++        display: none;
++    }
++    #ws-dir-list.has-suggestions {
++        display: block;
+     }
+     #ws-virtual-section {
+         height: auto;
+@@ -3489,6 +3521,29 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         color: #cbd5e1;
+         margin-bottom: 0;
+     }
++    #ws-vws-list {
++        height: auto;
++        border: round #1e293b;
++        background: #090f1d;
++        padding: 0 1;
++        margin-bottom: 1;
++    }
++    .ws-vws-row {
++        height: auto;
++        align-vertical: middle;
++        margin-bottom: 0;
++        padding: 0;
++    }
++    .ws-vws-info {
++        width: 1fr;
++        color: #e2e8f0;
++    }
++    .ws-vws-row Button {
++        height: 1;
++        min-height: 1;
++        padding: 0 1;
++        margin-left: 1;
++    }
+     .ws-virtual-row {
+         height: auto;
+         margin-bottom: 0;
+@@ -3533,6 +3588,9 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         active_oci_image: str | None = None,
+         available_oci_images: list[str] | None = None,
+         available_chat_workspaces: list[dict[str, str]] | None = None,
++        virtual_workspaces: list[dict[str, Any]] | None = None,
++        oci_store: Any | None = None,
++        mode_manager: Any | None = None,
+         can_export_virtual: bool = False,
+         default_export_path: str = "",
+         effective_workspace: Path | None = None,
+@@ -3550,6 +3608,11 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         self._workspace_session_id = sanitize_terminal_text(workspace_session_id).strip()
+         self._available_oci_images = list(available_oci_images or [])
+         self._available_chat_workspaces = list(available_chat_workspaces or [])
++        self._oci_store = oci_store
++        self._mode_manager = mode_manager
++        self._virtual_workspaces: list[dict[str, Any]] = list(virtual_workspaces or [])
++        if not self._virtual_workspaces and self._oci_store is not None:
++            self._virtual_workspaces = self._build_vws_items_from_store()
+         self._chat_ws_by_key = {
+             str(item.get("key") or ""): item
+             for item in self._available_chat_workspaces
+@@ -3560,15 +3623,40 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             self._current_workspace / "em-workspace-export.tar"
+         )
+         self._quick_options = discover_workspace_options(self._current_workspace)
+-        self._browsing_dir, self._dir_entries = list_directory_suggestions(
+-            str(self._current_workspace),
+-            self._current_workspace,
+-        )
++        self._browsing_dir = self._current_workspace
++        self._dir_entries: list[tuple[str, str]] = []
+         self._syncing = False
+         self._last_quick_value: str | None = None
+         self._initial_quick_value: str | None = None
+         self._initial_quick_consumed: bool = False
+         self._last_input_value: str = str(self._current_workspace)
++        self._pending_remove_idx: int | None = None
++
++    def _build_vws_items_from_store(self) -> list[dict[str, Any]]:
++        if self._oci_store is None:
++            return []
++        items: list[dict[str, Any]] = []
++        try:
++            recs = self._oci_store.list_virtual_workspace_records()
++        except Exception:
++            recs = []
++        for rec in recs:
++            is_act = (
++                self._is_virtual_active
++                and rec.image_ref == self._active_oci_image
++                and rec.workspace_id == self._workspace_session_id
++            )
++            items.append(
++                {
++                    "workspace_id": rec.workspace_id,
++                    "image_ref": rec.image_ref,
++                    "dir_name": rec.dir_name,
++                    "upperdir_path": str(rec.upperdir_path),
++                    "file_count": int(getattr(rec, "file_count", 0) or 0),
++                    "is_active": is_act,
++                }
++            )
++        return items
+ 
+     def _format_active_banner(self) -> str:
+         if self._is_virtual_active:
+@@ -3587,13 +3675,18 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+ 
+     def _compose_host_section(self, host_section_class: str, host_badge: str) -> ComposeResult:
+         with Vertical(id="ws-host-section", classes=host_section_class):
++            with Horizontal(classes="ws-section-header"):
++                yield Static(
++                    f"ACTUAL MODE — Host Directory  {host_badge}",
++                    id="ws-host-title",
++                    markup=False,
++                )
++                if not self._is_virtual_active:
++                    yield Button("Activated", id="btn-ws-host-state", variant="success", disabled=True)
++                else:
++                    yield Button("Activate", id="btn-ws-activate-host", variant="primary")
+             yield Static(
+-                f"ACTUAL MODE — Host Directory  {host_badge}",
+-                id="ws-host-title",
+-                markup=False,
+-            )
+-            yield Static(
+-                "Pick a quick location, click a folder below, or type a host directory path:",
++                "Pick a quick location or type a directory path (matching folders appear as you type):",
+                 id="ws-hint",
+                 markup=False,
+             )
+@@ -3615,32 +3708,84 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             yield Select(self._quick_options, **quick_kwargs)
+             yield Input(
+                 value=cur_str,
+-                placeholder="Type or paste a directory path (shows matching folders below)",
++                placeholder="Type a host directory path to see matching folders...",
+                 id="ws-path-input",
+             )
+-            yield Static(
+-                _format_browsing_label(self._browsing_dir),
+-                id="ws-browsing-label",
+-                markup=False,
++            yield ListView(id="ws-dir-list")
++
++    def _build_vws_row_widgets(self) -> list[Any]:
++        if not self._virtual_workspaces:
++            return [
++                Static(
++                    "No virtual workspaces created yet. Create or import one below.",
++                    id="ws-vws-empty",
++                    markup=False,
++                )
++            ]
++        rows: list[Any] = []
++        for idx, item in enumerate(self._virtual_workspaces):
++            ws_id = sanitize_terminal_text(str(item.get("workspace_id") or "default"))
++            img_ref = sanitize_terminal_text(str(item.get("image_ref") or "ubuntu:24.04"))
++            fcount = int(item.get("file_count", 0) or 0)
++            is_act = bool(item.get("is_active"))
++            active_tag = " [ACTIVE]" if is_act else ""
++            action_btn = (
++                Button("Activated", id=f"btn-vws-active--{idx}", variant="success", disabled=True)
++                if is_act
++                else Button("Attach", id=f"btn-vws-attach--{idx}", variant="primary")
+             )
+-            with ListView(id="ws-dir-list"):
+-                for label, _path_str in self._dir_entries:
+-                    yield ListItem(Static(label, markup=False))
++            rows.append(
++                Horizontal(
++                    Static(
++                        f"{ws_id} · {img_ref} · {fcount} file(s){active_tag}",
++                        classes="ws-vws-info",
++                        markup=False,
++                    ),
++                    action_btn,
++                    Button("Modify", id=f"btn-vws-modify--{idx}"),
++                    Button("Export", id=f"btn-vws-export--{idx}", variant="warning"),
++                    Button("Remove", id=f"btn-vws-remove--{idx}", variant="error"),
++                    classes="ws-vws-row",
++                )
++            )
++        return rows
+ 
+     def _compose_virtual_section(self, virtual_section_class: str, virtual_badge: str) -> ComposeResult:
+         with Vertical(id="ws-virtual-section", classes=virtual_section_class):
+-            yield Static(
+-                f"VIRTUAL MODE — Docker / OCI Container  {virtual_badge}",
+-                id="ws-virtual-title",
+-                markup=False,
+-            )
++            with Horizontal(classes="ws-section-header"):
++                yield Static(
++                    f"VIRTUAL MODE — Virtual Workspaces (OCI)  {virtual_badge}",
++                    id="ws-virtual-title",
++                    markup=False,
++                )
++                if self._is_virtual_active:
++                    yield Button("Activated", id="btn-ws-virtual-state", variant="success", disabled=True)
++                else:
++                    yield Button("Activate", id="btn-ws-activate-virtual", variant="primary")
+             status_line = (
+                 f"Active virtual workspace: {sanitize_terminal_text(self._active_oci_image)} "
+                 f"({sanitize_terminal_text(str(self._effective_workspace))})"
+                 if self._is_virtual_active
+-                else "Standalone zero-Docker-daemon container sandbox (create or import below to activate)"
++                else "Standalone zero-Docker-daemon container sandboxes (create, modify, import, export, or attach below)"
+             )
+             yield Static(status_line, id="ws-virtual-status", markup=False)
++            yield Static("Virtual Workspaces List:", markup=False)
++            with Vertical(id="ws-vws-list"):
++                yield from self._build_vws_row_widgets()
++            img_choices = list(dict.fromkeys(["ubuntu:24.04", *self._available_oci_images]))
++            with Horizontal(classes="ws-virtual-row"):
++                yield Input(
++                    value="",
++                    placeholder="New workspace name/id (optional)",
++                    id="ws-create-name",
++                )
++                yield Select(
++                    [(img, img) for img in img_choices],
++                    value="ubuntu:24.04",
++                    allow_blank=False,
++                    id="ws-create-image-select",
++                )
++                yield Button("Create", id="btn-ws-create-virtual", variant="primary")
+             with Horizontal(classes="ws-virtual-row"):
+                 yield Button(
+                     "Create Empty Ubuntu Workspace",
+@@ -3708,6 +3853,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                     id="ws-import-name",
+                 )
+                 yield Button("Import & Use Image", id="btn-ws-import-image", variant="success")
++                yield Button("Import to List", id="btn-ws-import-only")
+             yield Static(
+                 "Export active virtual workspace (Docker-loadable .tar + SHA256SUMS):",
+                 markup=False,
+@@ -3729,12 +3875,18 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         banner_class = "ws-mode-virtual" if self._is_virtual_active else "ws-mode-actual"
+         host_section_class = "ws-section-active" if not self._is_virtual_active else ""
+         virtual_section_class = "ws-section-active" if self._is_virtual_active else ""
+-        host_badge = "[CURRENTLY ACTIVE]" if not self._is_virtual_active else "[INACTIVE — click below to switch back]"
++        host_badge = "[CURRENTLY ACTIVE]" if not self._is_virtual_active else "[INACTIVE — click Activate to switch back]"
+         virtual_badge = (
+             f"[CURRENTLY ACTIVE: {sanitize_terminal_text(self._active_oci_image)}]"
+             if self._is_virtual_active
+             else "[INACTIVE]"
+         )
++        host_short = sanitize_terminal_text(self._current_workspace.name or str(self._current_workspace))
++        virt_short = (
++            sanitize_terminal_text(f"{self._active_oci_image} ({self._workspace_session_id or 'active'})")
++            if self._is_virtual_active
++            else "Virtual OCI"
++        )
+         with Vertical(id="ws-dialog"):
+             yield Static("Workspace Mode & Location (Actual Host vs Virtual OCI)", id="ws-title", markup=False)
+             yield Static(
+@@ -3743,6 +3895,17 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                 classes=banner_class,
+                 markup=False,
+             )
++            with Horizontal(id="ws-top-activation-bar"):
++                yield Static(f"Actual: {host_short}", classes="ws-top-label", markup=False)
++                if not self._is_virtual_active:
++                    yield Button("Activated", id="btn-ws-top-actual-state", variant="success", disabled=True)
++                else:
++                    yield Button("Activate", id="btn-ws-top-activate-host", variant="primary")
++                yield Static(f"Virtual: {virt_short}", classes="ws-top-label", markup=False)
++                if self._is_virtual_active:
++                    yield Button("Activated", id="btn-ws-top-virtual-state", variant="success", disabled=True)
++                else:
++                    yield Button("Activate", id="btn-ws-top-activate-virtual", variant="primary")
+             with VerticalScroll(id="ws-body-scroll"):
+                 if self._is_virtual_active:
+                     yield from self._compose_virtual_section(virtual_section_class, virtual_badge)
+@@ -3754,14 +3917,14 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             with Horizontal(id="ws-actions"):
+                 yield Button("Cancel", id="btn-ws-cancel")
+                 yield Button(
+-                    "Use Actual Host Workspace" if self._is_virtual_active else "Select Host Workspace",
++                    "Save",
+                     id="btn-ws-select",
+                     variant="success",
+                 )
+ 
+     def on_mount(self) -> None:
+         focus_targets = (
+-            ("#ws-export-path", "#btn-ws-host-mode", "#ws-path-input")
++            ("#ws-export-path", "#btn-ws-top-activate-host", "#ws-path-input")
+             if self._is_virtual_active
+             else ("#ws-path-input",)
+         )
+@@ -3775,24 +3938,30 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+     def action_cancel(self) -> None:
+         self.dismiss(None)
+ 
+-    async def _refresh_directory_list(self, raw_path: str) -> None:
+-        base_dir, entries = list_directory_suggestions(raw_path, self._current_workspace)
+-        self._browsing_dir = base_dir
+-        self._dir_entries = entries
++    async def _refresh_directory_list(self, raw_path: str, *, show: bool = True) -> None:
++        text = raw_path.strip()
+         try:
+-            self.query_one("#ws-browsing-label", Static).update(
+-                _format_browsing_label(base_dir)
+-            )
+             lv = self.query_one("#ws-dir-list", ListView)
+-            await lv.clear()
+-            if entries:
+-                await lv.extend(
+-                    [ListItem(Static(label, markup=False)) for label, _path_str in entries]
+-                )
+         except NoMatches:
+-            pass
++            return
++        if not show or not text:
++            self._dir_entries = []
++            await lv.clear()
++            lv.remove_class("has-suggestions")
++            return
++        base_dir, entries = list_directory_suggestions(text, self._current_workspace)
++        self._browsing_dir = base_dir
++        self._dir_entries = entries
++        await lv.clear()
++        if entries:
++            await lv.extend(
++                [ListItem(Static(label, markup=False)) for label, _path_str in entries]
++            )
++            lv.add_class("has-suggestions")
++        else:
++            lv.remove_class("has-suggestions")
+ 
+-    async def _set_input_path(self, target_path: str) -> None:
++    async def _set_input_path(self, target_path: str, *, show_suggestions: bool = False) -> None:
+         self._syncing = True
+         self._last_input_value = target_path
+         try:
+@@ -3804,7 +3973,27 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             pass
+         finally:
+             self._syncing = False
+-        await self._refresh_directory_list(target_path)
++        await self._refresh_directory_list(target_path, show=show_suggestions)
++
++    async def _refresh_virtual_workspaces_list(self) -> None:
++        if self._oci_store is not None:
++            self._virtual_workspaces = self._build_vws_items_from_store()
++        self._pending_remove_idx = None
++        try:
++            banner = self.query_one("#ws-active-banner", Static)
++            banner.update(self._format_active_banner())
++            banner.set_class(self._is_virtual_active, "ws-mode-virtual")
++            banner.set_class(not self._is_virtual_active, "ws-mode-actual")
++        except NoMatches:
++            pass
++        try:
++            container = self.query_one("#ws-vws-list", Vertical)
++        except NoMatches:
++            return
++        await container.remove_children()
++        rows = self._build_vws_row_widgets()
++        if rows:
++            await container.mount(*rows)
+ 
+     def _confirm_current_path(self) -> None:
+         raw = self.query_one("#ws-path-input", Input).value.strip()
+@@ -3829,7 +4018,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                 self.query_one("#ws-error", Static).update("")
+             except NoMatches:
+                 pass
+-            await self._refresh_directory_list(event.value)
++            await self._refresh_directory_list(event.value, show=bool(event.value.strip()))
+ 
+     def on_input_submitted(self, event: Any) -> None:
+         if getattr(event, "input", None) is not None and event.input.id == "ws-path-input":
+@@ -3852,14 +4041,49 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         if chosen == self._last_quick_value:
+             return
+         self._last_quick_value = chosen
+-        await self._set_input_path(chosen)
++        await self._set_input_path(chosen, show_suggestions=False)
+ 
+     async def on_list_view_selected(self, event: ListView.Selected) -> None:
+         idx = event.list_view.index
+         if idx is not None and 0 <= idx < len(self._dir_entries):
+             _label, path_str = self._dir_entries[idx]
+             self._last_quick_value = None
+-            await self._set_input_path(path_str)
++            await self._set_input_path(path_str, show_suggestions=False)
++
++    def _activate_host_workspace(self) -> None:
++        raw = self.query_one("#ws-path-input", Input).value.strip()
++        try:
++            canon = canonicalize_workspace(raw) if raw else self._current_workspace
++        except Exception:
++            canon = self._current_workspace
++        self.dismiss({"action": "use_host", "workspace": str(canon)})
++
++    def _activate_virtual_workspace(self) -> None:
++        if self._virtual_workspaces:
++            first = self._virtual_workspaces[0]
++            self.dismiss(
++                {
++                    "action": "attach_virtual",
++                    "image_ref": str(first.get("image_ref") or "ubuntu:24.04"),
++                    "workspace_id": str(first.get("workspace_id") or ""),
++                }
++            )
++            return
++        if self._available_chat_workspaces:
++            chosen = self._available_chat_workspaces[0]
++            self.dismiss(
++                {
++                    "action": "attach_chat_workspace",
++                    "source_session_id": chosen.get("source_session_id", ""),
++                    "image_ref": chosen.get("image_ref", ""),
++                    "workspace_id": chosen.get("workspace_id", ""),
++                }
++            )
++            return
++        if self._available_oci_images:
++            self.dismiss({"action": "use_image", "image_ref": self._available_oci_images[0]})
++            return
++        self.dismiss({"action": "create_ubuntu"})
+ 
+     async def on_button_pressed(self, event: Button.Pressed) -> None:
+         bid = event.button.id or ""
+@@ -3870,22 +4094,129 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         elif bid == "btn-ws-up":
+             self._last_quick_value = None
+             cur = self._browsing_dir
+-            await self._set_input_path(str(cur.parent if cur.parent != cur else cur))
++            await self._set_input_path(str(cur.parent if cur.parent != cur else cur), show_suggestions=False)
+         elif bid == "btn-ws-home":
+             self._last_quick_value = None
+-            await self._set_input_path(str(Path.home().resolve()))
++            await self._set_input_path(str(Path.home().resolve()), show_suggestions=False)
+         elif bid == "btn-ws-cwd":
+             self._last_quick_value = None
+-            await self._set_input_path(str(Path.cwd().resolve()))
++            await self._set_input_path(str(Path.cwd().resolve()), show_suggestions=False)
++        elif bid in {"btn-ws-host-mode", "btn-ws-activate-host", "btn-ws-top-activate-host"}:
++            self._activate_host_workspace()
++        elif bid in {"btn-ws-activate-virtual", "btn-ws-top-activate-virtual"}:
++            self._activate_virtual_workspace()
+         elif bid == "btn-ws-create-ubuntu":
+-            self.dismiss({"action": "create_ubuntu"})
+-        elif bid == "btn-ws-host-mode":
+-            raw = self.query_one("#ws-path-input", Input).value.strip()
++            name_val = ""
+             try:
+-                canon = canonicalize_workspace(raw) if raw else self._current_workspace
+-            except Exception:
+-                canon = self._current_workspace
+-            self.dismiss({"action": "use_host", "workspace": str(canon)})
++                name_val = self.query_one("#ws-create-name", Input).value.strip()
++            except NoMatches:
++                name_val = ""
++            if name_val:
++                self.dismiss({"action": "create_virtual", "workspace_id": name_val, "image_ref": "ubuntu:24.04"})
++            else:
++                self.dismiss({"action": "create_ubuntu"})
++        elif bid == "btn-ws-create-virtual":
++            name_val = self.query_one("#ws-create-name", Input).value.strip()
++            img_sel = self.query_one("#ws-create-image-select", Select)
++            img_val = "ubuntu:24.04" if _is_blank_select_value(img_sel.value) else str(img_sel.value)
++            self.dismiss({"action": "create_virtual", "workspace_id": name_val, "image_ref": img_val})
++        elif bid.startswith("btn-vws-attach--"):
++            idx = int(bid.split("--", 1)[1])
++            if 0 <= idx < len(self._virtual_workspaces):
++                item = self._virtual_workspaces[idx]
++                self.dismiss(
++                    {
++                        "action": "attach_virtual",
++                        "image_ref": str(item.get("image_ref") or "ubuntu:24.04"),
++                        "workspace_id": str(item.get("workspace_id") or ""),
++                    }
++                )
++        elif bid.startswith("btn-vws-export--"):
++            idx = int(bid.split("--", 1)[1])
++            if 0 <= idx < len(self._virtual_workspaces):
++                item = self._virtual_workspaces[idx]
++                out_raw = self.query_one("#ws-export-path", Input).value.strip()
++                if not out_raw:
++                    ws_id = str(item.get("workspace_id") or "workspace")
++                    out_raw = str(self._current_workspace / f"em-workspace-{ws_id}.tar")
++                self.dismiss(
++                    {
++                        "action": "export_virtual_target",
++                        "image_ref": str(item.get("image_ref") or ""),
++                        "workspace_id": str(item.get("workspace_id") or ""),
++                        "output_path": out_raw,
++                    }
++                )
++        elif bid.startswith("btn-vws-remove--"):
++            idx = int(bid.split("--", 1)[1])
++            if 0 <= idx < len(self._virtual_workspaces):
++                item = self._virtual_workspaces[idx]
++                ws_id = str(item.get("workspace_id") or "")
++                img_ref = str(item.get("image_ref") or "")
++                if self._pending_remove_idx != idx:
++                    if self._pending_remove_idx is not None:
++                        try:
++                            self.query_one(f"#btn-vws-remove--{self._pending_remove_idx}", Button).label = "Remove"
++                        except NoMatches:
++                            pass
++                    self._pending_remove_idx = idx
++                    event.button.label = "Confirm"
++                    self.query_one("#ws-error", Static).update(
++                        f"Click 'Confirm' again to permanently remove virtual workspace '{sanitize_terminal_text(ws_id)}'."
++                    )
++                    return
++                if self._mode_manager is not None:
++                    self._mode_manager.delete_virtual_workspace(img_ref, workspace_id=ws_id)
++                    self._is_virtual_active = bool(self._mode_manager.has_virtual_workspace())
++                    self._active_oci_image = str(getattr(self._mode_manager, "_workspace_image", "") or "")
++                    self._workspace_session_id = str(getattr(self._mode_manager, "_workspace_session_id", "") or "")
++                    await self._refresh_virtual_workspaces_list()
++                    self.query_one("#ws-error", Static).update(
++                        f"Removed virtual workspace '{sanitize_terminal_text(ws_id)}'."
++                    )
++                else:
++                    self.dismiss(
++                        {
++                            "action": "delete_virtual",
++                            "image_ref": img_ref,
++                            "workspace_id": ws_id,
++                        }
++                    )
++        elif bid.startswith("btn-vws-modify--"):
++            idx = int(bid.split("--", 1)[1])
++            if 0 <= idx < len(self._virtual_workspaces):
++                item = self._virtual_workspaces[idx]
++                ws_id = str(item.get("workspace_id") or "")
++                img_ref = str(item.get("image_ref") or "")
++                if self._oci_store is not None:
++                    async def _after_modify(_res: dict[str, Any] | None) -> None:
++                        if self._mode_manager is not None:
++                            self._is_virtual_active = bool(self._mode_manager.has_virtual_workspace())
++                            self._active_oci_image = str(getattr(self._mode_manager, "_workspace_image", "") or "")
++                            self._workspace_session_id = str(getattr(self._mode_manager, "_workspace_session_id", "") or "")
++                        await self._refresh_virtual_workspaces_list()
++                        if isinstance(_res, dict) and _res.get("cloned_workspace_id"):
++                            self.query_one("#ws-error", Static).update(
++                                f"Cloned virtual workspace into '{sanitize_terminal_text(str(_res['cloned_workspace_id']))}'."
++                            )
++
++                    self.app.push_screen(
++                        VirtualWorkspaceModifyModal(
++                            oci_store=self._oci_store,
++                            mode_manager=self._mode_manager,
++                            image_ref=img_ref,
++                            workspace_id=ws_id,
++                        ),
++                        callback=_after_modify,
++                    )
++                else:
++                    self.dismiss(
++                        {
++                            "action": "modify_virtual",
++                            "image_ref": img_ref,
++                            "workspace_id": ws_id,
++                        }
++                    )
+         elif bid in {"btn-ws-attach-chat-ws", "btn-ws-clone-chat-ws"}:
+             try:
+                 sel = self.query_one("#ws-chat-ws-select", Select)
+@@ -3921,7 +4252,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                 self.dismiss({"action": "use_image", "image_ref": str(sel.value)})
+             except NoMatches:
+                 self.query_one("#ws-error", Static).update("No local OCI images available yet.")
+-        elif bid == "btn-ws-import-image":
++        elif bid in {"btn-ws-import-image", "btn-ws-import-only"}:
+             tar_raw = self.query_one("#ws-import-path", Input).value.strip()
+             img_name = self.query_one("#ws-import-name", Input).value.strip()
+             if not tar_raw:
+@@ -3940,6 +4271,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                     "action": "import_image",
+                     "tar_path": str(tar_path.resolve()),
+                     "image_name": img_name,
++                    "activate": bid == "btn-ws-import-image",
+                 }
+             )
+         elif bid == "btn-ws-export-oci":
+@@ -3955,6 +4287,368 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             self.dismiss({"action": "export_workspace", "output_path": out_raw})
+ 
+ 
++class VirtualWorkspaceModifyModal(ModalScreen[dict[str, Any] | None]):
++    """Modify a virtual workspace: rename ID, inspect/create/edit/delete files, or clone."""
++
++    BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
++    DEFAULT_CSS = """
++    VirtualWorkspaceModifyModal {
++        align: center middle;
++        background: rgba(8, 13, 25, 0.90);
++    }
++    #vws-dialog {
++        width: 96;
++        max-width: 95%;
++        height: 90%;
++        min-height: 18;
++        background: #0f172a;
++        border: heavy #38bdf8;
++        padding: 1 2;
++    }
++    #vws-title {
++        color: #f8fafc;
++        text-style: bold;
++    }
++    #vws-subtitle {
++        color: #7dd3fc;
++        margin-bottom: 1;
++    }
++    .vws-row {
++        height: auto;
++        margin-bottom: 1;
++        align-vertical: middle;
++    }
++    .vws-row Input {
++        width: 1fr;
++        margin-right: 1;
++    }
++    .vws-row Select {
++        width: 1fr;
++        margin-right: 1;
++    }
++    .vws-row Button {
++        margin-right: 1;
++    }
++    #vws-file-content {
++        height: 1fr;
++        min-height: 8;
++        border: round #2b3b55;
++        background: #080d18;
++        color: #e2e8f0;
++        margin-bottom: 1;
++    }
++    #vws-status {
++        color: #86efac;
++        height: auto;
++        margin-bottom: 1;
++    }
++    #vws-actions {
++        height: auto;
++        align-horizontal: right;
++    }
++    #vws-actions Button {
++        margin-left: 1;
++    }
++    """
++
++    def __init__(
++        self,
++        *,
++        oci_store: Any,
++        mode_manager: Any | None = None,
++        image_ref: str,
++        workspace_id: str,
++    ) -> None:
++        super().__init__()
++        self._store = oci_store
++        self._mode_manager = mode_manager
++        self._image_ref = image_ref
++        self._workspace_id = workspace_id
++        self._changed = False
++
++    def _list_files(self) -> list[str]:
++        try:
++            return self._store.list_workspace_files(self._image_ref, session_id=self._workspace_id)
++        except Exception:
++            return []
++
++    def compose(self) -> ComposeResult:
++        files = self._list_files()
++        file_opts = [(f, f) for f in files]
++        with Vertical(id="vws-dialog"):
++            yield Static(
++                f"Modify Virtual Workspace: {sanitize_terminal_text(self._workspace_id)}",
++                id="vws-title",
++                markup=False,
++            )
++            yield Static(
++                f"Image: {sanitize_terminal_text(self._image_ref)} · {len(files)} file(s) in /workspace",
++                id="vws-subtitle",
++                markup=False,
++            )
++            with Horizontal(classes="vws-row"):
++                yield Input(
++                    value=self._workspace_id,
++                    placeholder="New workspace ID",
++                    id="vws-rename-input",
++                )
++                yield Button("Rename ID", id="btn-vws-rename", variant="primary")
++                yield Button("Clone Copy", id="btn-vws-clone", variant="default")
++            with Horizontal(classes="vws-row"):
++                yield Select(
++                    file_opts,
++                    allow_blank=True,
++                    prompt="Select a file in /workspace...",
++                    id="vws-file-select",
++                )
++                yield Button("Load File", id="btn-vws-load-file")
++                yield Button("Delete File", id="btn-vws-del-file", variant="error")
++            with Horizontal(classes="vws-row"):
++                yield Input(
++                    value="",
++                    placeholder="Relative file path (e.g. notes.txt or src/main.py)",
++                    id="vws-file-path",
++                )
++                yield Button("Save File", id="btn-vws-save-file", variant="success")
++            yield ClipboardTextArea("", id="vws-file-content")
++            yield Static("", id="vws-status", markup=False)
++            with Horizontal(id="vws-actions"):
++                yield Button("Done", id="btn-vws-close", variant="primary")
++
++    def _refresh_file_select(self) -> None:
++        files = self._list_files()
++        try:
++            self.query_one("#vws-subtitle", Static).update(
++                f"Image: {sanitize_terminal_text(self._image_ref)} · {len(files)} file(s) in /workspace"
++            )
++            sel = self.query_one("#vws-file-select", Select)
++            sel.set_options([(f, f) for f in files])
++        except NoMatches:
++            pass
++
++    def action_cancel(self) -> None:
++        self.dismiss({"changed": self._changed, "workspace_id": self._workspace_id})
++
++    def on_button_pressed(self, event: Button.Pressed) -> None:
++        bid = event.button.id or ""
++        if bid == "btn-vws-close":
++            self.dismiss({"changed": self._changed, "workspace_id": self._workspace_id})
++        elif bid == "btn-vws-rename":
++            new_id = self.query_one("#vws-rename-input", Input).value.strip()
++            if not new_id:
++                self.query_one("#vws-status", Static).update("Enter a valid new workspace ID.")
++                return
++            try:
++                if self._mode_manager is not None:
++                    self._mode_manager.rename_virtual_workspace(
++                        self._image_ref,
++                        old_workspace_id=self._workspace_id,
++                        new_workspace_id=new_id,
++                    )
++                else:
++                    self._store.rename_workspace_upperdir(
++                        self._image_ref,
++                        old_session_id=self._workspace_id,
++                        new_session_id=new_id,
++                    )
++                self._workspace_id = new_id
++                self._changed = True
++                self.query_one("#vws-title", Static).update(
++                    f"Modify Virtual Workspace: {sanitize_terminal_text(new_id)}"
++                )
++                self._refresh_file_select()
++                self.query_one("#vws-status", Static).update(
++                    f"Renamed workspace to '{sanitize_terminal_text(new_id)}'."
++                )
++            except Exception as exc:
++                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
++        elif bid == "btn-vws-clone":
++            import secrets as _secrets
++
++            target_id = f"{self._workspace_id}-copy-{_secrets.token_hex(2)}"
++            try:
++                self._store.clone_workspace_upperdir(
++                    self._image_ref,
++                    source_session_id=self._workspace_id,
++                    target_session_id=target_id,
++                    overwrite=True,
++                )
++                self._changed = True
++                self.dismiss(
++                    {
++                        "changed": True,
++                        "workspace_id": self._workspace_id,
++                        "cloned_workspace_id": target_id,
++                    }
++                )
++            except Exception as exc:
++                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
++        elif bid == "btn-vws-load-file":
++            sel = self.query_one("#vws-file-select", Select)
++            if _is_blank_select_value(sel.value):
++                self.query_one("#vws-status", Static).update("Select a file to load first.")
++                return
++            rel = str(sel.value)
++            try:
++                text = self._store.read_workspace_file(
++                    self._image_ref, session_id=self._workspace_id, rel_path=rel
++                )
++                self.query_one("#vws-file-path", Input).value = rel
++                self.query_one("#vws-file-content", ClipboardTextArea).load_text(text)
++                self.query_one("#vws-status", Static).update(f"Loaded '{sanitize_terminal_text(rel)}'.")
++            except Exception as exc:
++                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
++        elif bid == "btn-vws-save-file":
++            rel = self.query_one("#vws-file-path", Input).value.strip()
++            if not rel:
++                self.query_one("#vws-status", Static).update("Enter a relative file path to save.")
++                return
++            content = self.query_one("#vws-file-content", ClipboardTextArea).text
++            try:
++                self._store.write_workspace_file(
++                    self._image_ref,
++                    session_id=self._workspace_id,
++                    rel_path=rel,
++                    content=content,
++                )
++                self._changed = True
++                self._refresh_file_select()
++                self.query_one("#vws-status", Static).update(f"Saved '{sanitize_terminal_text(rel)}'.")
++            except Exception as exc:
++                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
++        elif bid == "btn-vws-del-file":
++            sel = self.query_one("#vws-file-select", Select)
++            rel = self.query_one("#vws-file-path", Input).value.strip()
++            if not _is_blank_select_value(sel.value):
++                rel = str(sel.value)
++            if not rel:
++                self.query_one("#vws-status", Static).update("Select or enter a file path to delete.")
++                return
++            try:
++                deleted = self._store.delete_workspace_file(
++                    self._image_ref, session_id=self._workspace_id, rel_path=rel
++                )
++                if deleted:
++                    self._changed = True
++                    self._refresh_file_select()
++                    self.query_one("#vws-status", Static).update(f"Deleted '{sanitize_terminal_text(rel)}'.")
++                else:
++                    self.query_one("#vws-status", Static).update(f"File not found: '{sanitize_terminal_text(rel)}'.")
++            except Exception as exc:
++                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
++
++
++class ToolInspectionModal(ModalScreen[None]):
++    """Interactive inspector modal for launched tool calls (arguments, status, and full result)."""
++
++    BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
++    DEFAULT_CSS = """
++    ToolInspectionModal {
++        align: center middle;
++        background: rgba(8, 13, 25, 0.88);
++    }
++    #ti-dialog {
++        width: 96;
++        max-width: 95%;
++        height: 88%;
++        min-height: 16;
++        background: #0f172a;
++        border: heavy #38bdf8;
++        padding: 1 2;
++    }
++    #ti-title {
++        color: #f8fafc;
++        text-style: bold;
++    }
++    #ti-subtitle {
++        color: #7dd3fc;
++        margin-bottom: 1;
++    }
++    .ti-label {
++        color: #cbd5e1;
++        text-style: bold;
++        margin-bottom: 0;
++    }
++    #ti-args-view {
++        height: 8;
++        min-height: 4;
++        border: round #2b3b55;
++        background: #080d18;
++        color: #e2e8f0;
++        margin-bottom: 1;
++    }
++    #ti-output-view {
++        height: 1fr;
++        min-height: 8;
++        border: round #2b3b55;
++        background: #080d18;
++        color: #e2e8f0;
++        margin-bottom: 1;
++    }
++    #ti-actions {
++        height: auto;
++        align-horizontal: right;
++    }
++    #ti-actions Button {
++        margin-left: 1;
++    }
++    """
++
++    def __init__(
++        self,
++        *,
++        tool_name: str,
++        arguments: dict[str, Any] | None = None,
++        outcome: dict[str, Any] | None = None,
++        status: str = "completed",
++    ) -> None:
++        super().__init__()
++        self._tool_name = sanitize_terminal_text(tool_name)
++        self._arguments_text = self._format_payload(arguments if arguments is not None else {})
++        self._outcome_text = (
++            self._format_payload(outcome)
++            if outcome is not None
++            else "(Tool is still running or awaiting completion)"
++        )
++        self._status = sanitize_terminal_text(status)
++
++    @staticmethod
++    def _format_payload(payload: Any) -> str:
++        if isinstance(payload, str):
++            return sanitize_terminal_text(payload)
++        try:
++            return sanitize_terminal_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
++        except Exception:
++            return sanitize_terminal_text(str(payload))
++
++    def compose(self) -> ComposeResult:
++        with Vertical(id="ti-dialog"):
++            yield Static(f"Tool Inspector: {self._tool_name}", id="ti-title", markup=False)
++            yield Static(f"Status: {self._status}", id="ti-subtitle", markup=False)
++            yield Static("Arguments:", classes="ti-label", markup=False)
++            yield ClipboardTextArea(self._arguments_text, read_only=True, id="ti-args-view")
++            yield Static("Result / Output:", classes="ti-label", markup=False)
++            yield ClipboardTextArea(self._outcome_text, read_only=True, id="ti-output-view")
++            with Horizontal(id="ti-actions"):
++                yield Button("Copy Arguments", id="btn-ti-copy-args")
++                yield Button("Copy Output", id="btn-ti-copy-out", variant="primary")
++                yield Button("Close", id="btn-ti-close")
++
++    def action_cancel(self) -> None:
++        self.dismiss(None)
++
++    def on_button_pressed(self, event: Button.Pressed) -> None:
++        bid = event.button.id or ""
++        if bid == "btn-ti-close":
++            self.dismiss(None)
++        elif bid == "btn-ti-copy-args":
++            if copy_text_to_clipboard(self, self._arguments_text):
++                event.button.label = "Copied ✓"
++        elif bid == "btn-ti-copy-out":
++            if copy_text_to_clipboard(self, self._outcome_text):
++                event.button.label = "Copied ✓"
++
++
+ class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+     """Boss / Manager control modal with live agent status refresh and full activity/output inspector."""
+ 
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index 125eac0..a6c4e61 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ from datetime import datetime
+ import inspect
++import re
+ import shutil
+ import subprocess
+ import sys
+@@ -74,6 +75,109 @@ def build_markdown_renderable(
+     return RichMarkdown(rendered_source, code_theme=code_theme, hyperlinks=False)
+ 
+ 
++_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$")
++_INLINE_CODE_RE = re.compile(r"(`+)(.+?)\1", re.DOTALL)
++
++
++def extract_code_blocks(markdown_text: str) -> list[dict[str, str]]:
++    """Extract fenced code blocks (language + raw code) from Markdown text."""
++    if not markdown_text:
++        return []
++    blocks: list[dict[str, str]] = []
++    lines = markdown_text.splitlines()
++    in_fence = False
++    fence_char = ""
++    fence_len = 0
++    lang = ""
++    buf: list[str] = []
++
++    for line in lines:
++        if not in_fence:
++            m = _FENCE_OPEN_RE.match(line)
++            if m:
++                marker = m.group(1)
++                info = m.group(2).strip()
++                if marker[0] == "`" and "`" in info:
++                    continue
++                in_fence = True
++                fence_char = marker[0]
++                fence_len = len(marker)
++                lang = info.split()[0] if info else ""
++                buf = []
++        else:
++            stripped = line.strip()
++            if (
++                stripped
++                and all(ch == fence_char for ch in stripped)
++                and len(stripped) >= fence_len
++            ):
++                code = "\n".join(buf)
++                if code:
++                    blocks.append({"kind": "block", "language": lang, "code": code})
++                in_fence = False
++                fence_char = ""
++                fence_len = 0
++                lang = ""
++                buf = []
++            else:
++                buf.append(line)
++
++    if in_fence and buf:
++        code = "\n".join(buf).rstrip("\n")
++        if code:
++            blocks.append({"kind": "block", "language": lang, "code": code})
++    return blocks
++
++
++def extract_inline_code_spans(markdown_text: str) -> list[str]:
++    """Extract unique non-empty inline backtick code spans outside fenced code blocks."""
++    if not markdown_text:
++        return []
++    # Mask out fenced blocks before scanning inline spans
++    cleaned_lines: list[str] = []
++    in_fence = False
++    fence_char = ""
++    fence_len = 0
++    for line in markdown_text.splitlines():
++        if not in_fence:
++            m = _FENCE_OPEN_RE.match(line)
++            if m:
++                marker = m.group(1)
++                info = m.group(2).strip()
++                if not (marker[0] == "`" and "`" in info):
++                    in_fence = True
++                    fence_char = marker[0]
++                    fence_len = len(marker)
++                    continue
++            cleaned_lines.append(line)
++        else:
++            stripped = line.strip()
++            if (
++                stripped
++                and all(ch == fence_char for ch in stripped)
++                and len(stripped) >= fence_len
++            ):
++                in_fence = False
++    prose = "\n".join(cleaned_lines)
++    spans: list[str] = []
++    seen: set[str] = set()
++    for match in _INLINE_CODE_RE.finditer(prose):
++        code = match.group(2).strip()
++        if code and code not in seen:
++            seen.add(code)
++            spans.append(code)
++    return spans
++
++
++def extract_copyable_code_parts(markdown_text: str) -> list[dict[str, str]]:
++    """Return copyable code parts (fenced blocks, or inline code spans if no fenced blocks)."""
++    blocks = extract_code_blocks(markdown_text)
++    if blocks:
++        return blocks
++    inline = extract_inline_code_spans(markdown_text)
++    return [{"kind": "inline", "language": "", "code": span} for span in inline]
++
++
+ class ChatScroll(VerticalScroll):
+     """Scrollable chat viewport that never fights user scrolling while streaming."""
+ 
+@@ -269,6 +373,7 @@ class MarkdownMessageBox(Vertical):
+     BINDINGS = [
+         Binding("ctrl+c,super+c,ctrl+insert", "copy_message", "Copy", show=False),
+         Binding("y", "copy_message", "Copy", show=False),
++        Binding("c", "copy_code", "Copy Code", show=False),
+         Binding("e", "edit_message", "Edit", show=False),
+         Binding("delete", "delete_message", "Delete", show=False),
+     ]
+@@ -372,6 +477,40 @@ class MarkdownMessageBox(Vertical):
+     MarkdownMessageBox .msg-stats.has-stats {
+         display: block;
+     }
++    MarkdownMessageBox .msg-code-bar {
++        height: auto;
++        width: 100%;
++        margin-top: 1;
++        padding: 0;
++        background: transparent;
++        display: none;
++    }
++    MarkdownMessageBox .msg-code-bar.has-code {
++        display: block;
++    }
++    MarkdownMessageBox .msg-code-copy-btn {
++        height: 1;
++        min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 9;
++        padding: 0 1;
++        margin-right: 1;
++        margin-left: 0;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        background: #17253d;
++        color: #7dd3fc;
++    }
++    MarkdownMessageBox .msg-code-copy-btn:hover {
++        background: #1d3557;
++        color: #e0f2fe;
++    }
++    MarkdownMessageBox .msg-code-copy-btn.copied {
++        background: #166534;
++        color: #dcfce7;
++    }
+     """
+ 
+     def __init__(
+@@ -418,6 +557,10 @@ class MarkdownMessageBox(Vertical):
+         self._select_btn: Button | None = None
+         self._edit_btn: Button | None = None
+         self._delete_btn: Button | None = None
++        self._code_bar: Horizontal | None = None
++        self._code_items: list[dict[str, str]] = extract_copyable_code_parts(self._raw_text)
++        self._code_signature: tuple[tuple[str, str, str], ...] = ()
++        self._code_btn_payloads: dict[int, tuple[Button, str, str]] = {}
+         self._raw_view: ClipboardTextArea | None = None
+         self._raw_view_open = False
+         self.border_title = self._format_title()
+@@ -515,6 +658,18 @@ class MarkdownMessageBox(Vertical):
+             classes="msg-body",
+         )
+         yield self._body_widget
++        self._code_items = extract_copyable_code_parts(self._raw_text)
++        self._code_signature = tuple(
++            (it["kind"], it["language"], it["code"]) for it in self._code_items
++        )
++        self._code_btn_payloads.clear()
++        code_classes = "msg-code-bar has-code" if self._code_items else "msg-code-bar"
++        self._code_bar = Horizontal(classes=code_classes)
++        with self._code_bar:
++            for lbl, code, tip in self._build_code_button_specs(self._code_items):
++                btn = CompactActionButton(lbl, classes="msg-code-copy-btn", tooltip=tip)
++                self._code_btn_payloads[id(btn)] = (btn, lbl, code)
++                yield btn
+         stats_classes = "msg-stats has-stats" if self._stats_text else "msg-stats"
+         self._stats_widget = Static(
+             self._stats_text,
+@@ -549,6 +704,103 @@ class MarkdownMessageBox(Vertical):
+             self._flash_copied()
+         return copied
+ 
++    @property
++    def code_blocks(self) -> list[str]:
++        """All copyable code snippets/blocks extracted from this message."""
++        return [item["code"] for item in extract_copyable_code_parts(self._raw_text)]
++
++    def _flash_code_button(self, btn: Button, orig_label: str) -> None:
++        if not btn.is_mounted:
++            return
++        btn.label = "Copied ✓"
++        btn.add_class("copied")
++
++        def _restore() -> None:
++            if btn.is_mounted:
++                btn.label = orig_label
++                btn.remove_class("copied")
++
++        try:
++            self.set_timer(1.5, _restore)
++        except Exception:
++            pass
++
++    def copy_code_block(self, index: int = 0) -> bool:
++        """Copy a specific code part (or all code parts when index == -1) to clipboard."""
++        parts = extract_copyable_code_parts(self._raw_text)
++        if not parts:
++            return False
++        if index < 0:
++            payload = "\n\n".join(p["code"] for p in parts)
++        elif 0 <= index < len(parts):
++            payload = parts[index]["code"]
++        else:
++            return False
++        copied = copy_text_to_clipboard(self, payload)
++        if copied:
++            for _bid, (btn, orig_label, btn_code) in self._code_btn_payloads.items():
++                if btn_code == payload:
++                    self._flash_code_button(btn, orig_label)
++                    break
++        return copied
++
++    def action_copy_code(self) -> bool:
++        """Keyboard action ('c') to copy code part(s) from this message."""
++        parts = extract_copyable_code_parts(self._raw_text)
++        if not parts:
++            return False
++        return self.copy_code_block(0 if len(parts) == 1 else -1)
++
++    def _build_code_button_specs(self, items: list[dict[str, str]]) -> list[tuple[str, str, str]]:
++        specs: list[tuple[str, str, str]] = []
++        if not items:
++            return specs
++        has_blocks = any(it["kind"] == "block" for it in items)
++        if has_blocks:
++            total = len(items)
++            for idx, it in enumerate(items):
++                lang = sanitize_terminal_text(it["language"]).strip()
++                if total == 1:
++                    lbl = f"Copy Code ({lang})" if lang else "Copy Code"
++                else:
++                    lbl = f"Copy Code {idx + 1} ({lang})" if lang else f"Copy Code {idx + 1}"
++                specs.append((lbl, it["code"], f"Copy code block {idx + 1} to clipboard"))
++            if total > 1:
++                all_code = "\n\n".join(it["code"] for it in items)
++                specs.append(("Copy All Code", all_code, "Copy all code blocks in this message"))
++        else:
++            shown = items[:4]
++            for idx, it in enumerate(shown):
++                preview = sanitize_terminal_text(" ".join(it["code"].split()))
++                if len(preview) > 20:
++                    preview = preview[:17] + "..."
++                lbl = "Copy Code" if len(shown) == 1 else f"Copy `{preview}`"
++                specs.append((lbl, it["code"], f"Copy code snippet: {preview}"))
++            if len(shown) > 1:
++                all_code = "\n".join(it["code"] for it in items)
++                specs.append(("Copy All Code", all_code, "Copy all code snippets in this message"))
++        return specs
++
++    def _sync_code_bar(self) -> None:
++        items = extract_copyable_code_parts(self._raw_text)
++        self._code_items = items
++        sig = tuple((it["kind"], it["language"], it["code"]) for it in items)
++        if self._code_bar is None or not self._code_bar.is_mounted:
++            return
++        if sig == self._code_signature:
++            return
++        self._code_signature = sig
++        self._code_btn_payloads.clear()
++        self._code_bar.remove_children()
++        if not items:
++            self._code_bar.remove_class("has-code")
++            return
++        self._code_bar.add_class("has-code")
++        for lbl, code, tip in self._build_code_button_specs(items):
++            btn = CompactActionButton(lbl, classes="msg-code-copy-btn", tooltip=tip)
++            self._code_btn_payloads[id(btn)] = (btn, lbl, code)
++            self._code_bar.mount(btn)
++
+     def get_selected_text_range(self) -> tuple[int, int, str] | None:
+         """Return (start_offset, end_offset, selected_text) from the inline raw text selector if active."""
+         if self._raw_view is None or not self._raw_view.is_mounted:
+@@ -669,6 +921,14 @@ class MarkdownMessageBox(Vertical):
+             event.stop()
+             self.request_delete()
+             return
++        if event.button.has_class("msg-code-copy-btn"):
++            event.stop()
++            entry = self._code_btn_payloads.get(id(event.button))
++            if entry is not None:
++                btn, orig_lbl, code = entry
++                if copy_text_to_clipboard(self, code):
++                    self._flash_code_button(btn, orig_lbl)
++            return
+ 
+     @property
+     def effective_direction(self) -> Literal["rtl", "ltr"]:
+@@ -698,6 +958,7 @@ class MarkdownMessageBox(Vertical):
+                     self._raw_view.load_text(self._raw_text)
+                 except Exception:
+                     pass
++        self._sync_code_bar()
+ 
+     def _flush_pending(self) -> None:
+         if self._pending_render:
+@@ -1226,13 +1487,37 @@ class CompactionActivityBox(SystemNoticeBox):
+ 
+ 
+ class ToolActivityBox(Horizontal):
+-    """Lightweight animated indicator shown while the model prepares or runs tool calls (copyable)."""
++    """Lightweight animated indicator shown while the model prepares or runs tool calls (copyable & inspectable)."""
++
++    class InspectRequested(TextualMessage):
++        """Posted when the user clicks/presses a launched tool indicator to inspect it."""
++
++        def __init__(
++            self,
++            box: ToolActivityBox,
++            *,
++            tool_name: str,
++            arguments: dict[str, Any] | None = None,
++            outcome: dict[str, Any] | None = None,
++            status: str = "running",
++        ) -> None:
++            self.box = box
++            self.tool_name = tool_name
++            self.arguments = dict(arguments or {})
++            self.outcome = dict(outcome) if outcome is not None else None
++            self.status = status
++            super().__init__()
++
++        @property
++        def control(self) -> ToolActivityBox:
++            return self.box
+ 
+     can_focus = True
+ 
+     BINDINGS = [
+         Binding("ctrl+c,super+c,ctrl+insert", "copy_message", "Copy", show=False),
+         Binding("y", "copy_message", "Copy", show=False),
++        Binding("enter", "inspect_tool", "Inspect", show=False),
+     ]
+ 
+     DEFAULT_CSS = """
+@@ -1283,6 +1568,20 @@ class ToolActivityBox(Horizontal):
+         background: #166534;
+         color: #dcfce7;
+     }
++    ToolActivityBox .activity-inspect-btn {
++        height: 1;
++        min-height: 1;
++        min-width: 7;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        background: #17253d;
++        color: #7dd3fc;
++    }
++    ToolActivityBox .activity-inspect-btn:hover {
++        background: #1d3557;
++        color: #e0f2fe;
++    }
+     """
+ 
+     def __init__(
+@@ -1290,6 +1589,7 @@ class ToolActivityBox(Horizontal):
+         *,
+         phase: Literal["generating", "approval", "running", "done"] = "generating",
+         tool_name: str = "",
++        tool_arguments: dict[str, Any] | None = None,
+         tick_interval: float = 0.12,
+         **kwargs: Any,
+     ) -> None:
+@@ -1297,6 +1597,11 @@ class ToolActivityBox(Horizontal):
+         self._tool_names: list[str] = []
+         if tool_name:
+             self._tool_names.append(sanitize_terminal_text(tool_name))
++        self._tool_arguments: dict[str, Any] = dict(tool_arguments or {})
++        self._tool_calls_meta: list[dict[str, Any]] = []
++        if tool_name:
++            self._tool_calls_meta.append({"name": sanitize_terminal_text(tool_name), "arguments": dict(tool_arguments or {})})
++        self._raw_arg_buffer: str = ""
+         self._arg_chars: int = 0
+         self._started_at: float = time.monotonic()
+         self._tick_interval: float = max(0.05, tick_interval)
+@@ -1304,6 +1609,7 @@ class ToolActivityBox(Horizontal):
+         self._timer: Any | None = None
+         self._final_message: str = ""
+         self._body_widget: Static | None = None
++        self._inspect_btn: Button | None = None
+         self._copy_btn: Button | None = None
+         super().__init__(**kwargs)
+         self._sync_phase_classes()
+@@ -1330,12 +1636,18 @@ class ToolActivityBox(Horizontal):
+ 
+     def compose(self) -> ComposeResult:
+         self._body_widget = Static(self._render_line(), markup=False, classes="activity-body")
++        self._inspect_btn = CompactActionButton(
++            "Inspect",
++            classes="activity-inspect-btn",
++            tooltip="Inspect launched tool arguments and details",
++        )
+         self._copy_btn = CompactActionButton(
+             "Copy Activity",
+             classes="activity-copy-btn",
+             tooltip="Copy tool activity status to clipboard",
+         )
+         yield self._body_widget
++        yield self._inspect_btn
+         yield self._copy_btn
+ 
+     def _update_body(self, text: str) -> None:
+@@ -1364,8 +1676,34 @@ class ToolActivityBox(Horizontal):
+             self._flash_copied()
+         return copied
+ 
++    def action_inspect_tool(self) -> None:
++        args = dict(self._tool_arguments)
++        if not args and self._raw_arg_buffer:
++            args = {"raw_arguments_stream": self._raw_arg_buffer}
++        elif self._tool_calls_meta and len(self._tool_calls_meta) > 1:
++            args = {"calls": self._tool_calls_meta}
++        name = ", ".join(self._tool_names) if self._tool_names else "tool"
++        self.post_message(
++            self.InspectRequested(
++                self,
++                tool_name=name,
++                arguments=args,
++                outcome=None,
++                status=self._phase,
++            )
++        )
++
++    def on_click(self, event: events.Click) -> None:
++        if event.widget is self._copy_btn:
++            return
++        event.stop()
++        self.action_inspect_tool()
++
+     def on_button_pressed(self, event: Button.Pressed) -> None:
+-        if event.button is self._copy_btn or event.button.has_class("activity-copy-btn"):
++        if event.button is self._inspect_btn or event.button.has_class("activity-inspect-btn"):
++            event.stop()
++            self.action_inspect_tool()
++        elif event.button is self._copy_btn or event.button.has_class("activity-copy-btn"):
+             event.stop()
+             self.action_copy_message()
+ 
+@@ -1435,6 +1773,8 @@ class ToolActivityBox(Horizontal):
+             self._tool_names.append(clean_name)
+         if arg_delta:
+             self._arg_chars += len(arg_delta)
++            if len(self._raw_arg_buffer) < 4096:
++                self._raw_arg_buffer += sanitize_terminal_text(arg_delta)
+         self._phase = "generating"
+         self._sync_phase_classes()
+         if self.is_mounted or self.is_running:
+@@ -1478,6 +1818,130 @@ class ToolActivityBox(Horizontal):
+             self._update_body(self._final_message)
+ 
+ 
++class ToolExecutionBox(SystemNoticeBox):
++    """Clickable, inspectable tool execution notice rendered in chat (extends SystemNoticeBox)."""
++
++    class InspectRequested(TextualMessage):
++        """Posted when the user presses/clicks a launched tool execution notice to inspect it."""
++
++        def __init__(
++            self,
++            box: ToolExecutionBox,
++            *,
++            tool_name: str,
++            arguments: dict[str, Any] | None = None,
++            outcome: dict[str, Any] | None = None,
++            status: str = "completed",
++        ) -> None:
++            self.box = box
++            self.tool_name = tool_name
++            self.arguments = dict(arguments or {})
++            self.outcome = dict(outcome) if outcome is not None else None
++            self.status = status
++            super().__init__()
++
++        @property
++        def control(self) -> ToolExecutionBox:
++            return self.box
++
++    BINDINGS = [
++        Binding("ctrl+c,super+c,ctrl+insert", "copy_message", "Copy", show=False),
++        Binding("y", "copy_message", "Copy", show=False),
++        Binding("enter", "inspect_tool", "Inspect", show=False),
++    ]
++
++    DEFAULT_CSS = """
++    ToolExecutionBox .tool-inspect-btn {
++        height: 1;
++        min-height: 1;
++        min-width: 7;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        background: #17253d;
++        color: #7dd3fc;
++    }
++    ToolExecutionBox .tool-inspect-btn:hover {
++        background: #1d3557;
++        color: #e0f2fe;
++    }
++    """
++
++    def __init__(
++        self,
++        message: str,
++        *,
++        tool_name: str,
++        arguments: dict[str, Any] | None = None,
++        outcome: dict[str, Any] | None = None,
++        status: str = "completed",
++        level: NoticeLevel = "tool",
++        text_direction: TextDirection = "auto",
++        rtl_shaping: bool = True,
++        **kwargs: Any,
++    ) -> None:
++        super().__init__(
++            message,
++            level=level,
++            text_direction=text_direction,
++            rtl_shaping=rtl_shaping,
++            **kwargs,
++        )
++        self.tool_name = sanitize_terminal_text(tool_name)
++        self.tool_arguments: dict[str, Any] = dict(arguments or {})
++        self.tool_outcome: dict[str, Any] | None = dict(outcome) if outcome is not None else None
++        self.tool_status = sanitize_terminal_text(status)
++        self._inspect_btn: Button | None = None
++
++    def compose(self) -> ComposeResult:
++        display_text = format_bidi_text(
++            self.notice_text, direction=self._text_direction, shape_rtl=self._rtl_shaping
++        )
++        body_classes = (
++            "notice-body rtl-body"
++            if detect_text_direction(self.notice_text, self._text_direction) == "rtl"
++            else "notice-body"
++        )
++        self._body_widget = Static(display_text, markup=False, classes=body_classes)
++        self._inspect_btn = CompactActionButton(
++            "Inspect",
++            classes="tool-inspect-btn",
++            tooltip="Inspect tool arguments and full output",
++        )
++        self._copy_btn = CompactActionButton(
++            "Copy Notice",
++            classes="notice-copy-btn",
++            tooltip="Copy this notice to clipboard",
++        )
++        yield self._body_widget
++        yield self._inspect_btn
++        yield self._copy_btn
++
++    def action_inspect_tool(self) -> None:
++        self.post_message(
++            self.InspectRequested(
++                self,
++                tool_name=self.tool_name,
++                arguments=self.tool_arguments,
++                outcome=self.tool_outcome,
++                status=self.tool_status,
++            )
++        )
++
++    def on_click(self, event: events.Click) -> None:
++        if event.widget is self._copy_btn:
++            return
++        event.stop()
++        self.action_inspect_tool()
++
++    def on_button_pressed(self, event: Button.Pressed) -> None:
++        if event.button is self._inspect_btn or event.button.has_class("tool-inspect-btn"):
++            event.stop()
++            self.action_inspect_tool()
++            return
++        super().on_button_pressed(event)
++
++
+ def read_system_clipboard(timeout_seconds: float = 0.5) -> str:
+     """Best-effort cross-platform OS clipboard read for Ctrl+V code pasting.
+ 
+diff --git a/tests/test_rsi_gates.py b/tests/test_rsi_gates.py
+index 688e28f..3bdfff6 100644
+--- a/tests/test_rsi_gates.py
++++ b/tests/test_rsi_gates.py
+@@ -36,10 +36,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_five_module_mode_metadata_and_version_zero_new_deps() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.5"' in pyproject_text
++    assert 'version = "0.3.6"' in pyproject_text
+     # Ensure zero Docker/container/extra third-party deps were added
+     assert "docker" not in pyproject_text.lower()
+     assert "podman" not in pyproject_text.lower()
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 2344c28..29d7b97 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.5"' in pyproject_text
++    assert 'version = "0.3.6"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.3.5" in app._format_status_bar()
++        assert "v0.3.6" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
+index 81a76ac..c87c4ac 100644
+--- a/tests/test_upgrade_conversation_editing.py
++++ b/tests/test_upgrade_conversation_editing.py
+@@ -278,8 +278,8 @@ def test_release_version_bumped_to_v021() -> None:
+     from em_harness import __version__
+ 
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.5"
+-    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.6"
++    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.1 Highlights" in readme
+     assert "v0.3.1" in readme
+diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
+index 52c4179..1efaf4c 100644
+--- a/tests/test_v0110_audit_fixes.py
++++ b/tests/test_v0110_audit_fixes.py
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+index 91aac24..8e3741d 100644
+--- a/tests/test_v0111_ux_models_titles_errors.py
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
+ 
+ 
+ def test_v0111_version_metadata() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.1.11 Highlights" in readme
+     assert "v0.1.11" in readme
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index 4687b3a..24f53c4 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.5"' in pyproject_text
++    assert 'version = "0.3.6"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index 8eb7e55..8411018 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.5"' in pyproject_text
++    assert 'version = "0.3.6"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index 5a776db..e5a1a48 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.5"' in pyproject_text
++    assert 'version = "0.3.6"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index c317f55..87ee31d 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.5"' in pyproject_text
++    assert 'version = "0.3.6"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -369,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.3.5" in ver_proc.stdout
++    assert "0.3.6" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index a40aeed..bee4a84 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.5"' in pyproject_text
++    assert 'version = "0.3.6"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index f6a72b5..ea1a381 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,11 +215,11 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.5"' in pyproject_text
++    assert 'version = "0.3.6"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index 5ef7738..f68237d 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,8 +151,8 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.5"
+-    assert 'version = "0.3.5"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.6"
++    assert 'version = "0.3.6"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
+index b7ec558..6b7d9a3 100644
+--- a/tests/test_v022_fixes_and_features.py
++++ b/tests/test_v022_fixes_and_features.py
+@@ -49,8 +49,8 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ def test_release_version_bumped_to_v022() -> None:
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.5"
+-    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.6"
++    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.2 Highlights" in readme
+     assert "v0.2.2" in readme
+diff --git a/tests/test_v033_features.py b/tests/test_v033_features.py
+index dc83ce7..5622ca1 100644
+--- a/tests/test_v033_features.py
++++ b/tests/test_v033_features.py
+@@ -91,7 +91,7 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_v033_version_and_standalone_packaging() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     assert "manager" in IMMUTABLE_MODES
+ 
+ 
+diff --git a/tests/test_v034_workspace_and_team_visibility.py b/tests/test_v034_workspace_and_team_visibility.py
+index 78e28ee..9b6eead 100644
+--- a/tests/test_v034_workspace_and_team_visibility.py
++++ b/tests/test_v034_workspace_and_team_visibility.py
+@@ -73,9 +73,9 @@ class _TrackedWorkerProvider(LLMProvider):
+ 
+ 
+ def test_v034_version_matches_pyproject() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/test_v035_cross_chat_workspaces_and_api_delay.py b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+index 0b9c8f2..16f04ce 100644
+--- a/tests/test_v035_cross_chat_workspaces_and_api_delay.py
++++ b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+@@ -37,7 +37,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v035_version_and_default_api_delay_settings() -> None:
+-    assert __version__ == "0.3.5"
++    assert __version__ == "0.3.6"
+     settings = HarnessSettings()
+     assert settings.api_delay_min_seconds == 2.0
+     assert settings.api_delay_max_seconds == 5.0
+diff --git a/tests/test_v036_features.py b/tests/test_v036_features.py
+new file mode 100644
+index 0000000..cf5c850
+--- /dev/null
++++ b/tests/test_v036_features.py
+@@ -0,0 +1,383 @@
++"""Verification tests for EM Harness v0.3.6:
++  1. Copyable code parts in both user messages and LLM responses (.msg-code-bar / Copy Code).
++  2. Mid-loop user messaging during an active agentic loop (#btn-send-queued / Enter while busy).
++  3. Clickable/inspectable launched tool items (ToolExecutionBox / ToolActivityBox -> ToolInspectionModal).
++  4. Automatic continuation after approved model-requested mode switch (sends tool result back).
++  5. Actual workspace selection hides directory list until user types matching folders.
++  6. Top Activated / Activate indicators on WorkspacePickerModal + 'Save' button label.
++  7. Virtual Workspaces Manager list: create, modify (rename & edit files), export, remove, and attach.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++from pathlib import Path
++from typing import Any
++
++import pytest
++from textual.widgets import Button, Input, ListView, Select, Static
++
++from em_harness import __version__
++from em_harness.llm.base import LLMProvider, Message, StreamChunk, ToolCall, ToolDefinition
++from em_harness.modes.manager import ModeManager
++from em_harness.sandbox.oci_store import OCIImageStore
++from em_harness.security.secrets import SecretVault
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.modals import (
++    ModeSwitchModal,
++    ToolInspectionModal,
++    VirtualWorkspaceModifyModal,
++    WorkspacePickerModal,
++)
++from em_harness.tui.widgets import (
++    AssistantResponseBox,
++    PromptTextArea,
++    ToolActivityBox,
++    ToolExecutionBox,
++    UserMessageBox,
++    extract_code_blocks,
++    extract_copyable_code_parts,
++    extract_inline_code_spans,
++)
++from em_harness.versioning.git_store import DulwichConfigStore
++
++
++def test_v036_version_and_code_extraction_helpers() -> None:
++    assert __version__ == "0.3.6"
++    md = (
++        "Here is Python:\n```python\nprint('hello')\n```\n"
++        "And shell:\n```bash\nls -la\n```\n"
++        "Plus `inline_val`."
++    )
++    blocks = extract_code_blocks(md)
++    assert len(blocks) == 2
++    assert blocks[0]["language"] == "python"
++    assert blocks[0]["code"] == "print('hello')"
++    assert blocks[1]["language"] == "bash"
++    assert blocks[1]["code"] == "ls -la"
++
++    inline_only = "Run `pytest -q` and `ruff check`."
++    spans = extract_inline_code_spans(inline_only)
++    assert spans == ["pytest -q", "ruff check"]
++    parts = extract_copyable_code_parts(inline_only)
++    assert [p["code"] for p in parts] == ["pytest -q", "ruff check"]
++
++
++def test_oci_store_virtual_workspace_crud_and_file_editing(tmp_path: Path) -> None:
++    home = tmp_path / ".em-harness"
++    store = OCIImageStore(home)
++    meta, _upper = store.create_empty_ubuntu_workspace(
++        session_id="alpha", image_ref="ubuntu:24.04", allow_network=False
++    )
++    store.write_workspace_file(
++        meta.full_ref, session_id="alpha", rel_path="src/app.py", content="print('v1')\n"
++    )
++    assert store.list_workspace_files(meta.full_ref, session_id="alpha") == ["src/app.py"]
++    assert store.read_workspace_file(meta.full_ref, session_id="alpha", rel_path="src/app.py") == "print('v1')\n"
++
++    recs = store.list_virtual_workspace_records()
++    alpha_rec = next(r for r in recs if r.workspace_id == "alpha")
++    assert alpha_rec.file_count == 1
++
++    store.rename_workspace_upperdir(meta.full_ref, old_session_id="alpha", new_session_id="beta")
++    assert store.read_workspace_file(meta.full_ref, session_id="beta", rel_path="src/app.py") == "print('v1')\n"
++    assert store.delete_workspace_file(meta.full_ref, session_id="beta", rel_path="src/app.py") is True
++    assert store.list_workspace_files(meta.full_ref, session_id="beta") == []
++
++
++@pytest.mark.asyncio
++async def test_user_and_assistant_boxes_have_copyable_code_buttons(tmp_path: Path) -> None:
++    ws = tmp_path / "ws_copy"
++    ws.mkdir()
++    app = EMHarnessApp(workspace=ws, harness_home=tmp_path / ".em-harness")
++    async with app.run_test(size=(120, 40)) as pilot:
++        await pilot.pause()
++        u_box = app._append_user_box("Check this:\n```python\nx = 42\n```")
++        a_box = app._append_assistant_box(
++            "Use:\n```bash\necho hi\n```\nAnd:\n```python\ny = 7\n```",
++            streaming=False,
++        )
++        await pilot.pause()
++        u_btns = list(u_box.query(".msg-code-copy-btn"))
++        a_btns = list(a_box.query(".msg-code-copy-btn"))
++        assert len(u_btns) == 1
++        assert len(a_btns) == 3  # 2 code blocks + Copy All Code
++        assert u_box.code_blocks == ["x = 42"]
++        assert a_box.code_blocks == ["echo hi", "y = 7"]
++
++
++class _SlowToolMidLoopProvider(LLMProvider):
++    """Provider that runs a slow tool so the user can send a mid-loop message."""
++
++    def __init__(self, target_file: Path) -> None:
++        self.calls: list[list[dict[str, Any]]] = []
++        self.target_file = target_file
++        self.step1_entered = asyncio.Event()
++        self.allow_step1_finish = asyncio.Event()
++
++    async def complete(
++        self,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++        *,
++        stream: bool = False,
++        **kwargs: Any,
++    ) -> Any:
++        from em_harness.llm.base import LLMResponse
++
++        snapshot = [{"role": m.role, "content": m.content, "tool_name": m.tool_name} for m in messages]
++        self.calls.append(snapshot)
++        idx = len(self.calls)
++        if idx == 1:
++            return LLMResponse(
++                content="Reading file first.",
++                tool_calls=[
++                    ToolCall(
++                        id="tc_1",
++                        name="read_file",
++                        arguments={"path": self.target_file.name},
++                    )
++                ],
++            )
++        seen_mid_user = any(
++            m.role == "user" and "mid-loop steer" in m.content for m in messages
++        )
++        reply = "Got mid-loop steer!" if seen_mid_user else "Finished without mid-loop message."
++        return LLMResponse(content=reply, tool_calls=[])
++
++    async def stream_complete(self, *args: Any, **kwargs: Any):  # pragma: no cover
++        resp = await self.complete(*args, **kwargs)
++        if resp.content:
++            yield StreamChunk(kind="content", text=resp.content)
++        yield StreamChunk(kind="done", response=resp)
++
++
++@pytest.mark.asyncio
++async def test_mid_loop_user_message_and_tool_inspection_modal(tmp_path: Path) -> None:
++    ws = tmp_path / "ws_mid"
++    ws.mkdir()
++    sample = ws / "notes.txt"
++    sample.write_text("hello world\n", encoding="utf-8")
++
++    provider = _SlowToolMidLoopProvider(sample)
++    app = EMHarnessApp(workspace=ws, harness_home=tmp_path / ".em-harness")
++    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
++    app.settings.llm.stream_enabled = False
++    app.settings.approval_policy = "auto_approve"
++    app.mode_manager.switch_mode("agent")
++
++    orig_exec = app.mode_manager.execute_tool
++
++    async def _slow_exec(call: ToolCall, **kwargs: Any) -> dict[str, Any]:
++        provider.step1_entered.set()
++        await provider.allow_step1_finish.wait()
++        return await orig_exec(call, **kwargs)
++
++    app.mode_manager.execute_tool = _slow_exec  # type: ignore[method-assign]
++
++    async with app.run_test(size=(120, 40)) as pilot:
++        await pilot.pause()
++        await app._submit_prompt_text("Inspect notes.txt")
++        await asyncio.wait_for(provider.step1_entered.wait(), timeout=5.0)
++        await pilot.pause()
++
++        # While agentic loop is busy executing read_file, user sends a mid-loop message!
++        assert app._busy is True
++        send_q_btn = app.query_one("#btn-send-queued", Button)
++        assert send_q_btn.has_class("visible")
++        accepted = await app._submit_prompt_text("Also apply this mid-loop steer")
++        assert accepted is True
++
++        provider.allow_step1_finish.set()
++        for _ in range(80):
++            await pilot.pause(0.05)
++            if not app._busy and len(provider.calls) >= 2:
++                break
++
++        assert len(provider.calls) == 2
++        assert any("Got mid-loop steer!" in b.markdown_text for b in app.query(AssistantResponseBox))
++
++        # Launched tool notice is a clickable ToolExecutionBox -> opens ToolInspectionModal
++        tool_boxes = list(app.query(ToolExecutionBox))
++        assert tool_boxes, "Expected ToolExecutionBox for executed read_file"
++        tool_boxes[0].action_inspect_tool()
++        await pilot.pause()
++        assert isinstance(app.screen, ToolInspectionModal)
++        assert "read_file" in str(app.screen.query_one("#ti-title", Static).render())
++        assert "notes.txt" in app.screen.query_one("#ti-args-view").text
++        await pilot.click("#btn-ti-close")
++        await pilot.pause()
++
++
++class _ModeSwitchAutoContinueProvider(LLMProvider):
++    """Requests switch to 'agent' on round 1, then immediately acts once tool result returns."""
++
++    def __init__(self) -> None:
++        self.calls: list[tuple[list[dict[str, Any]], list[str]]] = []
++
++    async def complete(
++        self,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++        *,
++        stream: bool = False,
++        **kwargs: Any,
++    ) -> Any:
++        from em_harness.llm.base import LLMResponse
++
++        tool_names = [t.name for t in (tools or [])]
++        snap = [{"role": m.role, "content": m.content, "tool_name": m.tool_name} for m in messages]
++        self.calls.append((snap, tool_names))
++        if len(self.calls) == 1:
++            return LLMResponse(
++                content="Switching to agent mode to edit files.",
++                tool_calls=[
++                    ToolCall(
++                        id="ms_1",
++                        name="request_mode_switch",
++                        arguments={"target_mode": "agent", "reason": "Need file editing tools"},
++                    )
++                ],
++            )
++        return LLMResponse(
++            content="Now working in agent mode!",
++            tool_calls=[],
++        )
++
++    async def stream_complete(self, *args: Any, **kwargs: Any):  # pragma: no cover
++        resp = await self.complete(*args, **kwargs)
++        if resp.content:
++            yield StreamChunk(kind="content", text=resp.content)
++        yield StreamChunk(kind="done", response=resp)
++
++
++@pytest.mark.asyncio
++async def test_mode_switch_tool_result_auto_continues_model(tmp_path: Path) -> None:
++    ws = tmp_path / "ws_ms"
++    ws.mkdir()
++    provider = _ModeSwitchAutoContinueProvider()
++    app = EMHarnessApp(workspace=ws, harness_home=tmp_path / ".em-harness")
++    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
++    app.settings.llm.stream_enabled = False
++    assert app.mode_manager.active_mode.metadata.name == "base"
++
++    async with app.run_test(size=(120, 40)) as pilot:
++        await pilot.pause()
++        await app._submit_prompt_text("Please edit my project")
++        for _ in range(80):
++            await pilot.pause(0.05)
++            if isinstance(app.screen, ModeSwitchModal):
++                break
++        assert isinstance(app.screen, ModeSwitchModal)
++        await pilot.click("#btn-ms-approve")
++
++        for _ in range(80):
++            await pilot.pause(0.05)
++            if not app._busy and len(provider.calls) >= 2:
++                break
++
++        assert app.mode_manager.active_mode.metadata.name == "agent"
++        assert len(provider.calls) == 2
++        second_msgs, second_tools = provider.calls[1]
++        assert "write_file" in second_tools
++        tool_msgs = [m for m in second_msgs if m["role"] == "tool" and m["tool_name"] == "request_mode_switch"]
++        assert tool_msgs and '"approved"' in tool_msgs[-1]["content"]
++        assert any("Now working in agent mode!" in b.markdown_text for b in app.query(AssistantResponseBox))
++
++
++@pytest.mark.asyncio
++async def test_workspace_modal_typeahead_activation_save_and_virtual_manager(tmp_path: Path) -> None:
++    ws = tmp_path / "ws_host"
++    ws.mkdir()
++    sub = ws / "subdir_match"
++    sub.mkdir()
++    home = tmp_path / ".em-harness"
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++
++    async with app.run_test(size=(120, 42)) as pilot:
++        await pilot.pause()
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++
++        # 1. No static 'Available directories' label, #ws-dir-list hidden until user types, Save button present
++        assert not app.screen.query("#ws-browsing-label")
++        dir_list = app.screen.query_one("#ws-dir-list", ListView)
++        assert not dir_list.has_class("has-suggestions")
++        assert str(app.screen.query_one("#btn-ws-select", Button).label) == "Save"
++
++        # Top Activated / Activate indicators reflect host active initially
++        assert str(app.screen.query_one("#btn-ws-top-actual-state", Button).label) == "Activated"
++        assert str(app.screen.query_one("#btn-ws-top-activate-virtual", Button).label) == "Activate"
++
++        # Typing in #ws-path-input shows matching folders
++        path_inp = app.screen.query_one("#ws-path-input", Input)
++        path_inp.value = str(ws / "sub")
++        await pilot.pause()
++        assert dir_list.has_class("has-suggestions")
++        assert len(dir_list.children) >= 1
++
++        # 2. Create a named virtual workspace from the modal and attach it
++        app.screen.query_one("#ws-create-name", Input).value = "vws-alpha"
++        await pilot.click("#btn-ws-create-virtual")
++        await pilot.pause()
++        assert app.mode_manager.has_virtual_workspace() is True
++        assert app.mode_manager._workspace_session_id == "vws-alpha"
++
++        # 3. Re-open modal -> Virtual is Activated on top bar; virtual workspace appears in #ws-vws-list
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++        assert str(app.screen.query_one("#btn-ws-top-virtual-state", Button).label) == "Activated"
++        assert str(app.screen.query_one("#btn-ws-top-activate-host", Button).label) == "Activate"
++        assert app.screen.query("#btn-vws-active--0")
++        assert app.screen.query("#btn-vws-modify--0")
++        assert app.screen.query("#btn-vws-export--0")
++        assert app.screen.query("#btn-vws-remove--0")
++
++        # 4. Modify virtual workspace: edit file inside /workspace
++        await pilot.click("#btn-vws-modify--0")
++        await pilot.pause()
++        assert isinstance(app.screen, VirtualWorkspaceModifyModal)
++        app.screen.query_one("#vws-file-path", Input).value = "hello.txt"
++        app.screen.query_one("#vws-file-content").load_text("modified content\n")
++        await pilot.click("#btn-vws-save-file")
++        await pilot.pause()
++        await pilot.click("#btn-vws-close")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++
++        # 5. Export virtual workspace from list row
++        export_tar = tmp_path / "exported_alpha.tar"
++        app.screen.query_one("#ws-export-path", Input).value = str(export_tar)
++        await pilot.click("#btn-vws-export--0")
++        await pilot.pause()
++        assert export_tar.is_file()
++
++        # 6. Top Activate button on Host switches back cleanly
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        await pilot.click("#btn-ws-top-activate-host")
++        await pilot.pause()
++        assert app.mode_manager.has_virtual_workspace() is False
++
++        # 7. Attach existing virtual workspace directly from Workspaces button -> Virtual Workspaces List
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        await pilot.click("#btn-vws-attach--0")
++        await pilot.pause()
++        assert app.mode_manager.has_virtual_workspace() is True
++        assert app.mode_manager._workspace_session_id == "vws-alpha"
++
++        # 8. Two-step Remove deletes virtual workspace and detaches cleanly back to host
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        await pilot.click("#btn-vws-remove--0")
++        await pilot.pause()
++        await pilot.click("#btn-vws-remove--0")
++        await pilot.pause()
++        assert app.mode_manager.has_virtual_workspace() is False
++        await pilot.click("#btn-ws-cancel")
++        await pilot.pause()
++        assert app.mode_manager.has_virtual_workspace() is False
