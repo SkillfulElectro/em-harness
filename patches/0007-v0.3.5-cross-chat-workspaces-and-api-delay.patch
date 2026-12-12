@@ -1,0 +1,2092 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 8022306..07a80c2 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.3.4"
++version = "0.3.5"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index af06749..69545f4 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.3.4"
++__version__ = "0.3.5"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/config.py b/src/em_harness/config.py
+index 4963414..e761741 100644
+--- a/src/em_harness/config.py
++++ b/src/em_harness/config.py
+@@ -471,9 +471,23 @@ class HarnessSettings(BaseModel):
+         default=True,
+         description="Enable built-in pure-Python Arabic/Persian contextual glyph shaping and visual BiDi reordering.",
+     )
++    api_delay_min_seconds: float = Field(
++        default=2.0,
++        ge=0.0,
++        le=60.0,
++        description="Minimum random break in seconds between sending consecutive API messages.",
++    )
++    api_delay_max_seconds: float = Field(
++        default=5.0,
++        ge=0.0,
++        le=60.0,
++        description="Maximum random break in seconds between sending consecutive API messages.",
++    )
+ 
+     @model_validator(mode="after")
+     def _ensure_provider_profiles(self) -> HarnessSettings:
++        if self.api_delay_max_seconds < self.api_delay_min_seconds:
++            self.api_delay_max_seconds = self.api_delay_min_seconds
+         if not self.providers:
+             fallback_ctx = self.model_context_windows.get(self.llm.model)
+             default_profile = ProviderProfile.from_provider_settings(
+diff --git a/src/em_harness/history/store.py b/src/em_harness/history/store.py
+index c46286b..12212be 100644
+--- a/src/em_harness/history/store.py
++++ b/src/em_harness/history/store.py
+@@ -287,6 +287,41 @@ class ChatHistoryStore:
+             index = self._rebuild_index_from_files()
+         return index.get(session_id)
+ 
++    def list_virtual_workspace_sessions(
++        self,
++        *,
++        exclude_session_id: str | None = None,
++        limit: int = 100,
++    ) -> list[ChatSessionMeta]:
++        """Return saved chat sessions that have an attached virtual OCI workspace."""
++        sessions = self.list_sessions(limit=max(1, limit))
++        out: list[ChatSessionMeta] = []
++        for meta in sessions:
++            if not meta.has_virtual_workspace:
++                continue
++            if exclude_session_id and meta.session_id == exclude_session_id:
++                continue
++            out.append(meta)
++        return out
++
++    def find_virtual_workspace_session(self, identifier: str) -> ChatSessionMeta | None:
++        """Find a virtual-workspace chat session by session_id, workspace_id, or title."""
++        needle = identifier.strip()
++        if not needle:
++            return None
++        sessions = self.list_virtual_workspace_sessions(limit=200)
++        for meta in sessions:
++            if meta.session_id == needle:
++                return meta
++        for meta in sessions:
++            if (meta.workspace_id or meta.session_id) == needle:
++                return meta
++        lowered = needle.lower()
++        title_matches = [m for m in sessions if m.title.strip().lower() == lowered]
++        if len(title_matches) == 1:
++            return title_matches[0]
++        return None
++
+     def update_session_title(self, session_id: str, title: str) -> ChatSessionMeta | None:
+         """Persist a descriptive chat title for an existing session."""
+         session_id = self._validate_id(session_id)
+diff --git a/src/em_harness/llm/anthropic_compat.py b/src/em_harness/llm/anthropic_compat.py
+index e0ea28b..9583916 100644
+--- a/src/em_harness/llm/anthropic_compat.py
++++ b/src/em_harness/llm/anthropic_compat.py
+@@ -561,27 +561,34 @@ class AnthropicCompatibleProvider(LLMProvider):
+         system_prompt: str,
+         messages: list[Message],
+         tools: list[ToolDefinition] | None = None,
++        _skip_pacer: bool = False,
+     ) -> LLMResponse:
+-        url, headers, payload = self.build_request(
+-            system_prompt=system_prompt, messages=messages, tools=tools, stream=False
+-        )
+-        candidates = self._fallback_payloads(payload)
+-        for idx, candidate in enumerate(candidates):
+-            has_next = idx + 1 < len(candidates)
+-            try:
+-                async with create_http_client(
+-                    url, self.timeout_seconds, transport=self._http_transport
+-                ) as client:
+-                    response = await client.post(url, headers=headers, json=candidate)
+-                    if response.status_code in (400, 422) and has_next:
++        if not _skip_pacer:
++            await self._pace_api_send()
++        try:
++            url, headers, payload = self.build_request(
++                system_prompt=system_prompt, messages=messages, tools=tools, stream=False
++            )
++            candidates = self._fallback_payloads(payload)
++            for idx, candidate in enumerate(candidates):
++                has_next = idx + 1 < len(candidates)
++                try:
++                    async with create_http_client(
++                        url, self.timeout_seconds, transport=self._http_transport
++                    ) as client:
++                        response = await client.post(url, headers=headers, json=candidate)
++                        if response.status_code in (400, 422) and has_next:
++                            continue
++                        raise_for_status_with_detail(response)
++                        return self.parse_response(parse_json_object_response(response))
++                except httpx.RemoteProtocolError as exc:
++                    if has_next:
+                         continue
+-                    raise_for_status_with_detail(response)
+-                    return self.parse_response(parse_json_object_response(response))
+-            except httpx.RemoteProtocolError as exc:
+-                if has_next:
+-                    continue
+-                raise enrich_protocol_error(exc, url) from exc
+-        raise RuntimeError("No request candidates available.")  # pragma: no cover
++                    raise enrich_protocol_error(exc, url) from exc
++            raise RuntimeError("No request candidates available.")  # pragma: no cover
++        finally:
++            if not _skip_pacer:
++                self._mark_api_send_finished()
+ 
+     async def stream_complete(
+         self,
+@@ -591,61 +598,66 @@ class AnthropicCompatibleProvider(LLMProvider):
+         tools: list[ToolDefinition] | None = None,
+         on_chunk: Callable[[StreamChunk], None] | None = None,
+     ) -> LLMResponse:
+-        url, headers, payload = self.build_request(
+-            system_prompt=system_prompt, messages=messages, tools=tools, stream=True
+-        )
+-        candidates = self._fallback_payloads(payload)
+-        last_protocol_error: httpx.RemoteProtocolError | None = None
+-
+-        for idx, candidate in enumerate(candidates):
+-            has_next = idx + 1 < len(candidates)
+-            emitted_any = False
+-
+-            def _wrapped_on_chunk(chunk: StreamChunk) -> None:
+-                nonlocal emitted_any
+-                emitted_any = True
+-                if on_chunk is not None:
+-                    on_chunk(chunk)
+-
+-            acc = _AnthropicStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
+-            retry_next = False
+-            try:
+-                async with create_http_client(
+-                    url, self.timeout_seconds, transport=self._http_transport
+-                ) as client:
+-                    async with client.stream(
+-                        "POST", url, headers=headers, json=candidate
+-                    ) as response:
+-                        if response.status_code in (400, 422) and has_next:
+-                            await response.aread()
+-                            retry_next = True
+-                        elif response.status_code >= 400:
+-                            body = (await response.aread()).decode("utf-8", errors="replace")
+-                            raise_for_status_with_detail(response, body_text=body)
+-                        else:
+-                            async for line in response.aiter_lines():
+-                                acc.feed_line(line)
+-                            return acc.finalize()
+-            except httpx.RemoteProtocolError as exc:
+-                if emitted_any:
+-                    raise enrich_protocol_error(exc, url) from exc
+-                last_protocol_error = exc
+-                retry_next = True
++        await self._pace_api_send()
++        try:
++            url, headers, payload = self.build_request(
++                system_prompt=system_prompt, messages=messages, tools=tools, stream=True
++            )
++            candidates = self._fallback_payloads(payload)
++            last_protocol_error: httpx.RemoteProtocolError | None = None
+ 
+-            if retry_next and has_next:
+-                continue
+-            if last_protocol_error is not None:
+-                break
++            for idx, candidate in enumerate(candidates):
++                has_next = idx + 1 < len(candidates)
++                emitted_any = False
+ 
+-        if last_protocol_error is not None:
+-            fallback_resp = await self.complete(
+-                system_prompt=system_prompt,
+-                messages=messages,
+-                tools=tools,
+-            )
+-            emit_response_chunks(fallback_resp, on_chunk)
+-            return fallback_resp
+-        raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
++                def _wrapped_on_chunk(chunk: StreamChunk) -> None:
++                    nonlocal emitted_any
++                    emitted_any = True
++                    if on_chunk is not None:
++                        on_chunk(chunk)
++
++                acc = _AnthropicStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
++                retry_next = False
++                try:
++                    async with create_http_client(
++                        url, self.timeout_seconds, transport=self._http_transport
++                    ) as client:
++                        async with client.stream(
++                            "POST", url, headers=headers, json=candidate
++                        ) as response:
++                            if response.status_code in (400, 422) and has_next:
++                                await response.aread()
++                                retry_next = True
++                            elif response.status_code >= 400:
++                                body = (await response.aread()).decode("utf-8", errors="replace")
++                                raise_for_status_with_detail(response, body_text=body)
++                            else:
++                                async for line in response.aiter_lines():
++                                    acc.feed_line(line)
++                                return acc.finalize()
++                except httpx.RemoteProtocolError as exc:
++                    if emitted_any:
++                        raise enrich_protocol_error(exc, url) from exc
++                    last_protocol_error = exc
++                    retry_next = True
++
++                if retry_next and has_next:
++                    continue
++                if last_protocol_error is not None:
++                    break
++
++            if last_protocol_error is not None:
++                fallback_resp = await self.complete(
++                    system_prompt=system_prompt,
++                    messages=messages,
++                    tools=tools,
++                    _skip_pacer=True,
++                )
++                emit_response_chunks(fallback_resp, on_chunk)
++                return fallback_resp
++            raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
++        finally:
++            self._mark_api_send_finished()
+ 
+     async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
+         return await self._request_title_via_complete(
+diff --git a/src/em_harness/llm/base.py b/src/em_harness/llm/base.py
+index 43b6062..2213b8d 100644
+--- a/src/em_harness/llm/base.py
++++ b/src/em_harness/llm/base.py
+@@ -3,10 +3,13 @@
+ from __future__ import annotations
+ 
+ from abc import ABC, abstractmethod
+-from collections.abc import Callable
++import asyncio
++from collections.abc import Awaitable, Callable
+ from dataclasses import dataclass, field
+ import json
++import random
+ import re
++import time
+ from typing import Any, Literal
+ from urllib.parse import urlparse
+ 
+@@ -472,6 +475,125 @@ def emit_response_chunks(
+         )
+ 
+ 
++DEFAULT_API_DELAY_MIN_SECONDS = 2.0
++DEFAULT_API_DELAY_MAX_SECONDS = 5.0
++
++
++class APIMessagePacer:
++    """Async pacer enforcing a random delay break between consecutive API requests."""
++
++    def __init__(
++        self,
++        *,
++        min_delay_seconds: float = DEFAULT_API_DELAY_MIN_SECONDS,
++        max_delay_seconds: float = DEFAULT_API_DELAY_MAX_SECONDS,
++        clock: Callable[[], float] | None = None,
++        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
++        rng_fn: Callable[[float, float], float] | None = None,
++        on_wait: Callable[[float], None] | None = None,
++    ) -> None:
++        self.min_delay_seconds = max(0.0, float(min_delay_seconds))
++        self.max_delay_seconds = max(self.min_delay_seconds, float(max_delay_seconds))
++        self._clock = clock or time.monotonic
++        self._sleep_fn = sleep_fn or asyncio.sleep
++        self._rng_fn = rng_fn or random.uniform
++        self._on_wait = on_wait
++        self._lock = asyncio.Lock()
++        self._last_request_at: float | None = None
++        self._next_target_gap: float = 0.0
++
++    def configure(
++        self,
++        *,
++        min_delay_seconds: float,
++        max_delay_seconds: float,
++        on_wait: Callable[[float], None] | None = None,
++    ) -> None:
++        self.min_delay_seconds = max(0.0, float(min_delay_seconds))
++        self.max_delay_seconds = max(self.min_delay_seconds, float(max_delay_seconds))
++        if on_wait is not None:
++            self._on_wait = on_wait
++        if self.max_delay_seconds <= 0.0:
++            self._next_target_gap = 0.0
++        elif self._next_target_gap > 0.0:
++            self._next_target_gap = max(
++                self.min_delay_seconds,
++                min(self.max_delay_seconds, self._next_target_gap),
++            )
++
++    def _draw_gap(self) -> float:
++        if self.max_delay_seconds <= 0.0:
++            return 0.0
++        if self.max_delay_seconds <= self.min_delay_seconds:
++            return self.min_delay_seconds
++        return float(self._rng_fn(self.min_delay_seconds, self.max_delay_seconds))
++
++    async def wait_before_send(
++        self,
++        *,
++        on_wait: Callable[[float], None] | None = None,
++    ) -> float:
++        """Pause if needed so a random min..max break separates consecutive API sends."""
++        async with self._lock:
++            waited = 0.0
++            if self._last_request_at is not None and self.max_delay_seconds > 0.0:
++                target_gap = self._next_target_gap if self._next_target_gap > 0.0 else self._draw_gap()
++                elapsed = max(0.0, self._clock() - self._last_request_at)
++                remaining = target_gap - elapsed
++                if remaining > 0.0:
++                    cb = on_wait or self._on_wait
++                    if cb is not None:
++                        cb(remaining)
++                    await self._sleep_fn(remaining)
++                    waited = remaining
++            self._last_request_at = self._clock()
++            self._next_target_gap = self._draw_gap()
++            return waited
++
++    def mark_completed(self) -> None:
++        """Refresh the activity timestamp when an API exchange completes."""
++        self._last_request_at = self._clock()
++        self._next_target_gap = self._draw_gap()
++
++    def reset(self) -> None:
++        self._last_request_at = None
++        self._next_target_gap = 0.0
++
++
++_SHARED_API_PACERS: dict[str, APIMessagePacer] = {}
++
++
++def get_shared_api_pacer(
++    key: str = "default",
++    *,
++    min_delay_seconds: float = DEFAULT_API_DELAY_MIN_SECONDS,
++    max_delay_seconds: float = DEFAULT_API_DELAY_MAX_SECONDS,
++    on_wait: Callable[[float], None] | None = None,
++) -> APIMessagePacer:
++    """Return a process-wide APIMessagePacer keyed by endpoint base URL."""
++    norm_key = (key or "default").strip().rstrip("/").lower() or "default"
++    pacer = _SHARED_API_PACERS.get(norm_key)
++    if pacer is None:
++        pacer = APIMessagePacer(
++            min_delay_seconds=min_delay_seconds,
++            max_delay_seconds=max_delay_seconds,
++            on_wait=on_wait,
++        )
++        _SHARED_API_PACERS[norm_key] = pacer
++    else:
++        pacer.configure(
++            min_delay_seconds=min_delay_seconds,
++            max_delay_seconds=max_delay_seconds,
++            on_wait=on_wait,
++        )
++    return pacer
++
++
++def reset_shared_api_pacers() -> None:
++    """Reset all shared API message pacers (useful in unit tests)."""
++    _SHARED_API_PACERS.clear()
++
++
+ class LLMProvider(ABC):
+     """Base class for OpenAI, Anthropic, and Gemini compatible HTTP adapters."""
+ 
+@@ -487,6 +609,9 @@ class LLMProvider(ABC):
+         reasoning_effort: str = "medium",
+         thinking_budget_tokens: int = 2048,
+         http_transport: httpx.AsyncBaseTransport | None = None,
++        api_pacer: APIMessagePacer | None = None,
++        api_delay_min_seconds: float | None = None,
++        api_delay_max_seconds: float | None = None,
+     ) -> None:
+         self.base_url = base_url.rstrip("/")
+         self.model = model
+@@ -503,6 +628,35 @@ class LLMProvider(ABC):
+         self.reasoning_effort = reasoning_effort
+         self.thinking_budget_tokens = thinking_budget_tokens
+         self._http_transport = http_transport
++        if api_pacer is not None:
++            self._api_pacer: APIMessagePacer | None = api_pacer
++        elif http_transport is None:
++            delay_min = (
++                DEFAULT_API_DELAY_MIN_SECONDS
++                if api_delay_min_seconds is None
++                else float(api_delay_min_seconds)
++            )
++            delay_max = (
++                DEFAULT_API_DELAY_MAX_SECONDS
++                if api_delay_max_seconds is None
++                else float(api_delay_max_seconds)
++            )
++            self._api_pacer = get_shared_api_pacer(
++                self.base_url or "default",
++                min_delay_seconds=delay_min,
++                max_delay_seconds=delay_max,
++            )
++        else:
++            self._api_pacer = None
++
++    async def _pace_api_send(self) -> float:
++        if self._api_pacer is None:
++            return 0.0
++        return await self._api_pacer.wait_before_send()
++
++    def _mark_api_send_finished(self) -> None:
++        if self._api_pacer is not None:
++            self._api_pacer.mark_completed()
+ 
+     @abstractmethod
+     def build_request(
+diff --git a/src/em_harness/llm/factory.py b/src/em_harness/llm/factory.py
+index aa3c1a0..ba2e683 100644
+--- a/src/em_harness/llm/factory.py
++++ b/src/em_harness/llm/factory.py
+@@ -4,13 +4,25 @@ from __future__ import annotations
+ 
+ from em_harness.config import ProviderSettings
+ from em_harness.llm.anthropic_compat import AnthropicCompatibleProvider
+-from em_harness.llm.base import LLMProvider
++from em_harness.llm.base import (
++    APIMessagePacer,
++    DEFAULT_API_DELAY_MAX_SECONDS,
++    DEFAULT_API_DELAY_MIN_SECONDS,
++    LLMProvider,
++)
+ from em_harness.llm.gemini_compat import GeminiCompatibleProvider
+ from em_harness.llm.openai_compat import OpenAICompatibleProvider
+ from em_harness.security.secrets import SecretVault
+ 
+ 
+-def create_provider(settings: ProviderSettings, vault: SecretVault) -> LLMProvider:
++def create_provider(
++    settings: ProviderSettings,
++    vault: SecretVault,
++    *,
++    api_delay_min_seconds: float = DEFAULT_API_DELAY_MIN_SECONDS,
++    api_delay_max_seconds: float = DEFAULT_API_DELAY_MAX_SECONDS,
++    api_pacer: APIMessagePacer | None = None,
++) -> LLMProvider:
+     """Instantiate an OpenAI, Anthropic, or Gemini compatible provider.
+ 
+     Resolves ${secret:KEY_NAME} strictly in memory at construction time;
+@@ -28,6 +40,9 @@ def create_provider(settings: ProviderSettings, vault: SecretVault) -> LLMProvid
+             thinking_enabled=settings.thinking_enabled,
+             reasoning_effort=settings.reasoning_effort,
+             thinking_budget_tokens=settings.thinking_budget_tokens,
++            api_pacer=api_pacer,
++            api_delay_min_seconds=api_delay_min_seconds,
++            api_delay_max_seconds=api_delay_max_seconds,
+         )
+     if settings.provider == "anthropic":
+         return AnthropicCompatibleProvider(
+@@ -39,6 +54,9 @@ def create_provider(settings: ProviderSettings, vault: SecretVault) -> LLMProvid
+             thinking_enabled=settings.thinking_enabled,
+             reasoning_effort=settings.reasoning_effort,
+             thinking_budget_tokens=settings.thinking_budget_tokens,
++            api_pacer=api_pacer,
++            api_delay_min_seconds=api_delay_min_seconds,
++            api_delay_max_seconds=api_delay_max_seconds,
+         )
+     if settings.provider == "gemini":
+         return GeminiCompatibleProvider(
+@@ -50,5 +68,8 @@ def create_provider(settings: ProviderSettings, vault: SecretVault) -> LLMProvid
+             thinking_enabled=settings.thinking_enabled,
+             reasoning_effort=settings.reasoning_effort,
+             thinking_budget_tokens=settings.thinking_budget_tokens,
++            api_pacer=api_pacer,
++            api_delay_min_seconds=api_delay_min_seconds,
++            api_delay_max_seconds=api_delay_max_seconds,
+         )
+     raise ValueError(f"Unsupported provider protocol: {settings.provider!r}")
+diff --git a/src/em_harness/llm/gemini_compat.py b/src/em_harness/llm/gemini_compat.py
+index 30742f4..c30d08a 100644
+--- a/src/em_harness/llm/gemini_compat.py
++++ b/src/em_harness/llm/gemini_compat.py
+@@ -379,27 +379,34 @@ class GeminiCompatibleProvider(LLMProvider):
+         system_prompt: str,
+         messages: list[Message],
+         tools: list[ToolDefinition] | None = None,
++        _skip_pacer: bool = False,
+     ) -> LLMResponse:
+-        url, headers, payload = self.build_request(
+-            system_prompt=system_prompt, messages=messages, tools=tools, stream=False
+-        )
+-        candidates = self._fallback_payloads(payload)
+-        for idx, candidate in enumerate(candidates):
+-            has_next = idx + 1 < len(candidates)
+-            try:
+-                async with create_http_client(
+-                    url, self.timeout_seconds, transport=self._http_transport
+-                ) as client:
+-                    response = await client.post(url, headers=headers, json=candidate)
+-                    if response.status_code in (400, 422) and has_next:
++        if not _skip_pacer:
++            await self._pace_api_send()
++        try:
++            url, headers, payload = self.build_request(
++                system_prompt=system_prompt, messages=messages, tools=tools, stream=False
++            )
++            candidates = self._fallback_payloads(payload)
++            for idx, candidate in enumerate(candidates):
++                has_next = idx + 1 < len(candidates)
++                try:
++                    async with create_http_client(
++                        url, self.timeout_seconds, transport=self._http_transport
++                    ) as client:
++                        response = await client.post(url, headers=headers, json=candidate)
++                        if response.status_code in (400, 422) and has_next:
++                            continue
++                        raise_for_status_with_detail(response)
++                        return self.parse_response(parse_json_object_response(response))
++                except httpx.RemoteProtocolError as exc:
++                    if has_next:
+                         continue
+-                    raise_for_status_with_detail(response)
+-                    return self.parse_response(parse_json_object_response(response))
+-            except httpx.RemoteProtocolError as exc:
+-                if has_next:
+-                    continue
+-                raise enrich_protocol_error(exc, url) from exc
+-        raise RuntimeError("No request candidates available.")  # pragma: no cover
++                    raise enrich_protocol_error(exc, url) from exc
++            raise RuntimeError("No request candidates available.")  # pragma: no cover
++        finally:
++            if not _skip_pacer:
++                self._mark_api_send_finished()
+ 
+     async def stream_complete(
+         self,
+@@ -409,61 +416,66 @@ class GeminiCompatibleProvider(LLMProvider):
+         tools: list[ToolDefinition] | None = None,
+         on_chunk: Callable[[StreamChunk], None] | None = None,
+     ) -> LLMResponse:
+-        url, headers, payload = self.build_request(
+-            system_prompt=system_prompt, messages=messages, tools=tools, stream=True
+-        )
+-        candidates = self._fallback_payloads(payload)
+-        last_protocol_error: httpx.RemoteProtocolError | None = None
+-
+-        for idx, candidate in enumerate(candidates):
+-            has_next = idx + 1 < len(candidates)
+-            emitted_any = False
+-
+-            def _wrapped_on_chunk(chunk: StreamChunk) -> None:
+-                nonlocal emitted_any
+-                emitted_any = True
+-                if on_chunk is not None:
+-                    on_chunk(chunk)
+-
+-            acc = _GeminiStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
+-            retry_next = False
+-            try:
+-                async with create_http_client(
+-                    url, self.timeout_seconds, transport=self._http_transport
+-                ) as client:
+-                    async with client.stream(
+-                        "POST", url, headers=headers, json=candidate
+-                    ) as response:
+-                        if response.status_code in (400, 422) and has_next:
+-                            await response.aread()
+-                            retry_next = True
+-                        elif response.status_code >= 400:
+-                            body = (await response.aread()).decode("utf-8", errors="replace")
+-                            raise_for_status_with_detail(response, body_text=body)
+-                        else:
+-                            async for line in response.aiter_lines():
+-                                acc.feed_line(line)
+-                            return acc.finalize()
+-            except httpx.RemoteProtocolError as exc:
+-                if emitted_any:
+-                    raise enrich_protocol_error(exc, url) from exc
+-                last_protocol_error = exc
+-                retry_next = True
++        await self._pace_api_send()
++        try:
++            url, headers, payload = self.build_request(
++                system_prompt=system_prompt, messages=messages, tools=tools, stream=True
++            )
++            candidates = self._fallback_payloads(payload)
++            last_protocol_error: httpx.RemoteProtocolError | None = None
++
++            for idx, candidate in enumerate(candidates):
++                has_next = idx + 1 < len(candidates)
++                emitted_any = False
++
++                def _wrapped_on_chunk(chunk: StreamChunk) -> None:
++                    nonlocal emitted_any
++                    emitted_any = True
++                    if on_chunk is not None:
++                        on_chunk(chunk)
++
++                acc = _GeminiStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
++                retry_next = False
++                try:
++                    async with create_http_client(
++                        url, self.timeout_seconds, transport=self._http_transport
++                    ) as client:
++                        async with client.stream(
++                            "POST", url, headers=headers, json=candidate
++                        ) as response:
++                            if response.status_code in (400, 422) and has_next:
++                                await response.aread()
++                                retry_next = True
++                            elif response.status_code >= 400:
++                                body = (await response.aread()).decode("utf-8", errors="replace")
++                                raise_for_status_with_detail(response, body_text=body)
++                            else:
++                                async for line in response.aiter_lines():
++                                    acc.feed_line(line)
++                                return acc.finalize()
++                except httpx.RemoteProtocolError as exc:
++                    if emitted_any:
++                        raise enrich_protocol_error(exc, url) from exc
++                    last_protocol_error = exc
++                    retry_next = True
++
++                if retry_next and has_next:
++                    continue
++                if last_protocol_error is not None:
++                    break
+ 
+-            if retry_next and has_next:
+-                continue
+             if last_protocol_error is not None:
+-                break
+-
+-        if last_protocol_error is not None:
+-            fallback_resp = await self.complete(
+-                system_prompt=system_prompt,
+-                messages=messages,
+-                tools=tools,
+-            )
+-            emit_response_chunks(fallback_resp, on_chunk)
+-            return fallback_resp
+-        raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
++                fallback_resp = await self.complete(
++                    system_prompt=system_prompt,
++                    messages=messages,
++                    tools=tools,
++                    _skip_pacer=True,
++                )
++                emit_response_chunks(fallback_resp, on_chunk)
++                return fallback_resp
++            raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
++        finally:
++            self._mark_api_send_finished()
+ 
+     async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
+         return await self._request_title_via_complete(
+diff --git a/src/em_harness/llm/openai_compat.py b/src/em_harness/llm/openai_compat.py
+index 8c4a8dc..2133510 100644
+--- a/src/em_harness/llm/openai_compat.py
++++ b/src/em_harness/llm/openai_compat.py
+@@ -445,27 +445,34 @@ class OpenAICompatibleProvider(LLMProvider):
+         system_prompt: str,
+         messages: list[Message],
+         tools: list[ToolDefinition] | None = None,
++        _skip_pacer: bool = False,
+     ) -> LLMResponse:
+-        url, headers, payload = self.build_request(
+-            system_prompt=system_prompt, messages=messages, tools=tools, stream=False
+-        )
+-        candidates = self._complete_fallback_payloads(payload)
+-        for idx, candidate in enumerate(candidates):
+-            has_next = idx + 1 < len(candidates)
+-            try:
+-                async with create_http_client(
+-                    url, self.timeout_seconds, transport=self._http_transport
+-                ) as client:
+-                    response = await client.post(url, headers=headers, json=candidate)
+-                    if response.status_code in (400, 422) and has_next:
++        if not _skip_pacer:
++            await self._pace_api_send()
++        try:
++            url, headers, payload = self.build_request(
++                system_prompt=system_prompt, messages=messages, tools=tools, stream=False
++            )
++            candidates = self._complete_fallback_payloads(payload)
++            for idx, candidate in enumerate(candidates):
++                has_next = idx + 1 < len(candidates)
++                try:
++                    async with create_http_client(
++                        url, self.timeout_seconds, transport=self._http_transport
++                    ) as client:
++                        response = await client.post(url, headers=headers, json=candidate)
++                        if response.status_code in (400, 422) and has_next:
++                            continue
++                        raise_for_status_with_detail(response)
++                        return self.parse_response(parse_json_object_response(response))
++                except httpx.RemoteProtocolError as exc:
++                    if has_next:
+                         continue
+-                    raise_for_status_with_detail(response)
+-                    return self.parse_response(parse_json_object_response(response))
+-            except httpx.RemoteProtocolError as exc:
+-                if has_next:
+-                    continue
+-                raise enrich_protocol_error(exc, url) from exc
+-        raise RuntimeError("No request candidates available.")  # pragma: no cover
++                    raise enrich_protocol_error(exc, url) from exc
++            raise RuntimeError("No request candidates available.")  # pragma: no cover
++        finally:
++            if not _skip_pacer:
++                self._mark_api_send_finished()
+ 
+     async def stream_complete(
+         self,
+@@ -475,61 +482,66 @@ class OpenAICompatibleProvider(LLMProvider):
+         tools: list[ToolDefinition] | None = None,
+         on_chunk: Callable[[StreamChunk], None] | None = None,
+     ) -> LLMResponse:
+-        url, headers, payload = self.build_request(
+-            system_prompt=system_prompt, messages=messages, tools=tools, stream=True
+-        )
+-        candidates = self._stream_fallback_payloads(payload)
+-        last_protocol_error: httpx.RemoteProtocolError | None = None
++        await self._pace_api_send()
++        try:
++            url, headers, payload = self.build_request(
++                system_prompt=system_prompt, messages=messages, tools=tools, stream=True
++            )
++            candidates = self._stream_fallback_payloads(payload)
++            last_protocol_error: httpx.RemoteProtocolError | None = None
+ 
+-        for idx, candidate in enumerate(candidates):
+-            has_next = idx + 1 < len(candidates)
+-            emitted_any = False
++            for idx, candidate in enumerate(candidates):
++                has_next = idx + 1 < len(candidates)
++                emitted_any = False
+ 
+-            def _wrapped_on_chunk(chunk: StreamChunk) -> None:
+-                nonlocal emitted_any
+-                emitted_any = True
+-                if on_chunk is not None:
+-                    on_chunk(chunk)
++                def _wrapped_on_chunk(chunk: StreamChunk) -> None:
++                    nonlocal emitted_any
++                    emitted_any = True
++                    if on_chunk is not None:
++                        on_chunk(chunk)
+ 
+-            acc = _OpenAIStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
+-            retry_next = False
+-            try:
+-                async with create_http_client(
+-                    url, self.timeout_seconds, transport=self._http_transport
+-                ) as client:
+-                    async with client.stream(
+-                        "POST", url, headers=headers, json=candidate
+-                    ) as response:
+-                        if response.status_code in (400, 422) and has_next:
+-                            await response.aread()
+-                            retry_next = True
+-                        elif response.status_code >= 400:
+-                            body = (await response.aread()).decode("utf-8", errors="replace")
+-                            raise_for_status_with_detail(response, body_text=body)
+-                        else:
+-                            async for line in response.aiter_lines():
+-                                acc.feed_line(line)
+-                            return acc.finalize()
+-            except httpx.RemoteProtocolError as exc:
+-                if emitted_any:
+-                    raise enrich_protocol_error(exc, url) from exc
+-                last_protocol_error = exc
+-                retry_next = True
++                acc = _OpenAIStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
++                retry_next = False
++                try:
++                    async with create_http_client(
++                        url, self.timeout_seconds, transport=self._http_transport
++                    ) as client:
++                        async with client.stream(
++                            "POST", url, headers=headers, json=candidate
++                        ) as response:
++                            if response.status_code in (400, 422) and has_next:
++                                await response.aread()
++                                retry_next = True
++                            elif response.status_code >= 400:
++                                body = (await response.aread()).decode("utf-8", errors="replace")
++                                raise_for_status_with_detail(response, body_text=body)
++                            else:
++                                async for line in response.aiter_lines():
++                                    acc.feed_line(line)
++                                return acc.finalize()
++                except httpx.RemoteProtocolError as exc:
++                    if emitted_any:
++                        raise enrich_protocol_error(exc, url) from exc
++                    last_protocol_error = exc
++                    retry_next = True
++
++                if retry_next and has_next:
++                    continue
++                if last_protocol_error is not None:
++                    break
+ 
+-            if retry_next and has_next:
+-                continue
+             if last_protocol_error is not None:
+-                break
+-
+-        if last_protocol_error is not None:
+-            fallback_resp = await self.complete(
+-                system_prompt=system_prompt,
+-                messages=messages,
+-                tools=tools,
+-            )
+-            emit_response_chunks(fallback_resp, on_chunk)
+-            return fallback_resp
+-        raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
++                fallback_resp = await self.complete(
++                    system_prompt=system_prompt,
++                    messages=messages,
++                    tools=tools,
++                    _skip_pacer=True,
++                )
++                emit_response_chunks(fallback_resp, on_chunk)
++                return fallback_resp
++            raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
++        finally:
++            self._mark_api_send_finished()
+ 
+     async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
+         return await self._request_title_via_complete(
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index ddfeb46..79362c9 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -415,6 +415,63 @@ class ModeManager:
+         )
+         return runner, upperdir
+ 
++    def attach_virtual_workspace(
++        self,
++        image_ref: str,
++        *,
++        workspace_id: str,
++        mount_mode: str = "isolated",
++        idle_timeout_seconds: float = 30.0,
++        allow_network: bool = False,
++    ) -> Any:
++        """Attach an existing virtual workspace (e.g. from another chat) by image_ref & workspace_id."""
++        ws_id = workspace_id.strip()
++        if not ws_id:
++            raise ValueError("workspace_id cannot be empty when attaching an existing virtual workspace.")
++        return self.set_workspace_image(
++            image_ref,
++            mount_mode=mount_mode,
++            idle_timeout_seconds=idle_timeout_seconds,
++            allow_network=allow_network,
++            session_id=ws_id,
++            seed_host_workspace=False,
++            reuse_existing_upperdir=True,
++        )
++
++    def clone_virtual_workspace(
++        self,
++        image_ref: str,
++        *,
++        source_workspace_id: str,
++        target_workspace_id: str,
++        mount_mode: str = "isolated",
++        idle_timeout_seconds: float = 30.0,
++    ) -> tuple[Any, Path]:
++        """Clone an existing virtual workspace upperdir into a fresh independent workspace_id."""
++        src_id = source_workspace_id.strip()
++        dst_id = target_workspace_id.strip()
++        if not src_id or not dst_id:
++            raise ValueError("Both source_workspace_id and target_workspace_id are required.")
++        store = self.get_oci_store()
++        meta = store.get_image(image_ref)
++        resolved_ref = meta.full_ref if meta is not None else image_ref.strip()
++        cloned_upper = store.clone_workspace_upperdir(
++            resolved_ref,
++            source_session_id=src_id,
++            target_session_id=dst_id,
++            overwrite=True,
++        )
++        runner = self.set_workspace_image(
++            resolved_ref,
++            mount_mode=mount_mode,
++            idle_timeout_seconds=idle_timeout_seconds,
++            allow_network=False,
++            session_id=dst_id,
++            seed_host_workspace=False,
++            reuse_existing_upperdir=True,
++        )
++        return runner, cloned_upper
++
+     def import_workspace_image(
+         self,
+         tar_path: Path,
+diff --git a/src/em_harness/sandbox/oci_store.py b/src/em_harness/sandbox/oci_store.py
+index d02bad8..55d260f 100644
+--- a/src/em_harness/sandbox/oci_store.py
++++ b/src/em_harness/sandbox/oci_store.py
+@@ -91,6 +91,17 @@ class OCIImageError(RuntimeError):
+     """Raised when an OCI/Docker image operation fails."""
+ 
+ 
++@dataclass(slots=True)
++class VirtualWorkspaceRecord:
++    """Metadata describing an existing persisted virtual workspace upperdir on disk."""
++
++    workspace_id: str
++    image_ref: str
++    upperdir_path: Path
++    dir_name: str
++    exists_on_disk: bool = True
++
++
+ @dataclass(slots=True)
+ class OCIImageMetadata:
+     """Indexed metadata for a locally unpacked daemonless OCI/Docker image."""
+@@ -1199,6 +1210,51 @@ class OCIImageStore:
+         ws_dir.mkdir(parents=True, exist_ok=True)
+         return meta, upper_root
+ 
++    def has_workspace_upperdir(
++        self,
++        image_ref: str,
++        *,
++        session_id: str | None = None,
++    ) -> bool:
++        """Return True if a virtual workspace upperdir exists on disk for (image_ref, session_id)."""
++        return self.workspace_upperdir_path(image_ref, session_id=session_id).is_dir()
++
++    def clone_workspace_upperdir(
++        self,
++        image_ref: str,
++        *,
++        source_session_id: str,
++        target_session_id: str,
++        overwrite: bool = True,
++    ) -> Path:
++        """Clone an existing virtual workspace upperdir into a new independent workspace_id."""
++        meta = self.get_image(image_ref)
++        resolved_ref = meta.full_ref if meta is not None else image_ref
++        src = self.workspace_upperdir_path(resolved_ref, session_id=source_session_id)
++        dst = self.workspace_upperdir_path(resolved_ref, session_id=target_session_id)
++        if not src.is_dir():
++            if meta is None and resolved_ref.startswith("ubuntu"):
++                meta = self.ensure_default_ubuntu(allow_network=False)
++                resolved_ref = meta.full_ref
++            if meta is not None:
++                return self.create_workspace_upperdir(
++                    resolved_ref,
++                    session_id=target_session_id,
++                    reuse_existing=not overwrite,
++                )
++            raise OCIImageError(
++                f"Source virtual workspace for {resolved_ref!r} (id={source_session_id!r}) not found on disk."
++            )
++        if src.resolve() == dst.resolve():
++            return dst
++        if dst.exists():
++            if not overwrite:
++                raise OCIImageError(f"Target virtual workspace already exists: {dst}")
++            shutil.rmtree(dst)
++        dst.parent.mkdir(parents=True, exist_ok=True)
++        shutil.copytree(src, dst, symlinks=True)
++        return dst
++
+     def list_workspaces(self) -> list[Path]:
+         """Return existing virtual workspace upperdir directories on disk."""
+         ws_root = self.harness_home / "workspaces"
+@@ -1206,6 +1262,31 @@ class OCIImageStore:
+             return []
+         return sorted(p for p in ws_root.iterdir() if p.is_dir())
+ 
++    def list_virtual_workspace_records(self) -> list[VirtualWorkspaceRecord]:
++        """Inspect persisted virtual workspace upperdirs on disk and pair them with stored images."""
++        images = sorted(self.list_images(), key=lambda m: len(m.slug), reverse=True)
++        records: list[VirtualWorkspaceRecord] = []
++        for ws_dir in self.list_workspaces():
++            dname = ws_dir.name
++            matched_ref = ""
++            matched_id = dname
++            for meta in images:
++                prefix = f"{meta.slug}_"
++                if dname.startswith(prefix):
++                    matched_ref = meta.full_ref
++                    matched_id = dname[len(prefix) :] or "active"
++                    break
++            records.append(
++                VirtualWorkspaceRecord(
++                    workspace_id=matched_id,
++                    image_ref=matched_ref,
++                    upperdir_path=ws_dir,
++                    dir_name=dname,
++                    exists_on_disk=True,
++                )
++            )
++        return records
++
+     def delete_workspace_upperdir(self, upperdir_path: Path) -> bool:
+         """Delete a virtual workspace upperdir strictly under harness_home/workspaces."""
+         ws_root = (self.harness_home / "workspaces").resolve()
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index 1feaf15..7633ec6 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -1628,6 +1628,166 @@ class EMHarnessApp(App[None]):
+                 level="error",
+             )
+ 
++    def _collect_reusable_virtual_workspaces(self) -> list[dict[str, str]]:
++        """List virtual workspaces from other chats (and unassigned on-disk upperdirs) for reuse."""
++        items: list[dict[str, str]] = []
++        seen_pairs: set[tuple[str, str]] = set()
++        active_img = str(getattr(self.mode_manager, "_workspace_image", "") or "").strip()
++        active_ws_id = str(getattr(self.mode_manager, "_workspace_session_id", "") or "").strip()
++        is_active_virtual = self.mode_manager.has_virtual_workspace()
++        store = self.mode_manager.get_oci_store()
++
++        for meta in self.history_store.list_virtual_workspace_sessions(limit=200):
++            ws_id = (meta.workspace_id or meta.session_id).strip()
++            img_ref = meta.workspace_image.strip()
++            if not ws_id or not img_ref:
++                continue
++            if meta.session_id == self.active_session_id:
++                continue
++            is_same_as_active = is_active_virtual and img_ref == active_img and ws_id == active_ws_id
++            on_disk = store.has_workspace_upperdir(img_ref, session_id=ws_id)
++            if not on_disk and store.get_image(img_ref) is None:
++                continue
++            seen_pairs.add((img_ref, ws_id))
++            title_clean = sanitize_terminal_text(meta.title).strip() or meta.session_id
++            active_tag = " [currently attached]" if is_same_as_active else ""
++            state_tag = "" if on_disk else " [lazy/new]"
++            label = f"{title_clean} ({meta.session_id}) · {img_ref} · ws={ws_id}{active_tag}{state_tag}"
++            items.append(
++                {
++                    "key": f"chat:{meta.session_id}",
++                    "label": label,
++                    "source_session_id": meta.session_id,
++                    "image_ref": img_ref,
++                    "workspace_id": ws_id,
++                    "title": title_clean,
++                }
++            )
++
++        for rec in store.list_virtual_workspace_records():
++            if not rec.image_ref:
++                continue
++            pair = (rec.image_ref, rec.workspace_id)
++            if pair in seen_pairs:
++                continue
++            if is_active_virtual and rec.image_ref == active_img and rec.workspace_id == active_ws_id:
++                continue
++            seen_pairs.add(pair)
++            items.append(
++                {
++                    "key": f"disk:{rec.dir_name}",
++                    "label": f"[on disk] {rec.image_ref} · ws={rec.workspace_id}",
++                    "source_session_id": "",
++                    "image_ref": rec.image_ref,
++                    "workspace_id": rec.workspace_id,
++                    "title": rec.dir_name,
++                }
++            )
++        return items
++
++    def _resolve_virtual_workspace_target(self, identifier: str) -> dict[str, str] | None:
++        """Resolve a chat session_id, workspace_id, title, or disk dir name into virtual workspace info."""
++        needle = identifier.strip()
++        if not needle:
++            return None
++        meta = self.history_store.find_virtual_workspace_session(needle)
++        if meta is not None:
++            return {
++                "source_session_id": meta.session_id,
++                "image_ref": meta.workspace_image,
++                "workspace_id": meta.workspace_id or meta.session_id,
++                "title": meta.title,
++            }
++        for item in self._collect_reusable_virtual_workspaces():
++            if needle in {item["workspace_id"], item["source_session_id"], item["key"], item["title"]}:
++                return item
++        return None
++
++    def _use_virtual_workspace_from_chat(
++        self,
++        *,
++        source_session_id: str | None = None,
++        image_ref: str = "",
++        workspace_id: str = "",
++        clone: bool = False,
++    ) -> bool:
++        """Attach (or clone) another chat's virtual workspace onto the currently active chat."""
++        source_label = ""
++        resolved_image = image_ref.strip()
++        resolved_ws_id = workspace_id.strip()
++        if source_session_id:
++            meta = self.history_store.get_session_meta(source_session_id)
++            if meta is None or not meta.has_virtual_workspace:
++                self._append_notice(
++                    f"[oci] Chat '{sanitize_terminal_text(source_session_id)}' does not have a virtual workspace.",
++                    level="warning",
++                )
++                return False
++            resolved_image = meta.workspace_image.strip()
++            resolved_ws_id = (meta.workspace_id or meta.session_id).strip()
++            source_label = f"chat '{sanitize_terminal_text(meta.title)}' ({meta.session_id})"
++        if not resolved_image or not resolved_ws_id:
++            self._append_notice("[oci] Missing virtual workspace image or workspace ID.", level="error")
++            return False
++
++        cur_sid = (
++            self._ensure_regular_session()
++            if self.mode_manager.active_mode.metadata.name != "customization"
++            else None
++        )
++        try:
++            if clone:
++                import secrets as _secrets
++
++                target_ws_id = (
++                    cur_sid
++                    if (cur_sid and cur_sid != resolved_ws_id)
++                    else f"ws-{_secrets.token_hex(3)}"
++                )
++                runner, cloned_upper = self.mode_manager.clone_virtual_workspace(
++                    resolved_image,
++                    source_workspace_id=resolved_ws_id,
++                    target_workspace_id=target_ws_id,
++                    mount_mode=self.settings.workspace_mount_mode,
++                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
++                )
++                action_msg = (
++                    f"[oci] Cloned virtual workspace from {source_label or resolved_ws_id} "
++                    f"({sanitize_terminal_text(runner.image_ref)}) into new workspace id="
++                    f"{sanitize_terminal_text(target_ws_id)} at {sanitize_terminal_text(str(cloned_upper))}."
++                )
++            else:
++                runner = self.mode_manager.attach_virtual_workspace(
++                    resolved_image,
++                    workspace_id=resolved_ws_id,
++                    mount_mode=self.settings.workspace_mount_mode,
++                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
++                    allow_network=False,
++                )
++                action_msg = (
++                    f"[oci] Using virtual workspace from {source_label or resolved_ws_id}: "
++                    f"{sanitize_terminal_text(runner.image_ref)} (ws={sanitize_terminal_text(resolved_ws_id)})."
++                )
++            self.settings.workspace_backend = "oci" if runner is not None else "host"
++            if runner is not None:
++                self.settings.workspace_image = runner.image_ref
++            save_settings(self.settings, harness_home=self.harness_home)
++            self._sync_active_session_workspace()
++            self.memory_manager.unload_unused(
++                mode_manager=self.mode_manager,
++                messages=self.mode_manager.conversation,
++            )
++            self._append_notice(action_msg, level="success")
++            self._refresh_status_bar()
++            self._refresh_context_bar()
++            return True
++        except Exception as exc:
++            self._append_notice(
++                f"[oci] Failed to attach virtual workspace: {sanitize_terminal_text(str(exc))}",
++                level="error",
++            )
++            return False
++
+     def _attach_virtual_workspace_image(self, image_ref: str) -> None:
+         """Attach an existing local OCI image as this chat's virtual workspace."""
+         sid = self._ensure_regular_session() if self.mode_manager.active_mode.metadata.name != "customization" else None
+@@ -1740,6 +1900,20 @@ class EMHarnessApp(App[None]):
+                         str(picked.get("tar_path") or ""),
+                         image_name=str(picked.get("image_name") or ""),
+                     )
++                elif act == "attach_chat_workspace":
++                    self._use_virtual_workspace_from_chat(
++                        source_session_id=str(picked.get("source_session_id") or "") or None,
++                        image_ref=str(picked.get("image_ref") or ""),
++                        workspace_id=str(picked.get("workspace_id") or ""),
++                        clone=False,
++                    )
++                elif act == "clone_chat_workspace":
++                    self._use_virtual_workspace_from_chat(
++                        source_session_id=str(picked.get("source_session_id") or "") or None,
++                        image_ref=str(picked.get("image_ref") or ""),
++                        workspace_id=str(picked.get("workspace_id") or ""),
++                        clone=True,
++                    )
+                 elif act == "use_image":
+                     self._attach_virtual_workspace_image(str(picked.get("image_ref") or ""))
+                 elif act == "export_workspace":
+@@ -1764,11 +1938,13 @@ class EMHarnessApp(App[None]):
+             self._restore_composer_focus()
+ 
+         ws_info = self._workspace_mode_info()
++        chat_workspaces = self._collect_reusable_virtual_workspaces()
+         self.push_screen(
+             WorkspacePickerModal(
+                 self.workspace,
+                 active_oci_image=active_img,
+                 available_oci_images=available_imgs,
++                available_chat_workspaces=chat_workspaces,
+                 can_export_virtual=self.mode_manager.has_virtual_workspace(),
+                 default_export_path=default_export,
+                 effective_workspace=Path(ws_info["effective_path"]),
+@@ -2375,6 +2551,11 @@ class EMHarnessApp(App[None]):
+                 self._start_new_chat()
+             elif action == "open" and result.get("session_id"):
+                 self._load_chat_session(result["session_id"])
++            elif action == "use_workspace" and result.get("session_id"):
++                self._use_virtual_workspace_from_chat(
++                    source_session_id=result["session_id"],
++                    clone=False,
++                )
+             elif action == "export_workspace" and result.get("session_id"):
+                 self._export_virtual_workspace(session_id=result["session_id"])
+             elif action == "delete" and result.get("session_id"):
+@@ -2408,13 +2589,22 @@ class EMHarnessApp(App[None]):
+         self._pending_title_session_id = None
+         self._pending_title_user_text = ""
+         self._last_cache_telemetry = None
++        detached_ws = False
++        if self.mode_manager.has_virtual_workspace():
++            self.mode_manager.set_workspace_image(None)
++            detached_ws = True
+         self.clear_pending_attachments()
+         self._clear_chat_view()
+         report = self.memory_manager.unload_unused(
+             mode_manager=self.mode_manager, messages=self.mode_manager.conversation
+         )
++        ws_hint = (
++            " Detached previous virtual workspace (use Workspace or F5 Chats -> Use WS to reuse it)."
++            if detached_ws
++            else ""
++        )
+         self._append_notice(
+-            f"[new chat] Started a fresh conversation (unloaded memory; RAM {report.rss_mb:.1f}MB).",
++            f"[new chat] Started a fresh conversation (unloaded memory; RAM {report.rss_mb:.1f}MB).{ws_hint}",
+             level="info",
+         )
+         self._append_loaded_mcp_notices()
+@@ -2657,7 +2847,25 @@ class EMHarnessApp(App[None]):
+         self._refresh_status_bar()
+ 
+     def _create_llm_provider(self) -> Any:
+-        return create_provider(self.settings.llm, self.vault)
++        from em_harness.llm.base import get_shared_api_pacer
++
++        def _on_api_wait(seconds: float) -> None:
++            if self._busy:
++                self._set_banner_phase(f"API break ({seconds:.1f}s cooldown before send)")
++
++        pacer = get_shared_api_pacer(
++            self.settings.llm.base_url or "default",
++            min_delay_seconds=self.settings.api_delay_min_seconds,
++            max_delay_seconds=self.settings.api_delay_max_seconds,
++            on_wait=_on_api_wait,
++        )
++        return create_provider(
++            self.settings.llm,
++            self.vault,
++            api_delay_min_seconds=self.settings.api_delay_min_seconds,
++            api_delay_max_seconds=self.settings.api_delay_max_seconds,
++            api_pacer=pacer,
++        )
+ 
+     async def _submit_composer_input(self) -> None:
+         try:
+@@ -3229,7 +3437,7 @@ class EMHarnessApp(App[None]):
+         if cmd == "/help":
+             self._append_notice(
+                 "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
+-                "/settings | /workspace [status|path|create ubuntu|import <tar> [tag]|export [tar]|host] | /workspace-image [image|host] | /rtl [auto|rtl|ltr|shape on|off] | /manager | /agents | /agent [list|inspect <id>|spawn|stop|broadcast|purge] | /provider [list|use <id> [model]] | "
++                "/settings | /workspace [status|list|use <id>|clone <id>|path|create ubuntu|import <tar> [tag]|export [tar]|host] | /workspace-image [image|host] | /rtl [auto|rtl|ltr|shape on|off] | /manager | /agents | /agent [list|inspect <id>|spawn|stop|broadcast|purge] | /provider [list|use <id> [model]] | "
+                 "/model [model_id] | /secrets | /modes | /mode <base|agent|documents|explorer|customization|...> | "
+                 "/eval [mode] | /attach [path] | /detach [idx|all] | /attachments | /edit <idx> <new text> | /delete <idx> | "
+                 "/chats | /new | /rename <title> | /thinking [on|off|show|hide|low|medium|high] | /compact | "
+@@ -3313,6 +3521,42 @@ class EMHarnessApp(App[None]):
+                         level="info",
+                     )
+                 return
++            if sub in {"list", "chats"}:
++                items = self._collect_reusable_virtual_workspaces()
++                if not items:
++                    self._append_notice(
++                        "[workspace] No other virtual workspaces found across saved chats or on disk.",
++                        level="info",
++                    )
++                else:
++                    lines = ["[workspace] Available virtual workspaces from other chats / disk:"]
++                    for item in items:
++                        lines.append(f"  - {item['label']}")
++                    lines.append("Use `/workspace use <session_or_ws_id>` or `/workspace clone <session_or_ws_id>`.")
++                    self._append_notice("\n".join(lines), level="info")
++                return
++            if sub in {"use", "attach", "clone"}:
++                if len(parts) < 3:
++                    self._append_notice(
++                        f"[error] Usage: /workspace {sub} <session_id_or_workspace_id>",
++                        level="error",
++                    )
++                    return
++                target_id = cmd_line.split(None, 2)[2].strip()
++                resolved = self._resolve_virtual_workspace_target(target_id)
++                if resolved is None:
++                    self._append_notice(
++                        f"[oci] No virtual workspace found matching '{sanitize_terminal_text(target_id)}'. Run `/workspace list` to inspect available IDs.",
++                        level="warning",
++                    )
++                    return
++                self._use_virtual_workspace_from_chat(
++                    source_session_id=resolved.get("source_session_id") or None,
++                    image_ref=resolved.get("image_ref", ""),
++                    workspace_id=resolved.get("workspace_id", ""),
++                    clone=(sub == "clone"),
++                )
++                return
+             if sub == "create":
+                 target_kind = parts[2].lower() if len(parts) >= 3 else "ubuntu"
+                 if target_kind in {"ubuntu", "empty", "docker"}:
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index c2482a5..0c0ad37 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -780,6 +780,10 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                 with Horizontal():
+                     yield Input(value=str(self._settings.tool_timeout_seconds), id="set-tool-timeout")
+                     yield Input(value=str(self._settings.tool_max_memory_mb), id="set-tool-mem")
++                yield Static("API Message Break Min / Max (seconds between sending each message)", classes="field-label")
++                with Horizontal():
++                    yield Input(value=str(self._settings.api_delay_min_seconds), id="set-api-delay-min")
++                    yield Input(value=str(self._settings.api_delay_max_seconds), id="set-api-delay-max")
+                 yield Static("Max TUI Scrollback Lines (lower = less RAM)", classes="field-label")
+                 yield Input(value=str(self._settings.max_scrollback_lines), id="set-scrollback")
+                 yield Static("TUI Text Direction (Persian / Arabic / Mixed RTL-LTR)", classes="field-label")
+@@ -1347,6 +1351,12 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+             canon_ws = canonicalize_workspace(workspace_raw)
+             tool_timeout = float(self.query_one("#set-tool-timeout", Input).value.strip())
+             tool_mem = int(self.query_one("#set-tool-mem", Input).value.strip())
++            api_delay_min = float(self.query_one("#set-api-delay-min", Input).value.strip())
++            api_delay_max = float(self.query_one("#set-api-delay-max", Input).value.strip())
++            if api_delay_min < 0 or api_delay_max < 0:
++                raise ValueError("API message break seconds cannot be negative.")
++            if api_delay_max < api_delay_min:
++                raise ValueError("API message break max must be >= min seconds.")
+             scrollback = int(self.query_one("#set-scrollback", Input).value.strip())
+             text_direction = str(self.query_one("#set-text-direction", Select).value or "auto")
+             if text_direction not in ("auto", "rtl", "ltr"):
+@@ -1369,6 +1379,8 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                         "shell_timeout_seconds": None,
+                         "tool_timeout_seconds": tool_timeout,
+                         "tool_max_memory_mb": tool_mem,
++                        "api_delay_min_seconds": api_delay_min,
++                        "api_delay_max_seconds": api_delay_max,
+                         "max_scrollback_lines": scrollback,
+                         "text_direction": text_direction,
+                         "rtl_shaping_enabled": rtl_shaping_enabled,
+@@ -2623,6 +2635,12 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
+                     with Horizontal(classes="chat-row"):
+                         yield Button("Open", id=f"open--{meta.session_id}", variant="success")
+                         if meta.has_virtual_workspace:
++                            if meta.session_id != self._active_session_id:
++                                yield Button(
++                                    "Use WS",
++                                    id=f"use-ws--{meta.session_id}",
++                                    variant="warning",
++                                )
+                             yield Button(
+                                 "Export WS",
+                                 id=f"export-ws--{meta.session_id}",
+@@ -2650,6 +2668,8 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
+             self.dismiss({"action": "new"})
+         elif bid.startswith("open--"):
+             self.dismiss({"action": "open", "session_id": bid[len("open--") :]})
++        elif bid.startswith("use-ws--"):
++            self.dismiss({"action": "use_workspace", "session_id": bid[len("use-ws--") :]})
+         elif bid.startswith("export-ws--"):
+             self.dismiss({"action": "export_workspace", "session_id": bid[len("export-ws--") :]})
+         elif bid.startswith("del--"):
+@@ -3512,6 +3532,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         *,
+         active_oci_image: str | None = None,
+         available_oci_images: list[str] | None = None,
++        available_chat_workspaces: list[dict[str, str]] | None = None,
+         can_export_virtual: bool = False,
+         default_export_path: str = "",
+         effective_workspace: Path | None = None,
+@@ -3528,6 +3549,12 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         )
+         self._workspace_session_id = sanitize_terminal_text(workspace_session_id).strip()
+         self._available_oci_images = list(available_oci_images or [])
++        self._available_chat_workspaces = list(available_chat_workspaces or [])
++        self._chat_ws_by_key = {
++            str(item.get("key") or ""): item
++            for item in self._available_chat_workspaces
++            if item.get("key")
++        }
+         self._can_export_virtual = bool(can_export_virtual or self._active_oci_image)
+         self._default_export_path = default_export_path.strip() or str(
+             self._current_workspace / "em-workspace-export.tar"
+@@ -3626,6 +3653,35 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                         id="btn-ws-host-mode",
+                         variant="success",
+                     )
++            if self._available_chat_workspaces:
++                chat_ws_opts = [
++                    (
++                        sanitize_terminal_text(str(item.get("label") or item["key"])),
++                        str(item["key"]),
++                    )
++                    for item in self._available_chat_workspaces
++                    if item.get("key")
++                ]
++                yield Static(
++                    "Reuse virtual workspace from another chat (share live files or clone a copy):",
++                    markup=False,
++                )
++                with Horizontal(classes="ws-virtual-row"):
++                    yield Select(
++                        chat_ws_opts,
++                        allow_blank=True,
++                        prompt="Select another chat's virtual workspace...",
++                        id="ws-chat-ws-select",
++                    )
++                    yield Button(
++                        "Attach Chat Workspace",
++                        id="btn-ws-attach-chat-ws",
++                        variant="primary",
++                    )
++                    yield Button(
++                        "Clone to This Chat",
++                        id="btn-ws-clone-chat-ws",
++                    )
+             if self._available_oci_images:
+                 img_opts = [(img, img) for img in self._available_oci_images]
+                 with Horizontal(classes="ws-virtual-row"):
+@@ -3830,6 +3886,32 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             except Exception:
+                 canon = self._current_workspace
+             self.dismiss({"action": "use_host", "workspace": str(canon)})
++        elif bid in {"btn-ws-attach-chat-ws", "btn-ws-clone-chat-ws"}:
++            try:
++                sel = self.query_one("#ws-chat-ws-select", Select)
++                if _is_blank_select_value(sel.value):
++                    self.query_one("#ws-error", Static).update(
++                        "Select a virtual workspace from another chat first."
++                    )
++                    return
++                chosen = self._chat_ws_by_key.get(str(sel.value))
++                if not chosen:
++                    self.query_one("#ws-error", Static).update("Selected virtual workspace not found.")
++                    return
++                self.dismiss(
++                    {
++                        "action": "clone_chat_workspace"
++                        if bid == "btn-ws-clone-chat-ws"
++                        else "attach_chat_workspace",
++                        "source_session_id": chosen.get("source_session_id", ""),
++                        "image_ref": chosen.get("image_ref", ""),
++                        "workspace_id": chosen.get("workspace_id", ""),
++                    }
++                )
++            except NoMatches:
++                self.query_one("#ws-error", Static).update(
++                    "No virtual workspaces from other chats are available yet."
++                )
+         elif bid == "btn-ws-use-image":
+             try:
+                 sel = self.query_one("#ws-oci-image-select", Select)
+diff --git a/tests/test_rsi_gates.py b/tests/test_rsi_gates.py
+index 2e02964..688e28f 100644
+--- a/tests/test_rsi_gates.py
++++ b/tests/test_rsi_gates.py
+@@ -36,10 +36,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_five_module_mode_metadata_and_version_zero_new_deps() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.4"' in pyproject_text
++    assert 'version = "0.3.5"' in pyproject_text
+     # Ensure zero Docker/container/extra third-party deps were added
+     assert "docker" not in pyproject_text.lower()
+     assert "podman" not in pyproject_text.lower()
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 15df313..2344c28 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.4"' in pyproject_text
++    assert 'version = "0.3.5"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.3.4" in app._format_status_bar()
++        assert "v0.3.5" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
+index 592f790..81a76ac 100644
+--- a/tests/test_upgrade_conversation_editing.py
++++ b/tests/test_upgrade_conversation_editing.py
+@@ -278,8 +278,8 @@ def test_release_version_bumped_to_v021() -> None:
+     from em_harness import __version__
+ 
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.4"
+-    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.5"
++    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.1 Highlights" in readme
+     assert "v0.3.1" in readme
+diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
+index 3aeaca9..52c4179 100644
+--- a/tests/test_v0110_audit_fixes.py
++++ b/tests/test_v0110_audit_fixes.py
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+index a9f2637..91aac24 100644
+--- a/tests/test_v0111_ux_models_titles_errors.py
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
+ 
+ 
+ def test_v0111_version_metadata() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.1.11 Highlights" in readme
+     assert "v0.1.11" in readme
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index 47d1d0b..4687b3a 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.4"' in pyproject_text
++    assert 'version = "0.3.5"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index ebf5ff8..8eb7e55 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.4"' in pyproject_text
++    assert 'version = "0.3.5"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index e3c1675..5a776db 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.4"' in pyproject_text
++    assert 'version = "0.3.5"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index 79f53d5..c317f55 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.4"' in pyproject_text
++    assert 'version = "0.3.5"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -369,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.3.4" in ver_proc.stdout
++    assert "0.3.5" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index 209948c..a40aeed 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.4"' in pyproject_text
++    assert 'version = "0.3.5"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index e2ebd11..f6a72b5 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,11 +215,11 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.4"' in pyproject_text
++    assert 'version = "0.3.5"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index a27efe5..5ef7738 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,8 +151,8 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.4"
+-    assert 'version = "0.3.4"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.5"
++    assert 'version = "0.3.5"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
+index 5af44f0..b7ec558 100644
+--- a/tests/test_v022_fixes_and_features.py
++++ b/tests/test_v022_fixes_and_features.py
+@@ -49,8 +49,8 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ def test_release_version_bumped_to_v022() -> None:
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.4"
+-    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.5"
++    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.2 Highlights" in readme
+     assert "v0.2.2" in readme
+diff --git a/tests/test_v033_features.py b/tests/test_v033_features.py
+index 9594d11..dc83ce7 100644
+--- a/tests/test_v033_features.py
++++ b/tests/test_v033_features.py
+@@ -91,7 +91,7 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_v033_version_and_standalone_packaging() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     assert "manager" in IMMUTABLE_MODES
+ 
+ 
+diff --git a/tests/test_v034_workspace_and_team_visibility.py b/tests/test_v034_workspace_and_team_visibility.py
+index 35e3327..78e28ee 100644
+--- a/tests/test_v034_workspace_and_team_visibility.py
++++ b/tests/test_v034_workspace_and_team_visibility.py
+@@ -1,4 +1,4 @@
+-"""Verification tests for EM Harness v0.3.4:
++"""Verification tests for EM Harness v0.3.5:
+ 1. Unmistakable Actual (Host) vs Virtual (OCI) workspace mode visibility & clean switching
+    (status bar, action bar button, composer meta bar, WorkspacePickerModal active banner &
+    section highlighting, /workspace status, and switching back to Actual host workspace).
+@@ -73,9 +73,9 @@ class _TrackedWorkerProvider(LLMProvider):
+ 
+ 
+ def test_v034_version_matches_pyproject() -> None:
+-    assert __version__ == "0.3.4"
++    assert __version__ == "0.3.5"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/test_v035_cross_chat_workspaces_and_api_delay.py b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+new file mode 100644
+index 0000000..4f723aa
+--- /dev/null
++++ b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+@@ -0,0 +1,290 @@
++"""Verification tests for EM Harness v0.3.5:
++  1. Reuse virtual workspaces from other chats in other chats (attach live or clone),
++     across WorkspacePickerModal, ChatHistoryModal ('Use WS'), and `/workspace list|use|clone`.
++  2. Random 2~5 seconds break between sending each message (user messages, tool results,
++     compaction, titling, and all API sends) across OpenAI, Anthropic, and Gemini adapters.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++from pathlib import Path
++from typing import Any
++
++import httpx
++import pytest
++from textual.widgets import Button, Select
++
++from em_harness import __version__
++from em_harness.config import HarnessSettings, ProviderSettings
++from em_harness.llm.anthropic_compat import AnthropicCompatibleProvider
++from em_harness.llm.base import (
++    APIMessagePacer,
++    Message,
++    ToolDefinition,
++    get_shared_api_pacer,
++    reset_shared_api_pacers,
++)
++from em_harness.llm.factory import create_provider
++from em_harness.llm.gemini_compat import GeminiCompatibleProvider
++from em_harness.llm.openai_compat import OpenAICompatibleProvider
++from em_harness.modes.manager import ModeManager
++from em_harness.security.secrets import SecretVault
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.modals import ChatHistoryModal, WorkspacePickerModal
++from em_harness.versioning.git_store import DulwichConfigStore
++
++
++def test_v035_version_and_default_api_delay_settings() -> None:
++    assert __version__ == "0.3.5"
++    settings = HarnessSettings()
++    assert settings.api_delay_min_seconds == 2.0
++    assert settings.api_delay_max_seconds == 5.0
++
++
++@pytest.mark.asyncio
++async def test_api_pacer_enforces_random_2_to_5s_break_between_messages() -> None:
++    now = 100.0
++    sleeps: list[float] = []
++    drawn_bounds: list[tuple[float, float]] = []
++
++    def _clock() -> float:
++        return now
++
++    async def _sleep(dt: float) -> None:
++        nonlocal now
++        sleeps.append(dt)
++        now += dt
++
++    def _rng(lo: float, hi: float) -> float:
++        drawn_bounds.append((lo, hi))
++        return 3.4 if len(drawn_bounds) % 2 == 1 else 4.2
++
++    pacer = APIMessagePacer(
++        min_delay_seconds=2.0,
++        max_delay_seconds=5.0,
++        clock=_clock,
++        sleep_fn=_sleep,
++        rng_fn=_rng,
++    )
++
++    # First message goes immediately; subsequent sends wait within [2.0, 5.0]
++    w0 = await pacer.wait_before_send()
++    assert w0 == 0.0
++    pacer.mark_completed()
++
++    # Simulate immediate tool result send 0.1s later -> sleeps remaining ~3.3s/4.1s
++    now += 0.1
++    w1 = await pacer.wait_before_send()
++    assert 2.0 <= (w1 + 0.1) <= 5.0
++    assert sleeps and sleeps[-1] == pytest.approx(w1)
++    pacer.mark_completed()
++
++    # Simulate another follow-up user message 1.0s later -> sleeps remaining gap
++    now += 1.0
++    w2 = await pacer.wait_before_send()
++    assert 2.0 <= (w2 + 1.0) <= 5.0
++    assert all(lo == 2.0 and hi == 5.0 for lo, hi in drawn_bounds)
++
++
++@pytest.mark.asyncio
++async def test_providers_pace_user_messages_and_tool_results_across_adapters() -> None:
++    reset_shared_api_pacers()
++    now = 10.0
++    recorded_waits: list[float] = []
++
++    async def _fake_sleep(dt: float) -> None:
++        nonlocal now
++        recorded_waits.append(dt)
++        now += dt
++
++    pacer = APIMessagePacer(
++        min_delay_seconds=2.0,
++        max_delay_seconds=5.0,
++        clock=lambda: now,
++        sleep_fn=_fake_sleep,
++        rng_fn=lambda lo, hi: 2.5,
++    )
++
++    call_count = 0
++
++    def _oa_handler(request: httpx.Request) -> httpx.Response:
++        nonlocal call_count
++        call_count += 1
++        if call_count == 1:
++            return httpx.Response(
++                200,
++                json={
++                    "model": "gpt-4o",
++                    "choices": [
++                        {
++                            "finish_reason": "tool_calls",
++                            "message": {
++                                "content": "",
++                                "tool_calls": [
++                                    {
++                                        "id": "call_1",
++                                        "type": "function",
++                                        "function": {
++                                            "name": "list_modes",
++                                            "arguments": "{}",
++                                        },
++                                    }
++                                ],
++                            },
++                        }
++                    ],
++                },
++            )
++        return httpx.Response(
++            200,
++            json={
++                "model": "gpt-4o",
++                "choices": [
++                    {"finish_reason": "stop", "message": {"role": "assistant", "content": "All done"}}
++                ],
++            },
++        )
++
++    oa = OpenAICompatibleProvider(
++        base_url="https://api.example.test/v1",
++        model="gpt-4o",
++        api_key="sk-test",
++        http_transport=httpx.MockTransport(_oa_handler),
++        api_pacer=pacer,
++    )
++    # Round 1 (user message) + Round 2 (tool results)
++    r1 = await oa.complete(
++        system_prompt="sys",
++        messages=[Message(role="user", content="check modes")],
++        tools=[ToolDefinition(name="list_modes", description="list", input_schema={"type": "object"})],
++    )
++    assert len(r1.tool_calls) == 1
++    r2 = await oa.complete(
++        system_prompt="sys",
++        messages=[
++            Message(role="user", content="check modes"),
++            Message(role="assistant", content="", tool_calls=r1.tool_calls),
++            Message(role="tool", content="[]", tool_call_id="call_1", tool_name="list_modes"),
++        ],
++    )
++    assert r2.content == "All done"
++    assert recorded_waits == [pytest.approx(2.5)]
++
++    # Anthropic and Gemini adapters also respect the shared pacer (including titling)
++    ant = AnthropicCompatibleProvider(
++        base_url="https://api.example.test/v1",
++        model="claude-sonnet-4-20250514",
++        api_key="k",
++        http_transport=httpx.MockTransport(
++            lambda _req: httpx.Response(
++                200,
++                json={"content": [{"type": "text", "text": "Title"}], "stop_reason": "end_turn"},
++            )
++        ),
++        api_pacer=pacer,
++    )
++    gem = GeminiCompatibleProvider(
++        base_url="https://api.example.test/v1beta",
++        model="gemini-2.5-pro",
++        api_key="k",
++        http_transport=httpx.MockTransport(
++            lambda _req: httpx.Response(
++                200,
++                json={"candidates": [{"content": {"parts": [{"text": "gem"}]}, "finishReason": "STOP"}]},
++            )
++        ),
++        api_pacer=pacer,
++    )
++    await ant.generate_title(system_prompt="s", user_prompt="u")
++    await gem.complete(system_prompt="s", messages=[Message(role="user", content="hi")])
++    assert len(recorded_waits) == 3
++    assert all(2.0 <= w <= 5.0 for w in recorded_waits)
++
++    # create_provider configures 2~5s shared pacer automatically
++    reset_shared_api_pacers()
++    vault = SecretVault(fallback_path=Path("/tmp/nonexistent-v035-vault.json"), use_keyring=False)
++    created = create_provider(ProviderSettings(), vault)
++    assert created._api_pacer is not None
++    assert created._api_pacer.min_delay_seconds == 2.0
++    assert created._api_pacer.max_delay_seconds == 5.0
++
++
++@pytest.mark.asyncio
++async def test_reuse_and_clone_virtual_workspace_across_chats(tmp_path: Path) -> None:
++    ws = tmp_path / "host_ws"
++    ws.mkdir()
++    home = tmp_path / ".em-harness"
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++
++    async with app.run_test(size=(140, 44)) as pilot:
++        await pilot.pause()
++
++        # 1. Chat A creates an empty Ubuntu virtual workspace and writes a file inside it
++        await app._handle_slash_command("/workspace create ubuntu")
++        await pilot.pause()
++        chat_a_id = app.active_session_id
++        assert chat_a_id is not None
++        assert app.mode_manager.has_virtual_workspace() is True
++        eff_a = app.mode_manager.effective_workspace()
++        (eff_a / "shared_artifact.txt").write_text("from chat A\n", encoding="utf-8")
++
++        # 2. Start Chat B -> previous virtual workspace is cleanly detached; Chat B can attach Chat A's virtual workspace
++        await app._handle_slash_command("/new")
++        await pilot.pause()
++        assert app.active_session_id is None
++        assert app.mode_manager.has_virtual_workspace() is False
++
++        # Open WorkspacePickerModal and attach Chat A's virtual workspace
++        await pilot.click("#btn-workspace")
++        await pilot.pause()
++        assert isinstance(app.screen, WorkspacePickerModal)
++        sel = app.screen.query_one("#ws-chat-ws-select", Select)
++        sel.value = f"chat:{chat_a_id}"
++        await pilot.click("#btn-ws-attach-chat-ws")
++        await pilot.pause()
++
++        chat_b_id = app.active_session_id
++        assert chat_b_id is not None and chat_b_id != chat_a_id
++        assert app.mode_manager.has_virtual_workspace() is True
++        eff_b = app.mode_manager.effective_workspace()
++        assert (eff_b / "shared_artifact.txt").read_text(encoding="utf-8") == "from chat A\n"
++        (eff_b / "from_chat_b.txt").write_text("written in chat B\n", encoding="utf-8")
++
++        meta_b = app.history_store.get_session_meta(chat_b_id)
++        assert meta_b is not None and meta_b.has_virtual_workspace is True
++        assert meta_b.workspace_id == chat_a_id
++
++        # 3. Start Chat C and use ChatHistoryModal's 'Use WS' button to attach Chat A's virtual workspace
++        await app._handle_slash_command("/new")
++        await pilot.pause()
++        await pilot.click("#btn-chats")
++        await pilot.pause()
++        assert isinstance(app.screen, ChatHistoryModal)
++        await pilot.click(f"#use-ws--{chat_a_id}")
++        await pilot.pause()
++        chat_c_id = app.active_session_id
++        assert chat_c_id is not None and chat_c_id not in {chat_a_id, chat_b_id}
++        eff_c = app.mode_manager.effective_workspace()
++        assert (eff_c / "from_chat_b.txt").read_text(encoding="utf-8") == "written in chat B\n"
++
++        # 4. Clone Chat A's virtual workspace into Chat D via `/workspace clone` and verify isolation
++        await app._handle_slash_command("/new")
++        await pilot.pause()
++        await app._handle_slash_command(f"/workspace clone {chat_a_id}")
++        await pilot.pause()
++        chat_d_id = app.active_session_id
++        assert chat_d_id is not None and chat_d_id not in {chat_a_id, chat_b_id, chat_c_id}
++        eff_d = app.mode_manager.effective_workspace()
++        assert (eff_d / "shared_artifact.txt").read_text(encoding="utf-8") == "from chat A\n"
++        (eff_d / "only_in_d.txt").write_text("isolated clone\n", encoding="utf-8")
++        assert not (eff_a / "only_in_d.txt").exists()
++
++        # 5. Re-loading Chat B restores Chat A's shared virtual workspace automatically
++        app._load_chat_session(chat_b_id)
++        await pilot.pause()
++        assert app.mode_manager.has_virtual_workspace() is True
++        assert getattr(app.mode_manager, "_workspace_session_id", "") == chat_a_id
++        assert (app.mode_manager.effective_workspace() / "shared_artifact.txt").is_file()
++        assert not (app.mode_manager.effective_workspace() / "only_in_d.txt").exists()
