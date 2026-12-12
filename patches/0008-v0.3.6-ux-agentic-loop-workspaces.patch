@@ -3002,7 +3002,7 @@ index a40aeed..bee4a84 100644
  
  def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
 diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
-index f6a72b5..ea1a381 100644
+index f6a72b5..dd0b2e6 100644
 --- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
 +++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
 @@ -215,11 +215,11 @@ class _ToolInspectorLLM(LLMProvider):
@@ -3019,6 +3019,23 @@ index f6a72b5..ea1a381 100644
      readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
          encoding="utf-8"
      )
+@@ -333,8 +333,14 @@ async def test_tui_modes_panel_adds_mcp_shows_tool_list_and_exposes_to_new_chat(
+             )
+         )
+         save_mcp_btn = app.screen.query_one("#btn-save-mcp-json", Button)
+-        save_mcp_btn.scroll_visible(animate=False)
+-        await pilot.pause()
++        for _ in range(10):
++            save_mcp_btn.scroll_visible(animate=False, immediate=True)
++            await pilot.pause()
++            if (
++                0 <= save_mcp_btn.region.y
++                and save_mcp_btn.region.bottom <= app.screen.size.height
++            ):
++                break
+         await pilot.click("#btn-save-mcp-json")
+         await _wait_until(
+             lambda: bool(app.mode_manager.get_mode_inventory("base").mcp_servers)
 diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
 index 5ef7738..f68237d 100644
 --- a/tests/test_v019_mcp_tools_skills_header_compact.py
@@ -3093,10 +3110,10 @@ index 0b9c8f2..16f04ce 100644
      assert settings.api_delay_max_seconds == 5.0
 diff --git a/tests/test_v036_features.py b/tests/test_v036_features.py
 new file mode 100644
-index 0000000..0a1dda6
+index 0000000..3ef8a44
 --- /dev/null
 +++ b/tests/test_v036_features.py
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,412 @@
 +"""Verification tests for EM Harness v0.3.6:
 +  1. Copyable code parts in both user messages and LLM responses (.msg-code-bar / Copy Code).
 +  2. Mid-loop user messaging during an active agentic loop (#btn-send-queued / Enter while busy).
@@ -3435,7 +3452,10 @@ index 0000000..0a1dda6
 +        # Typing in #ws-path-input shows matching folders
 +        path_inp = app.screen.query_one("#ws-path-input", Input)
 +        path_inp.value = str(ws / "sub")
-+        await pilot.pause()
++        for _ in range(20):
++            await pilot.pause(0.02)
++            if dir_list.has_class("has-suggestions") and len(dir_list.children) >= 1:
++                break
 +        assert dir_list.has_class("has-suggestions")
 +        assert len(dir_list.children) >= 1
 +
