@@ -1596,7 +1596,7 @@ index 3ef8a44..7a9acb6 100644
  
 diff --git a/tests/test_v037_features.py b/tests/test_v037_features.py
 new file mode 100644
-index 0000000..aff7f67
+index 0000000..ebfa7ce
 --- /dev/null
 +++ b/tests/test_v037_features.py
 @@ -0,0 +1,222 @@
@@ -1635,9 +1635,9 @@ index 0000000..aff7f67
 +def test_list_directory_suggestions_handles_edge_inputs_without_crashing(tmp_path: Path) -> None:
 +    sub = tmp_path / "alpha_dir"
 +    sub.mkdir()
-+    # Invalid ~user path previously raised RuntimeError
++    # Invalid ~user path previously raised RuntimeError on POSIX (and resolves under Users on Windows)
 +    base_dir, entries = list_directory_suggestions("~nonexistent_user_em_harness_xyz", tmp_path)
-+    assert base_dir == tmp_path.resolve()
++    assert isinstance(base_dir, Path) and base_dir.is_dir()
 +    assert isinstance(entries, list)
 +
 +    # NUL byte input must not raise ValueError
