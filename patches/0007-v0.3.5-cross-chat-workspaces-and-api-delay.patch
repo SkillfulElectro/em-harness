@@ -1796,10 +1796,10 @@ index 35e3327..78e28ee 100644
  @pytest.mark.asyncio
 diff --git a/tests/test_v035_cross_chat_workspaces_and_api_delay.py b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
 new file mode 100644
-index 0000000..4f723aa
+index 0000000..0b9c8f2
 --- /dev/null
 +++ b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,291 @@
 +"""Verification tests for EM Harness v0.3.5:
 +  1. Reuse virtual workspaces from other chats in other chats (attach live or clone),
 +     across WorkspacePickerModal, ChatHistoryModal ('Use WS'), and `/workspace list|use|clone`.
@@ -1891,7 +1891,7 @@ index 0000000..4f723aa
 +
 +
 +@pytest.mark.asyncio
-+async def test_providers_pace_user_messages_and_tool_results_across_adapters() -> None:
++async def test_providers_pace_user_messages_and_tool_results_across_adapters(tmp_path: Path) -> None:
 +    reset_shared_api_pacers()
 +    now = 10.0
 +    recorded_waits: list[float] = []
@@ -2006,7 +2006,8 @@ index 0000000..4f723aa
 +
 +    # create_provider configures 2~5s shared pacer automatically
 +    reset_shared_api_pacers()
-+    vault = SecretVault(fallback_path=Path("/tmp/nonexistent-v035-vault.json"), use_keyring=False)
++    vault = SecretVault(fallback_path=tmp_path / "v035-vault.json", use_keyring=False)
++    vault.set_secret("OPENAI_API_KEY", "sk-test-v035")
 +    created = create_provider(ProviderSettings(), vault)
 +    assert created._api_pacer is not None
 +    assert created._api_pacer.min_delay_seconds == 2.0
