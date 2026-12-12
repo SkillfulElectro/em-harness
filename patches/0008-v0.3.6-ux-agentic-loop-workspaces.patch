@@ -174,7 +174,7 @@ index 79362c9..58ca8f6 100644
          if (
              self.active_mode.metadata.name == "customization"
 diff --git a/src/em_harness/sandbox/oci_store.py b/src/em_harness/sandbox/oci_store.py
-index 55d260f..2c88647 100644
+index 55d260f..295e2c0 100644
 --- a/src/em_harness/sandbox/oci_store.py
 +++ b/src/em_harness/sandbox/oci_store.py
 @@ -100,6 +100,7 @@ class VirtualWorkspaceRecord:
@@ -324,7 +324,7 @@ index 55d260f..2c88647 100644
 +        if target == ws_root:
 +            raise OCIImageError("File path cannot be empty.")
 +        target.parent.mkdir(parents=True, exist_ok=True)
-+        target.write_text(content, encoding="utf-8")
++        target.write_text(content, encoding="utf-8", newline="\n")
 +        return target
 +
 +    def delete_workspace_file(
@@ -350,7 +350,7 @@ index 55d260f..2c88647 100644
          self,
          image_ref: str,
 diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
-index 7633ec6..205b669 100644
+index 7633ec6..b9c03ab 100644
 --- a/src/em_harness/tui/app.py
 +++ b/src/em_harness/tui/app.py
 @@ -3,6 +3,7 @@
@@ -783,21 +783,25 @@ index 7633ec6..205b669 100644
          self._refresh_context_bar()
          self._refresh_status_bar()
  
-@@ -2903,12 +3162,7 @@ class EMHarnessApp(App[None]):
+@@ -2903,12 +3162,16 @@ class EMHarnessApp(App[None]):
          if self._compacting:
              self._append_notice("[compact] Please wait until compaction finishes.", level="warning")
              return False
 -        if self._busy:
--            self._append_notice(
--                "[busy] Model is still generating. Press Esc or click Stop to cancel first.",
--                level="warning",
--            )
--            return False
++        has_active_turn = (
++            self._active_turn_task is not None and not self._active_turn_task.done()
++        )
++        if self._busy and not has_active_turn:
+             self._append_notice(
+                 "[busy] Model is still generating. Press Esc or click Stop to cancel first.",
+                 level="warning",
+             )
+             return False
 +        # Allow user to send messages in the middle of an active agentic loop!
  
          if self._current_context_window() is None:
              self._append_notice(
-@@ -2931,6 +3185,31 @@ class EMHarnessApp(App[None]):
+@@ -2931,6 +3194,31 @@ class EMHarnessApp(App[None]):
              attachments=attached_files,
          )
          self.clear_pending_attachments()
@@ -829,7 +833,7 @@ index 7633ec6..205b669 100644
          self.mode_manager.conversation.append(user_msg)
          user_idx = len(self.mode_manager.conversation) - 1
          ctx_used, _, _ = self._current_chat_context()
-@@ -2969,6 +3248,13 @@ class EMHarnessApp(App[None]):
+@@ -2969,6 +3257,13 @@ class EMHarnessApp(App[None]):
          self._active_turn_task = asyncio.create_task(self._execute_active_turn())
          return True
  
@@ -843,7 +847,7 @@ index 7633ec6..205b669 100644
      def _clear_active_tool_exec_box(self) -> None:
          if self._active_tool_exec_box is not None:
              try:
-@@ -2990,6 +3276,8 @@ class EMHarnessApp(App[None]):
+@@ -2990,6 +3285,8 @@ class EMHarnessApp(App[None]):
          round_stream_content_chars = 0
          round_stream_tool_chars = 0
          round_final_stats_text = ""
@@ -852,7 +856,7 @@ index 7633ec6..205b669 100644
  
          try:
              if self._mcp_startup_task and not self._mcp_startup_task.done():
-@@ -3039,6 +3327,8 @@ class EMHarnessApp(App[None]):
+@@ -3039,6 +3336,8 @@ class EMHarnessApp(App[None]):
                  round_stream_content_chars = 0
                  round_stream_tool_chars = 0
                  round_final_stats_text = ""
@@ -861,7 +865,7 @@ index 7633ec6..205b669 100644
                  round_base_ctx_tokens, _, _ = self._current_chat_context()
                  self._set_banner_phase("")
  
-@@ -3101,6 +3391,22 @@ class EMHarnessApp(App[None]):
+@@ -3101,6 +3400,22 @@ class EMHarnessApp(App[None]):
                  content = str(info.get("content", "") or "")
                  thinking = str(info.get("thinking", "") or "")
                  tool_calls = info.get("tool_calls") or []
@@ -884,7 +888,7 @@ index 7633ec6..205b669 100644
                  tool_chars = sum(
                      len(getattr(tc, "name", "")) + len(str(getattr(tc, "arguments", "")))
                      for tc in tool_calls
-@@ -3188,7 +3494,12 @@ class EMHarnessApp(App[None]):
+@@ -3188,7 +3503,12 @@ class EMHarnessApp(App[None]):
              def _on_tool_start(call: ToolCall) -> None:
                  self._clear_active_tool_exec_box()
                  self._set_banner_phase(f"Running tool: {call.name}")
@@ -898,7 +902,7 @@ index 7633ec6..205b669 100644
                  self._active_tool_exec_box = box
                  self._append_chat_widget(box, force_scroll=False)
  
-@@ -3200,58 +3511,101 @@ class EMHarnessApp(App[None]):
+@@ -3200,58 +3520,101 @@ class EMHarnessApp(App[None]):
                  self._clear_active_tool_exec_box()
                  self._set_banner_phase("")
                  safe_tool = _safe_text(tool_name)
@@ -1009,7 +1013,7 @@ index 7633ec6..205b669 100644
  
              turn = await self.mode_manager.run_agent_turn(
                  provider=provider,
-@@ -3267,6 +3621,7 @@ class EMHarnessApp(App[None]):
+@@ -3267,6 +3630,7 @@ class EMHarnessApp(App[None]):
                  on_tool_start=_on_tool_start,
                  on_tool_event=_on_tool_event,
                  on_message_appended=self._on_turn_message_appended,
@@ -1017,7 +1021,7 @@ index 7633ec6..205b669 100644
              )
          except asyncio.CancelledError:
              partial_thinking = ""
-@@ -3316,6 +3671,9 @@ class EMHarnessApp(App[None]):
+@@ -3316,6 +3680,9 @@ class EMHarnessApp(App[None]):
                      round_thinking_box.message_id = partial_msg.id
                      round_thinking_box.message_index = partial_idx
                  self._persist_message_if_allowed(partial_msg)
@@ -1027,7 +1031,7 @@ index 7633ec6..205b669 100644
              if self.is_running:
                  try:
                      self._append_notice("[stopped] Generation stopped by user.", level="warning")
-@@ -3383,17 +3741,63 @@ class EMHarnessApp(App[None]):
+@@ -3383,17 +3750,63 @@ class EMHarnessApp(App[None]):
  
          if turn.requested_mode_switch:
              target, reason = turn.requested_mode_switch
@@ -1093,7 +1097,7 @@ index 7633ec6..205b669 100644
                  self._append_notice(
                      f"[denied] Mode switch to '{sanitize_terminal_text(target_mode)}' rejected.",
                      level="warning",
-@@ -3422,6 +3826,20 @@ class EMHarnessApp(App[None]):
+@@ -3422,6 +3835,20 @@ class EMHarnessApp(App[None]):
                      mode_manager=self.mode_manager, messages=self.mode_manager.conversation
                  )
                  self._refresh_status_bar()
@@ -1115,7 +1119,7 @@ index 7633ec6..205b669 100644
                  self._append_notice(self._format_error_notice(exc), level="error")
  
 diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
-index 0c0ad37..71cae4e 100644
+index 0c0ad37..f31f0ce 100644
 --- a/src/em_harness/tui/modals.py
 +++ b/src/em_harness/tui/modals.py
 @@ -3381,7 +3381,7 @@ class AttachFileModal(ModalScreen[str | None]):
@@ -1127,18 +1131,27 @@ index 0c0ad37..71cae4e 100644
  
      BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
      DEFAULT_CSS = """
-@@ -3390,8 +3390,8 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3390,14 +3390,14 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          background: rgba(8, 13, 25, 0.88);
      }
      #ws-dialog {
 -        width: 96;
 -        max-width: 95%;
-+        width: 102;
-+        max-width: 96%;
-         height: 94%;
+-        height: 94%;
++        width: 114;
++        max-width: 98%;
++        height: 96%;
          min-height: 16;
-         max-height: 96%;
-@@ -3420,6 +3420,38 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+-        max-height: 96%;
++        max-height: 98%;
+         background: #0f172a;
+         border: heavy #38bdf8;
+-        padding: 0 2;
++        padding: 0 1;
+     }
+     #ws-title {
+         color: #f8fafc;
+@@ -3420,6 +3420,37 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          color: #fde68a;
          border-left: thick #f59e0b;
      }
@@ -1146,8 +1159,7 @@ index 0c0ad37..71cae4e 100644
 +        height: auto;
 +        padding: 0 1;
 +        margin-bottom: 0;
-+        background: #0b1324;
-+        border: solid #1e293b;
++        background: #111c33;
 +        align-vertical: middle;
 +    }
 +    .ws-top-label {
@@ -1177,7 +1189,18 @@ index 0c0ad37..71cae4e 100644
      #ws-host-section {
          height: auto;
          border: round #1e293b;
-@@ -3462,16 +3494,16 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3455,23 +3486,27 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+     }
+     #ws-quick-row Button {
+         margin-right: 1;
++        height: 1;
++        min-height: 1;
++        padding: 0 1;
+     }
+     #ws-quick-select {
++        width: 1fr;
+         margin-bottom: 0;
+     }
      #ws-path-input {
          margin-bottom: 0;
      }
@@ -1186,8 +1209,7 @@ index 0c0ad37..71cae4e 100644
 -        margin-bottom: 0;
 -    }
      #ws-dir-list {
--        height: 3;
-+        height: 5;
+         height: 3;
          min-height: 2;
          border: round #1e293b;
          background: #090e1a;
@@ -1199,16 +1221,17 @@ index 0c0ad37..71cae4e 100644
      }
      #ws-virtual-section {
          height: auto;
-@@ -3489,6 +3521,29 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3489,6 +3524,30 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          color: #cbd5e1;
          margin-bottom: 0;
      }
 +    #ws-vws-list {
 +        height: auto;
++        max-height: 6;
 +        border: round #1e293b;
 +        background: #090f1d;
 +        padding: 0 1;
-+        margin-bottom: 1;
++        margin-bottom: 0;
 +    }
 +    .ws-vws-row {
 +        height: auto;
@@ -1229,7 +1252,27 @@ index 0c0ad37..71cae4e 100644
      .ws-virtual-row {
          height: auto;
          margin-bottom: 0;
-@@ -3533,6 +3588,9 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3510,6 +3569,9 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+     }
+     .ws-virtual-row Button {
+         margin-right: 1;
++        height: 1;
++        min-height: 1;
++        padding: 0 1;
+     }
+     #ws-error {
+         color: #fca5a5;
+@@ -3523,6 +3585,9 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+     }
+     #ws-actions Button {
+         margin-left: 1;
++        height: 1;
++        min-height: 1;
++        padding: 0 1;
+     }
+     """
+ 
+@@ -3533,6 +3598,9 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          active_oci_image: str | None = None,
          available_oci_images: list[str] | None = None,
          available_chat_workspaces: list[dict[str, str]] | None = None,
@@ -1239,7 +1282,7 @@ index 0c0ad37..71cae4e 100644
          can_export_virtual: bool = False,
          default_export_path: str = "",
          effective_workspace: Path | None = None,
-@@ -3550,6 +3608,11 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3550,6 +3618,11 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          self._workspace_session_id = sanitize_terminal_text(workspace_session_id).strip()
          self._available_oci_images = list(available_oci_images or [])
          self._available_chat_workspaces = list(available_chat_workspaces or [])
@@ -1251,7 +1294,7 @@ index 0c0ad37..71cae4e 100644
          self._chat_ws_by_key = {
              str(item.get("key") or ""): item
              for item in self._available_chat_workspaces
-@@ -3560,15 +3623,40 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3560,15 +3633,40 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
              self._current_workspace / "em-workspace-export.tar"
          )
          self._quick_options = discover_workspace_options(self._current_workspace)
@@ -1296,7 +1339,7 @@ index 0c0ad37..71cae4e 100644
  
      def _format_active_banner(self) -> str:
          if self._is_virtual_active:
-@@ -3587,13 +3675,18 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3587,20 +3685,21 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
  
      def _compose_host_section(self, host_section_class: str, host_badge: str) -> ComposeResult:
          with Vertical(id="ws-host-section", classes=host_section_class):
@@ -1317,12 +1360,27 @@ index 0c0ad37..71cae4e 100644
 -            )
 -            yield Static(
 -                "Pick a quick location, click a folder below, or type a host directory path:",
-+                "Pick a quick location or type a directory path (matching folders appear as you type):",
++                "Pick a quick location or type a path (matching folders appear as you type):",
                  id="ws-hint",
                  markup=False,
              )
-@@ -3615,32 +3708,84 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
-             yield Select(self._quick_options, **quick_kwargs)
+-            with Horizontal(id="ws-quick-row"):
+-                yield Button("Up (..)", id="btn-ws-up")
+-                yield Button("Home (~)", id="btn-ws-home")
+-                yield Button("Current (cwd)", id="btn-ws-cwd")
+             ws_values = {val for _lbl, val in self._quick_options}
+             cur_str = str(self._current_workspace)
+             quick_kwargs: dict[str, Any] = {
+@@ -3612,35 +3711,91 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                 quick_kwargs["value"] = cur_str
+                 self._last_quick_value = cur_str
+                 self._initial_quick_value = cur_str
+-            yield Select(self._quick_options, **quick_kwargs)
++            with Horizontal(id="ws-quick-row"):
++                yield Button("Up (..)", id="btn-ws-up")
++                yield Button("Home (~)", id="btn-ws-home")
++                yield Button("Current (cwd)", id="btn-ws-cwd")
++                yield Select(self._quick_options, **quick_kwargs)
              yield Input(
                  value=cur_str,
 -                placeholder="Type or paste a directory path (shows matching folders below)",
@@ -1397,7 +1455,7 @@ index 0c0ad37..71cae4e 100644
                  f"({sanitize_terminal_text(str(self._effective_workspace))})"
                  if self._is_virtual_active
 -                else "Standalone zero-Docker-daemon container sandbox (create or import below to activate)"
-+                else "Standalone zero-Docker-daemon container sandboxes (create, modify, import, export, or attach below)"
++                else "Zero-Docker-daemon OCI sandboxes (create, modify, import, export, or attach)"
              )
              yield Static(status_line, id="ws-virtual-status", markup=False)
 +            yield Static("Virtual Workspaces List:", markup=False)
@@ -1420,7 +1478,7 @@ index 0c0ad37..71cae4e 100644
              with Horizontal(classes="ws-virtual-row"):
                  yield Button(
                      "Create Empty Ubuntu Workspace",
-@@ -3708,6 +3853,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3708,6 +3863,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
                      id="ws-import-name",
                  )
                  yield Button("Import & Use Image", id="btn-ws-import-image", variant="success")
@@ -1428,7 +1486,7 @@ index 0c0ad37..71cae4e 100644
              yield Static(
                  "Export active virtual workspace (Docker-loadable .tar + SHA256SUMS):",
                  markup=False,
-@@ -3729,12 +3875,18 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3729,12 +3885,18 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          banner_class = "ws-mode-virtual" if self._is_virtual_active else "ws-mode-actual"
          host_section_class = "ws-section-active" if not self._is_virtual_active else ""
          virtual_section_class = "ws-section-active" if self._is_virtual_active else ""
@@ -1448,7 +1506,7 @@ index 0c0ad37..71cae4e 100644
          with Vertical(id="ws-dialog"):
              yield Static("Workspace Mode & Location (Actual Host vs Virtual OCI)", id="ws-title", markup=False)
              yield Static(
-@@ -3743,6 +3895,17 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3743,6 +3905,17 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
                  classes=banner_class,
                  markup=False,
              )
@@ -1466,7 +1524,7 @@ index 0c0ad37..71cae4e 100644
              with VerticalScroll(id="ws-body-scroll"):
                  if self._is_virtual_active:
                      yield from self._compose_virtual_section(virtual_section_class, virtual_badge)
-@@ -3754,14 +3917,14 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3754,14 +3927,14 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
              with Horizontal(id="ws-actions"):
                  yield Button("Cancel", id="btn-ws-cancel")
                  yield Button(
@@ -1483,7 +1541,7 @@ index 0c0ad37..71cae4e 100644
              if self._is_virtual_active
              else ("#ws-path-input",)
          )
-@@ -3775,24 +3938,30 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3775,24 +3948,30 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
      def action_cancel(self) -> None:
          self.dismiss(None)
  
@@ -1528,7 +1586,7 @@ index 0c0ad37..71cae4e 100644
          self._syncing = True
          self._last_input_value = target_path
          try:
-@@ -3804,7 +3973,27 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3804,7 +3983,27 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
              pass
          finally:
              self._syncing = False
@@ -1557,7 +1615,7 @@ index 0c0ad37..71cae4e 100644
  
      def _confirm_current_path(self) -> None:
          raw = self.query_one("#ws-path-input", Input).value.strip()
-@@ -3829,7 +4018,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3829,7 +4028,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
                  self.query_one("#ws-error", Static).update("")
              except NoMatches:
                  pass
@@ -1566,7 +1624,7 @@ index 0c0ad37..71cae4e 100644
  
      def on_input_submitted(self, event: Any) -> None:
          if getattr(event, "input", None) is not None and event.input.id == "ws-path-input":
-@@ -3852,14 +4041,49 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3852,14 +4051,49 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          if chosen == self._last_quick_value:
              return
          self._last_quick_value = chosen
@@ -1618,7 +1676,7 @@ index 0c0ad37..71cae4e 100644
  
      async def on_button_pressed(self, event: Button.Pressed) -> None:
          bid = event.button.id or ""
-@@ -3870,22 +4094,129 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3870,22 +4104,129 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
          elif bid == "btn-ws-up":
              self._last_quick_value = None
              cur = self._browsing_dir
@@ -1758,7 +1816,7 @@ index 0c0ad37..71cae4e 100644
          elif bid in {"btn-ws-attach-chat-ws", "btn-ws-clone-chat-ws"}:
              try:
                  sel = self.query_one("#ws-chat-ws-select", Select)
-@@ -3921,7 +4252,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3921,7 +4262,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
                  self.dismiss({"action": "use_image", "image_ref": str(sel.value)})
              except NoMatches:
                  self.query_one("#ws-error", Static).update("No local OCI images available yet.")
@@ -1767,7 +1825,7 @@ index 0c0ad37..71cae4e 100644
              tar_raw = self.query_one("#ws-import-path", Input).value.strip()
              img_name = self.query_one("#ws-import-name", Input).value.strip()
              if not tar_raw:
-@@ -3940,6 +4271,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3940,6 +4281,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
                      "action": "import_image",
                      "tar_path": str(tar_path.resolve()),
                      "image_name": img_name,
@@ -1775,7 +1833,7 @@ index 0c0ad37..71cae4e 100644
                  }
              )
          elif bid == "btn-ws-export-oci":
-@@ -3955,6 +4287,368 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+@@ -3955,6 +4297,368 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
              self.dismiss({"action": "export_workspace", "output_path": out_raw})
  
  
@@ -3035,10 +3093,10 @@ index 0b9c8f2..16f04ce 100644
      assert settings.api_delay_max_seconds == 5.0
 diff --git a/tests/test_v036_features.py b/tests/test_v036_features.py
 new file mode 100644
-index 0000000..cf5c850
+index 0000000..3e20df0
 --- /dev/null
 +++ b/tests/test_v036_features.py
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,405 @@
 +"""Verification tests for EM Harness v0.3.6:
 +  1. Copyable code parts in both user messages and LLM responses (.msg-code-bar / Copy Code).
 +  2. Mid-loop user messaging during an active agentic loop (#btn-send-queued / Enter while busy).
@@ -3060,7 +3118,7 @@ index 0000000..cf5c850
 +from textual.widgets import Button, Input, ListView, Select, Static
 +
 +from em_harness import __version__
-+from em_harness.llm.base import LLMProvider, Message, StreamChunk, ToolCall, ToolDefinition
++from em_harness.llm.base import LLMProvider, LLMResponse, Message, ToolCall, ToolDefinition
 +from em_harness.modes.manager import ModeManager
 +from em_harness.sandbox.oci_store import OCIImageStore
 +from em_harness.security.secrets import SecretVault
@@ -3152,21 +3210,38 @@ index 0000000..cf5c850
 +    """Provider that runs a slow tool so the user can send a mid-loop message."""
 +
 +    def __init__(self, target_file: Path) -> None:
++        super().__init__(
++            base_url="http://localhost",
++            model="gpt-4o",
++            api_key="",
++            api_delay_min_seconds=0.0,
++            api_delay_max_seconds=0.0,
++        )
 +        self.calls: list[list[dict[str, Any]]] = []
 +        self.target_file = target_file
 +        self.step1_entered = asyncio.Event()
 +        self.allow_step1_finish = asyncio.Event()
 +
-+    async def complete(
++    def build_request(
 +        self,
++        *,
++        system_prompt: str,
 +        messages: list[Message],
 +        tools: list[ToolDefinition] | None = None,
-+        *,
-+        stream: bool = False,
-+        **kwargs: Any,
-+    ) -> Any:
-+        from em_harness.llm.base import LLMResponse
++    ) -> tuple[str, dict[str, str], dict[str, Any]]:
++        return ("http://localhost/chat", {}, {})
 +
++    def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        return LLMResponse(content="done")
++
++    async def complete(
++        self,
++        *,
++        system_prompt: str = "",
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++        **kwargs: Any,
++    ) -> LLMResponse:
 +        snapshot = [{"role": m.role, "content": m.content, "tool_name": m.tool_name} for m in messages]
 +        self.calls.append(snapshot)
 +        idx = len(self.calls)
@@ -3186,12 +3261,6 @@ index 0000000..cf5c850
 +        )
 +        reply = "Got mid-loop steer!" if seen_mid_user else "Finished without mid-loop message."
 +        return LLMResponse(content=reply, tool_calls=[])
-+
-+    async def stream_complete(self, *args: Any, **kwargs: Any):  # pragma: no cover
-+        resp = await self.complete(*args, **kwargs)
-+        if resp.content:
-+            yield StreamChunk(kind="content", text=resp.content)
-+        yield StreamChunk(kind="done", response=resp)
 +
 +
 +@pytest.mark.asyncio
@@ -3255,18 +3324,35 @@ index 0000000..cf5c850
 +    """Requests switch to 'agent' on round 1, then immediately acts once tool result returns."""
 +
 +    def __init__(self) -> None:
++        super().__init__(
++            base_url="http://localhost",
++            model="gpt-4o",
++            api_key="",
++            api_delay_min_seconds=0.0,
++            api_delay_max_seconds=0.0,
++        )
 +        self.calls: list[tuple[list[dict[str, Any]], list[str]]] = []
++
++    def build_request(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: list[ToolDefinition] | None = None,
++    ) -> tuple[str, dict[str, str], dict[str, Any]]:
++        return ("http://localhost/chat", {}, {})
++
++    def parse_response(self, data: dict[str, Any]) -> LLMResponse:
++        return LLMResponse(content="done")
 +
 +    async def complete(
 +        self,
++        *,
++        system_prompt: str = "",
 +        messages: list[Message],
 +        tools: list[ToolDefinition] | None = None,
-+        *,
-+        stream: bool = False,
 +        **kwargs: Any,
-+    ) -> Any:
-+        from em_harness.llm.base import LLMResponse
-+
++    ) -> LLMResponse:
 +        tool_names = [t.name for t in (tools or [])]
 +        snap = [{"role": m.role, "content": m.content, "tool_name": m.tool_name} for m in messages]
 +        self.calls.append((snap, tool_names))
@@ -3285,12 +3371,6 @@ index 0000000..cf5c850
 +            content="Now working in agent mode!",
 +            tool_calls=[],
 +        )
-+
-+    async def stream_complete(self, *args: Any, **kwargs: Any):  # pragma: no cover
-+        resp = await self.complete(*args, **kwargs)
-+        if resp.content:
-+            yield StreamChunk(kind="content", text=resp.content)
-+        yield StreamChunk(kind="done", response=resp)
 +
 +
 +@pytest.mark.asyncio
