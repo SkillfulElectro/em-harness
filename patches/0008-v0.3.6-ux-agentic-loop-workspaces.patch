@@ -3093,10 +3093,10 @@ index 0b9c8f2..16f04ce 100644
      assert settings.api_delay_max_seconds == 5.0
 diff --git a/tests/test_v036_features.py b/tests/test_v036_features.py
 new file mode 100644
-index 0000000..3e20df0
+index 0000000..0a1dda6
 --- /dev/null
 +++ b/tests/test_v036_features.py
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,409 @@
 +"""Verification tests for EM Harness v0.3.6:
 +  1. Copyable code parts in both user messages and LLM responses (.msg-code-bar / Copy Code).
 +  2. Mid-loop user messaging during an active agentic loop (#btn-send-queued / Enter while busy).
@@ -3275,16 +3275,16 @@ index 0000000..3e20df0
 +    app._create_llm_provider = lambda: provider  # type: ignore[method-assign]
 +    app.settings.llm.stream_enabled = False
 +    app.settings.approval_policy = "auto_approve"
-+    app.mode_manager.switch_mode("agent")
++    await app.mode_manager.switch_mode("agent", user_approved=True)
 +
-+    orig_exec = app.mode_manager.execute_tool
++    orig_exec = app.mode_manager.execute_tool_call_async
 +
 +    async def _slow_exec(call: ToolCall, **kwargs: Any) -> dict[str, Any]:
 +        provider.step1_entered.set()
 +        await provider.allow_step1_finish.wait()
 +        return await orig_exec(call, **kwargs)
 +
-+    app.mode_manager.execute_tool = _slow_exec  # type: ignore[method-assign]
++    app.mode_manager.execute_tool_call_async = _slow_exec  # type: ignore[method-assign]
 +
 +    async with app.run_test(size=(120, 40)) as pilot:
 +        await pilot.pause()
@@ -3391,7 +3391,7 @@ index 0000000..3e20df0
 +            if isinstance(app.screen, ModeSwitchModal):
 +                break
 +        assert isinstance(app.screen, ModeSwitchModal)
-+        await pilot.click("#btn-ms-approve")
++        await pilot.click("#approve")
 +
 +        for _ in range(80):
 +            await pilot.pause(0.05)
@@ -3495,7 +3495,11 @@ index 0000000..3e20df0
 +        await pilot.click("#btn-workspace")
 +        await pilot.pause()
 +        await pilot.click("#btn-vws-remove--0")
-+        await pilot.pause()
++        for _ in range(20):
++            await pilot.pause(0.05)
++            if not app.screen.query_one("#btn-vws-remove--0", Button).has_class("-active"):
++                break
++        assert str(app.screen.query_one("#btn-vws-remove--0", Button).label) == "Confirm"
 +        await pilot.click("#btn-vws-remove--0")
 +        await pilot.pause()
 +        assert app.mode_manager.has_virtual_workspace() is False
