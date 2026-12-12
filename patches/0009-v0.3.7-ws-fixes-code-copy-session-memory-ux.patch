@@ -1,0 +1,1824 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 08b9fc6..cd1b1f2 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.3.6"
++version = "0.3.7"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index 47f6bb6..42b9c47 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.3.6"
++__version__ = "0.3.7"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/history/store.py b/src/em_harness/history/store.py
+index 12212be..6f48f5e 100644
+--- a/src/em_harness/history/store.py
++++ b/src/em_harness/history/store.py
+@@ -36,6 +36,13 @@ class ChatSessionMeta:
+     workspace_image: str = ""
+     workspace_id: str = ""
+     workspace_path: str = ""
++    provider_profile_id: str = ""
++    provider: str = ""
++    model: str = ""
++    approval_policy: str = ""
++    thinking_enabled: bool | None = None
++    reasoning_effort: str = ""
++    streaming: bool | None = None
+ 
+     @property
+     def has_virtual_workspace(self) -> bool:
+@@ -169,6 +176,8 @@ class ChatHistoryStore:
+             for item in raw:
+                 if isinstance(item, dict) and item.get("session_id"):
+                     try:
++                        raw_thinking = item.get("thinking_enabled")
++                        raw_streaming = item.get("streaming")
+                         meta = ChatSessionMeta(
+                             session_id=str(item["session_id"]),
+                             title=str(item.get("title", "Untitled chat")),
+@@ -180,6 +189,13 @@ class ChatHistoryStore:
+                             workspace_image=str(item.get("workspace_image", "") or ""),
+                             workspace_id=str(item.get("workspace_id", "") or ""),
+                             workspace_path=str(item.get("workspace_path", "") or ""),
++                            provider_profile_id=str(item.get("provider_profile_id", "") or ""),
++                            provider=str(item.get("provider", "") or ""),
++                            model=str(item.get("model", "") or ""),
++                            approval_policy=str(item.get("approval_policy", "") or ""),
++                            thinking_enabled=bool(raw_thinking) if isinstance(raw_thinking, bool) else None,
++                            reasoning_effort=str(item.get("reasoning_effort", "") or ""),
++                            streaming=bool(raw_streaming) if isinstance(raw_streaming, bool) else None,
+                         )
+                         out[meta.session_id] = meta
+                     except Exception:
+@@ -245,6 +261,13 @@ class ChatHistoryStore:
+         workspace_image: str = "",
+         workspace_id: str = "",
+         workspace_path: str = "",
++        provider_profile_id: str = "",
++        provider: str = "",
++        model: str = "",
++        approval_policy: str = "",
++        thinking_enabled: bool | None = None,
++        reasoning_effort: str = "",
++        streaming: bool | None = None,
+     ) -> ChatSessionMeta:
+         if mode.strip().lower() == "customization":
+             raise PermissionError(
+@@ -264,6 +287,13 @@ class ChatHistoryStore:
+             workspace_image=workspace_image or "",
+             workspace_id=workspace_id or "",
+             workspace_path=workspace_path or "",
++            provider_profile_id=provider_profile_id.strip(),
++            provider=provider.strip(),
++            model=model.strip(),
++            approval_policy=approval_policy.strip(),
++            thinking_enabled=thinking_enabled,
++            reasoning_effort=reasoning_effort.strip(),
++            streaming=streaming,
+         )
+         self._session_file(session_id).touch(exist_ok=True)
+         index = self._load_index()
+@@ -363,6 +393,60 @@ class ChatHistoryStore:
+         self._save_index(index)
+         return meta
+ 
++    def update_session_state(
++        self,
++        session_id: str,
++        *,
++        mode: str | None = None,
++        workspace_backend: str | None = None,
++        workspace_image: str | None = None,
++        workspace_id: str | None = None,
++        workspace_path: str | None = None,
++        provider_profile_id: str | None = None,
++        provider: str | None = None,
++        model: str | None = None,
++        approval_policy: str | None = None,
++        thinking_enabled: bool | None = None,
++        reasoning_effort: str | None = None,
++        streaming: bool | None = None,
++    ) -> ChatSessionMeta | None:
++        """Persist per-chat mode, workspace, provider/model, and runtime settings."""
++        if mode is not None and mode.strip().lower() == "customization":
++            return None
++        session_id = self._validate_id(session_id)
++        index = self._load_index()
++        meta = index.get(session_id)
++        if meta is None:
++            return None
++        if mode is not None and mode.strip():
++            meta.mode = mode.strip()
++        if workspace_backend is not None:
++            meta.workspace_backend = "oci" if workspace_backend == "oci" else "host"
++        if workspace_image is not None:
++            meta.workspace_image = workspace_image.strip()
++        if workspace_id is not None:
++            meta.workspace_id = workspace_id.strip()
++        if workspace_path is not None:
++            meta.workspace_path = workspace_path.strip()
++        if provider_profile_id is not None:
++            meta.provider_profile_id = provider_profile_id.strip()
++        if provider is not None:
++            meta.provider = provider.strip()
++        if model is not None:
++            meta.model = model.strip()
++        if approval_policy is not None:
++            meta.approval_policy = approval_policy.strip()
++        if thinking_enabled is not None:
++            meta.thinking_enabled = bool(thinking_enabled)
++        if reasoning_effort is not None:
++            meta.reasoning_effort = reasoning_effort.strip()
++        if streaming is not None:
++            meta.streaming = bool(streaming)
++        meta.updated_at = _utc_now_iso()
++        index[session_id] = meta
++        self._save_index(index)
++        return meta
++
+     def append_message(
+         self,
+         session_id: str,
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index b9c03ab..16bfa96 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -910,6 +910,13 @@ class EMHarnessApp(App[None]):
+                 workspace_image=str(getattr(self.mode_manager, "_workspace_image", "") or ""),
+                 workspace_id=str(getattr(self.mode_manager, "_workspace_session_id", "") or ""),
+                 workspace_path=str(self.workspace),
++                provider_profile_id=str(getattr(self.settings, "active_provider_id", "") or ""),
++                provider=str(self.settings.llm.provider),
++                model=str(self.settings.llm.model),
++                approval_policy=str(self.settings.approval_policy),
++                thinking_enabled=bool(self.settings.llm.thinking_enabled),
++                reasoning_effort=str(self.settings.llm.reasoning_effort),
++                streaming=bool(self.settings.llm.stream_enabled),
+             )
+             self.active_session_id = meta.session_id
+         return self.active_session_id
+@@ -1461,6 +1468,7 @@ class EMHarnessApp(App[None]):
+             f"[approval] Tool approval policy set to '{label}' ({policy}).",
+             level="warning" if policy == "auto_approve" else "success",
+         )
++        self._sync_active_session_state()
+         self._refresh_status_bar()
+         self._apply_live_approval_policy_change()
+ 
+@@ -1528,6 +1536,7 @@ class EMHarnessApp(App[None]):
+         self.settings.llm.stream_enabled = not self.settings.llm.stream_enabled
+         self.settings.sync_from_llm()
+         save_settings(self.settings, harness_home=self.harness_home)
++        self._sync_active_session_state()
+         state = "enabled" if self.settings.llm.stream_enabled else "disabled"
+         self._append_notice(
+             f"[stream] Real-time response streaming is now {state}.",
+@@ -1549,6 +1558,7 @@ class EMHarnessApp(App[None]):
+             self.compactor.threshold_ratio = self.settings.llm.compaction_threshold
+             self.memory_manager.keep_recent_thinking_turns = self.settings.max_in_memory_thinking_turns
+             save_settings(self.settings, harness_home=self.harness_home)
++            self._sync_active_session_state()
+             self.git_store.commit_all(
+                 f"config: updated TUI settings ({self.settings.llm.provider}:{self.settings.llm.model})"
+             )
+@@ -1621,21 +1631,37 @@ class EMHarnessApp(App[None]):
+                 rtl_shaping=self.settings.rtl_shaping_enabled,
+             )
+ 
+-    def _sync_active_session_workspace(self) -> None:
+-        """Persist current host/virtual workspace binding onto the active chat session metadata."""
+-        if self.mode_manager.active_mode.metadata.name == "customization":
++    def _sync_active_session_state(self, *, create_if_missing: bool = False) -> None:
++        """Persist active chat's mode, workspace, provider/model, approval, thinking, and streaming."""
++        mode_name = self.mode_manager.active_mode.metadata.name
++        if mode_name == "customization":
+             return
+-        sid = self._ensure_regular_session()
++        sid = self._ensure_regular_session() if create_if_missing else self.active_session_id
+         if not sid:
+             return
+         is_oci = self.mode_manager.has_virtual_workspace()
+-        self.history_store.update_session_workspace(
+-            sid,
+-            workspace_backend="oci" if is_oci else "host",
+-            workspace_image=str(getattr(self.mode_manager, "_workspace_image", "") or ""),
+-            workspace_id=str(getattr(self.mode_manager, "_workspace_session_id", "") or ""),
+-            workspace_path=str(self.workspace),
+-        )
++        try:
++            self.history_store.update_session_state(
++                sid,
++                mode=mode_name,
++                workspace_backend="oci" if is_oci else "host",
++                workspace_image=str(getattr(self.mode_manager, "_workspace_image", "") or ""),
++                workspace_id=str(getattr(self.mode_manager, "_workspace_session_id", "") or ""),
++                workspace_path=str(self.workspace),
++                provider_profile_id=str(getattr(self.settings, "active_provider_id", "") or ""),
++                provider=str(self.settings.llm.provider),
++                model=str(self.settings.llm.model),
++                approval_policy=str(self.settings.approval_policy),
++                thinking_enabled=bool(self.settings.llm.thinking_enabled),
++                reasoning_effort=str(self.settings.llm.reasoning_effort),
++                streaming=bool(self.settings.llm.stream_enabled),
++            )
++        except Exception:
++            pass
++
++    def _sync_active_session_workspace(self) -> None:
++        """Persist current host/virtual workspace binding onto the active chat session metadata."""
++        self._sync_active_session_state(create_if_missing=True)
+ 
+     def _create_empty_ubuntu_workspace(self, *, allow_network: bool = False) -> None:
+         """Create and attach a fresh empty Ubuntu Docker/OCI virtual workspace to the current chat."""
+@@ -2266,6 +2292,7 @@ class EMHarnessApp(App[None]):
+             act = res.get("action")
+             if act == "switch_manager_mode":
+                 await self.mode_manager.switch_mode("manager", user_approved=True)
++                self._sync_active_session_state()
+                 self._append_notice(
+                     "[manager] Switched to Boss / Manager mode. Spawn and coordinate multiple agents on the same workspace.",
+                     level="success",
+@@ -2754,6 +2781,128 @@ class EMHarnessApp(App[None]):
+             callback=_after_edit,
+         )
+ 
++    async def _sync_restored_mode_mcp(self) -> None:
++        try:
++            await self.mode_manager.mcp_manager.shutdown_all()
++            enabled_mcps = self.mode_manager._enabled_mcp_servers(self.mode_manager.active_mode)
++            if enabled_mcps:
++                await self.mode_manager.mcp_manager.start_servers(enabled_mcps)
++        except Exception:
++            pass
++
++    def _restore_session_runtime_state(self, meta: Any) -> list[str]:
++        """Restore remembered mode, workspace, provider/model, and runtime settings for a loaded chat."""
++        restored: list[str] = []
++        if meta is None:
++            return restored
++
++        # 1. Restore mode (never auto-enter customization mode)
++        saved_mode = str(getattr(meta, "mode", "") or "").strip()
++        cur_mode = self.mode_manager.active_mode.metadata.name
++        if saved_mode and saved_mode.lower() != "customization" and saved_mode != cur_mode:
++            try:
++                next_bundle = self.mode_manager.load_mode(saved_mode)
++                self.mode_manager.active_mode = next_bundle
++                if not next_bundle.tools:
++                    self.mode_manager._sandbox_runner = None
++                if not self.mode_manager._active_uses_fs_toolkit(next_bundle):
++                    self.mode_manager._fs_toolkit = None
++                if not self.mode_manager._active_uses_doc_toolkit(next_bundle):
++                    self.mode_manager._doc_toolkit = None
++                try:
++                    loop = asyncio.get_running_loop()
++                    if self._mode_sync_task is not None and not self._mode_sync_task.done():
++                        self._mode_sync_task.cancel()
++                    self._mode_sync_task = loop.create_task(self._sync_restored_mode_mcp())
++                except RuntimeError:
++                    pass
++                restored.append(f"mode: {sanitize_terminal_text(next_bundle.metadata.name)}")
++            except Exception:
++                pass
++
++        # 2. Restore host workspace path (if remembered and still exists on disk)
++        saved_ws_path = str(getattr(meta, "workspace_path", "") or "").strip()
++        if saved_ws_path:
++            try:
++                cand_ws = Path(saved_ws_path).expanduser().resolve()
++                if cand_ws.is_dir() and cand_ws != self.workspace:
++                    self.workspace = cand_ws
++                    self.mode_manager.set_workspace(cand_ws)
++                    if not meta.has_virtual_workspace:
++                        restored.append(f"ws: {sanitize_terminal_text(cand_ws.name or str(cand_ws))}")
++            except Exception:
++                pass
++
++        # 3. Restore virtual OCI workspace vs host mode
++        if meta.has_virtual_workspace:
++            try:
++                self.mode_manager.set_workspace_image(
++                    meta.workspace_image,
++                    mount_mode=self.settings.workspace_mount_mode,
++                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
++                    allow_network=False,
++                    session_id=meta.workspace_id or meta.session_id,
++                    seed_host_workspace=False,
++                    reuse_existing_upperdir=True,
++                )
++                self.settings.workspace_backend = "oci"
++                self.settings.workspace_image = meta.workspace_image
++                restored.append(f"virtual ws: {sanitize_terminal_text(meta.workspace_image)}")
++            except Exception as exc:
++                restored.append(f"virtual ws unavailable: {sanitize_terminal_text(str(exc))}")
++        else:
++            if self.mode_manager.has_virtual_workspace():
++                # Detach previous chat's virtual workspace to free RAM immediately
++                self.mode_manager.set_workspace_image(None)
++            self.settings.workspace_backend = "host"
++
++        # 4. Restore provider profile & model
++        settings_changed = False
++        saved_prof_id = str(getattr(meta, "provider_profile_id", "") or "").strip()
++        saved_model = str(getattr(meta, "model", "") or "").strip()
++        if saved_prof_id and any(p.id == saved_prof_id for p in self.settings.providers):
++            if self.settings.active_provider_id != saved_prof_id:
++                try:
++                    self.settings.set_active_provider(saved_prof_id, model=saved_model or None)
++                    settings_changed = True
++                except Exception:
++                    pass
++        if saved_model and self.settings.llm.model != saved_model:
++            self.settings.llm.model = saved_model
++            self.settings.sync_from_llm()
++            settings_changed = True
++            restored.append(f"model: {sanitize_terminal_text(saved_model)}")
++
++        # 5. Restore approval policy, thinking, reasoning effort, streaming
++        saved_approval = str(getattr(meta, "approval_policy", "") or "").strip()
++        if saved_approval in APPROVAL_POLICY_LABELS and self.settings.approval_policy != saved_approval:
++            self.settings.approval_policy = saved_approval  # type: ignore[assignment]
++            settings_changed = True
++            restored.append(f"approval: {saved_approval}")
++
++        saved_thinking = getattr(meta, "thinking_enabled", None)
++        if isinstance(saved_thinking, bool) and self.settings.llm.thinking_enabled != saved_thinking:
++            self.settings.llm.thinking_enabled = saved_thinking
++            settings_changed = True
++
++        saved_effort = str(getattr(meta, "reasoning_effort", "") or "").strip()
++        if saved_effort in {"off", "low", "medium", "high"} and self.settings.llm.reasoning_effort != saved_effort:
++            self.settings.llm.reasoning_effort = saved_effort  # type: ignore[assignment]
++            settings_changed = True
++
++        saved_streaming = getattr(meta, "streaming", None)
++        if isinstance(saved_streaming, bool) and self.settings.llm.stream_enabled != saved_streaming:
++            self.settings.llm.stream_enabled = saved_streaming
++            settings_changed = True
++
++        if settings_changed:
++            self.settings.sync_from_llm()
++            try:
++                save_settings(self.settings, harness_home=self.harness_home)
++            except Exception:
++                pass
++        return restored
++
+     def _load_chat_session(self, session_id: str) -> None:
+         if self.mode_manager.active_mode.metadata.name == "customization":
+             self._append_notice(
+@@ -2772,32 +2921,17 @@ class EMHarnessApp(App[None]):
+         self._pending_title_session_id = None
+         self._pending_title_user_text = ""
+         self._last_cache_telemetry = None
++        restored_notes = self._restore_session_runtime_state(meta)
+         self.mode_manager.conversation = ensure_message_ids(msgs)
+-        ws_note = ""
+-        if meta is not None and meta.has_virtual_workspace:
+-            try:
+-                self.mode_manager.set_workspace_image(
+-                    meta.workspace_image,
+-                    mount_mode=self.settings.workspace_mount_mode,
+-                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+-                    allow_network=False,
+-                    session_id=meta.workspace_id or meta.session_id,
+-                    seed_host_workspace=False,
+-                    reuse_existing_upperdir=True,
+-                )
+-                ws_note = f" [virtual workspace: {sanitize_terminal_text(meta.workspace_image)}]"
+-            except Exception as exc:
+-                ws_note = f" [virtual workspace unavailable: {sanitize_terminal_text(str(exc))}]"
+-        elif self.mode_manager.has_virtual_workspace():
+-            # Detach previous chat's virtual workspace to free RAM immediately
+-            self.mode_manager.set_workspace_image(None)
+         self.memory_manager.unload_unused(
+             mode_manager=self.mode_manager, messages=self.mode_manager.conversation
+         )
++        suffix = f" [{' · '.join(restored_notes)}]" if restored_notes else ""
+         self._rebuild_chat_timeline(
+-            notice=f"[history] Loaded chat session '{session_id}' ({len(msgs)} message(s)).{ws_note}",
++            notice=f"[history] Loaded chat session '{session_id}' ({len(msgs)} message(s)).{suffix}",
+             notice_level="info",
+         )
++        self._refresh_status_bar()
+ 
+     def action_open_chats(self) -> None:
+         from em_harness.tui.modals import ChatHistoryModal
+@@ -2919,7 +3053,7 @@ class EMHarnessApp(App[None]):
+         try:
+             self.settings = load_settings(self.harness_home)
+             self.compactor.threshold_ratio = self.settings.llm.compaction_threshold
+-            self.memory_manager.keep_recent_thinking_turns = self.settings.keep_recent_thinking_turns
++            self.memory_manager.keep_recent_thinking_turns = self.settings.max_in_memory_thinking_turns
+         except Exception:
+             pass
+         try:
+@@ -3826,6 +3960,8 @@ class EMHarnessApp(App[None]):
+                         "[isolated] Conversation history wiped upon entering customization mode.",
+                         level="warning",
+                     )
++                if not will_wipe:
++                    self._sync_active_session_state()
+                 self._append_notice(
+                     f"[switched] Active mode is now '{bundle.metadata.name}'.",
+                     level="success",
+@@ -3916,6 +4052,7 @@ class EMHarnessApp(App[None]):
+                 return
+             self.settings.sync_from_llm()
+             save_settings(self.settings, harness_home=self.harness_home)
++            self._sync_active_session_state()
+             self._append_notice(
+                 f"[stream] Real-time streaming is now {'on' if self.settings.llm.stream_enabled else 'off'}.",
+                 level="success" if self.settings.llm.stream_enabled else "info",
+@@ -4204,6 +4341,7 @@ class EMHarnessApp(App[None]):
+                 return
+             self.settings.sync_from_llm()
+             save_settings(self.settings, harness_home=self.harness_home)
++            self._sync_active_session_state()
+             self._sync_thinking_box_visibility()
+             self._append_notice(
+                 f"[thinking] enabled={self.settings.llm.thinking_enabled}, "
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index f31f0ce..d24dcd4 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -9,6 +9,7 @@ from pathlib import Path
+ from typing import Any, Callable, Literal
+ 
+ from rich.text import Text
++from textual import events
+ from textual.app import ComposeResult
+ from textual.binding import Binding
+ from textual.containers import Horizontal, Vertical, VerticalScroll
+@@ -213,15 +214,20 @@ def list_directory_suggestions(
+     max_entries: int = 40,
+ ) -> tuple[Path, list[tuple[str, str]]]:
+     """Return ``(base_dir, [(label, full_path_str), ...])`` matching the user's current input."""
++    try:
++        safe_fallback = fallback_dir.expanduser().resolve()
++    except Exception:
++        safe_fallback = Path.cwd()
++
+     text = raw_input.strip()
+-    if not text:
+-        base_dir = fallback_dir.expanduser().resolve()
++    if not text or "\x00" in text:
++        base_dir = safe_fallback
+         prefix = ""
+     else:
+-        expanded = Path(text).expanduser()
+-        if not expanded.is_absolute():
+-            expanded = fallback_dir.expanduser().resolve() / expanded
+         try:
++            expanded = Path(text).expanduser()
++            if not expanded.is_absolute():
++                expanded = safe_fallback / expanded
+             if expanded.is_dir():
+                 base_dir = expanded.resolve()
+                 prefix = ""
+@@ -231,15 +237,18 @@ def list_directory_suggestions(
+                     base_dir = parent.resolve()
+                     prefix = expanded.name.lower()
+                 else:
+-                    base_dir = fallback_dir.expanduser().resolve()
++                    base_dir = safe_fallback
+                     prefix = ""
+         except Exception:
+-            base_dir = fallback_dir.expanduser().resolve()
++            base_dir = safe_fallback
+             prefix = ""
+ 
+     entries: list[tuple[str, str]] = []
+-    if not prefix and base_dir.parent != base_dir:
+-        entries.append((f"[..]  {sanitize_terminal_text(str(base_dir.parent))}", str(base_dir.parent)))
++    try:
++        if not prefix and base_dir.parent != base_dir:
++            entries.append((f"[..]  {sanitize_terminal_text(str(base_dir.parent))}", str(base_dir.parent)))
++    except Exception:
++        pass
+ 
+     try:
+         children = sorted(base_dir.iterdir(), key=lambda p: (p.name.startswith("."), p.name.lower()))
+@@ -249,13 +258,13 @@ def list_directory_suggestions(
+             try:
+                 if not child.is_dir():
+                     continue
++                if prefix and not child.name.lower().startswith(prefix):
++                    continue
++                if not prefix and child.name.startswith("."):
++                    continue
++                resolved_child = child.resolve()
+             except Exception:
+                 continue
+-            if prefix and not child.name.lower().startswith(prefix):
+-                continue
+-            if not prefix and child.name.startswith("."):
+-                continue
+-            resolved_child = child.resolve()
+             entries.append((f"[dir] {sanitize_terminal_text(child.name)}/", str(resolved_child)))
+     except Exception:
+         pass
+@@ -2598,6 +2607,28 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
+     .chat-row {
+         height: auto;
+         margin-bottom: 1;
++        padding: 0 1;
++        align-vertical: middle;
++    }
++    .chat-row.active-chat {
++        background: #132238;
++        border-left: thick #38bdf8;
++    }
++    #chats-box .chat-row Button,
++    #chats-box .chat-row Button.-style-default,
++    #chats-box .chat-row Button.-style-flat {
++        height: 1;
++        min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 6;
++        padding: 0 1;
++        margin-right: 1;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
+     }
+     #chats-hint {
+         color: #fcd34d;
+@@ -2631,8 +2662,11 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
+                         ws_badge = f" [ACTUAL:{sanitize_terminal_text(ws_dir_name)}]"
+                     else:
+                         ws_badge = " [ACTUAL]"
++                    model_val = sanitize_terminal_text(getattr(meta, "model", "") or "").strip()
++                    model_badge = f" [{model_val}]" if model_val else ""
++                    row_classes = "chat-row active-chat" if meta.session_id == self._active_session_id else "chat-row"
+                     shaped_title = format_bidi_text(sanitize_terminal_text(meta.title))
+-                    with Horizontal(classes="chat-row"):
++                    with Horizontal(classes=row_classes):
+                         yield Button("Open", id=f"open--{meta.session_id}", variant="success")
+                         if meta.has_virtual_workspace:
+                             if meta.session_id != self._active_session_id:
+@@ -2648,7 +2682,7 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
+                             )
+                         yield Button("Del", id=f"del--{meta.session_id}", variant="error")
+                         yield Static(
+-                            f"  [{sanitize_terminal_text(meta.mode)}]{ws_badge} ({meta.message_count} msgs){active_mark} "
++                            f" [{sanitize_terminal_text(meta.mode)}]{ws_badge}{model_badge} ({meta.message_count} msgs){active_mark} "
+                             f"{shaped_title}  ({meta.updated_at})",
+                             markup=False,
+                         )
+@@ -3399,6 +3433,24 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         border: heavy #38bdf8;
+         padding: 0 1;
+     }
++    #ws-dialog Button,
++    #ws-dialog Button.-style-default,
++    #ws-dialog Button.-style-flat,
++    #ws-dialog Button:hover,
++    #ws-dialog Button:focus,
++    #ws-dialog Button:disabled {
++        height: 1;
++        min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 8;
++        padding: 0 1;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
++    }
+     #ws-title {
+         color: #f8fafc;
+         text-style: bold;
+@@ -3436,7 +3488,15 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         margin-right: 2;
+         height: 1;
+         min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 10;
+         padding: 0 1;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
+     }
+     .ws-section-header {
+         height: auto;
+@@ -3449,7 +3509,15 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+     .ws-section-header Button {
+         height: 1;
+         min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 10;
+         padding: 0 1;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
+     }
+     #ws-host-section {
+         height: auto;
+@@ -3488,7 +3556,15 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         margin-right: 1;
+         height: 1;
+         min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 9;
+         padding: 0 1;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
+     }
+     #ws-quick-select {
+         width: 1fr;
+@@ -3498,9 +3574,10 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         margin-bottom: 0;
+     }
+     #ws-dir-list {
+-        height: 3;
+-        min-height: 2;
+-        border: round #1e293b;
++        height: auto;
++        min-height: 3;
++        max-height: 8;
++        border: round #38bdf8;
+         background: #090e1a;
+         margin-bottom: 0;
+         display: none;
+@@ -3545,8 +3622,16 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+     .ws-vws-row Button {
+         height: 1;
+         min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 8;
+         padding: 0 1;
+         margin-left: 1;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
+     }
+     .ws-virtual-row {
+         height: auto;
+@@ -3571,7 +3656,15 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         margin-right: 1;
+         height: 1;
+         min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 9;
+         padding: 0 1;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
+     }
+     #ws-error {
+         color: #fca5a5;
+@@ -3580,14 +3673,22 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+     }
+     #ws-actions {
+         height: auto;
+-        margin-top: 0;
++        margin-top: 1;
+         align-horizontal: right;
+     }
+     #ws-actions Button {
+         margin-left: 1;
+         height: 1;
+         min-height: 1;
+-        padding: 0 1;
++        max-height: 1;
++        width: auto;
++        min-width: 10;
++        padding: 0 2;
++        border: none;
++        border-top: none;
++        border-bottom: none;
++        border-left: none;
++        border-right: none;
+     }
+     """
+ 
+@@ -3641,6 +3742,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         self._initial_quick_consumed: bool = False
+         self._last_input_value: str = str(self._current_workspace)
+         self._pending_remove_idx: int | None = None
++        self._dir_refresh_seq: int = 0
+ 
+     def _build_vws_items_from_store(self) -> list[dict[str, Any]]:
+         if self._oci_store is None:
+@@ -3782,7 +3884,7 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             yield Static("Virtual Workspaces List:", markup=False)
+             with Vertical(id="ws-vws-list"):
+                 yield from self._build_vws_row_widgets()
+-            img_choices = list(dict.fromkeys(["ubuntu:24.04", *self._available_oci_images]))
++            img_choices = [img for img in dict.fromkeys(["ubuntu:24.04", *self._available_oci_images]) if isinstance(img, str) and img.strip()]
+             with Horizontal(classes="ws-virtual-row"):
+                 yield Input(
+                     value="",
+@@ -3949,6 +4051,8 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         self.dismiss(None)
+ 
+     async def _refresh_directory_list(self, raw_path: str, *, show: bool = True) -> None:
++        self._dir_refresh_seq += 1
++        seq = self._dir_refresh_seq
+         text = raw_path.strip()
+         try:
+             lv = self.query_one("#ws-dir-list", ListView)
+@@ -3956,19 +4060,47 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             return
+         if not show or not text:
+             self._dir_entries = []
+-            await lv.clear()
+-            lv.remove_class("has-suggestions")
++            try:
++                if lv.has_focus:
++                    self.query_one("#ws-path-input", Input).focus()
++            except Exception:
++                pass
++            try:
++                await lv.clear()
++            except Exception:
++                pass
++            if seq == self._dir_refresh_seq:
++                lv.remove_class("has-suggestions")
++            return
++        try:
++            base_dir, entries = list_directory_suggestions(text, self._current_workspace)
++        except Exception:
++            base_dir, entries = self._current_workspace, []
++        if seq != self._dir_refresh_seq:
+             return
+-        base_dir, entries = list_directory_suggestions(text, self._current_workspace)
+         self._browsing_dir = base_dir
+         self._dir_entries = entries
+-        await lv.clear()
++        try:
++            await lv.clear()
++        except Exception:
++            return
++        if seq != self._dir_refresh_seq:
++            return
+         if entries:
+-            await lv.extend(
+-                [ListItem(Static(label, markup=False)) for label, _path_str in entries]
+-            )
+-            lv.add_class("has-suggestions")
++            try:
++                await lv.extend(
++                    [ListItem(Static(label, markup=False)) for label, _path_str in entries]
++                )
++            except Exception:
++                return
++            if seq == self._dir_refresh_seq:
++                lv.add_class("has-suggestions")
+         else:
++            try:
++                if lv.has_focus:
++                    self.query_one("#ws-path-input", Input).focus()
++            except Exception:
++                pass
+             lv.remove_class("has-suggestions")
+ 
+     async def _set_input_path(self, target_path: str, *, show_suggestions: bool = False) -> None:
+@@ -4054,11 +4186,30 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+         await self._set_input_path(chosen, show_suggestions=False)
+ 
+     async def on_list_view_selected(self, event: ListView.Selected) -> None:
++        if getattr(event.list_view, "id", "") != "ws-dir-list":
++            return
+         idx = event.list_view.index
+         if idx is not None and 0 <= idx < len(self._dir_entries):
+             _label, path_str = self._dir_entries[idx]
+             self._last_quick_value = None
+             await self._set_input_path(path_str, show_suggestions=False)
++            try:
++                self.query_one("#ws-path-input", Input).focus()
++            except Exception:
++                pass
++
++    def on_key(self, event: events.Key) -> None:
++        if event.key == "down":
++            try:
++                ws_input = self.query_one("#ws-path-input", Input)
++                lv = self.query_one("#ws-dir-list", ListView)
++                if ws_input.has_focus and lv.has_class("has-suggestions") and self._dir_entries:
++                    lv.focus()
++                    if lv.index is None:
++                        lv.index = 0
++                    event.stop()
++            except Exception:
++                pass
+ 
+     def _activate_host_workspace(self) -> None:
+         raw = self.query_one("#ws-path-input", Input).value.strip()
+@@ -4131,7 +4282,10 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+             img_val = "ubuntu:24.04" if _is_blank_select_value(img_sel.value) else str(img_sel.value)
+             self.dismiss({"action": "create_virtual", "workspace_id": name_val, "image_ref": img_val})
+         elif bid.startswith("btn-vws-attach--"):
+-            idx = int(bid.split("--", 1)[1])
++            try:
++                idx = int(bid.split("--", 1)[1])
++            except ValueError:
++                return
+             if 0 <= idx < len(self._virtual_workspaces):
+                 item = self._virtual_workspaces[idx]
+                 self.dismiss(
+@@ -4142,7 +4296,10 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                     }
+                 )
+         elif bid.startswith("btn-vws-export--"):
+-            idx = int(bid.split("--", 1)[1])
++            try:
++                idx = int(bid.split("--", 1)[1])
++            except ValueError:
++                return
+             if 0 <= idx < len(self._virtual_workspaces):
+                 item = self._virtual_workspaces[idx]
+                 out_raw = self.query_one("#ws-export-path", Input).value.strip()
+@@ -4158,7 +4315,10 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                     }
+                 )
+         elif bid.startswith("btn-vws-remove--"):
+-            idx = int(bid.split("--", 1)[1])
++            try:
++                idx = int(bid.split("--", 1)[1])
++            except ValueError:
++                return
+             if 0 <= idx < len(self._virtual_workspaces):
+                 item = self._virtual_workspaces[idx]
+                 ws_id = str(item.get("workspace_id") or "")
+@@ -4193,7 +4353,10 @@ class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+                         }
+                     )
+         elif bid.startswith("btn-vws-modify--"):
+-            idx = int(bid.split("--", 1)[1])
++            try:
++                idx = int(bid.split("--", 1)[1])
++            except ValueError:
++                return
+             if 0 <= idx < len(self._virtual_workspaces):
+                 item = self._virtual_workspaces[idx]
+                 ws_id = str(item.get("workspace_id") or "")
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index a6c4e61..576ee4d 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -12,6 +12,7 @@ import time
+ from typing import Any, Literal
+ 
+ from rich.markdown import Markdown as RichMarkdown
++from rich.syntax import Syntax as RichSyntax
+ from textual import events
+ from textual.actions import SkipAction
+ from textual.app import ComposeResult
+@@ -178,6 +179,84 @@ def extract_copyable_code_parts(markdown_text: str) -> list[dict[str, str]]:
+     return [{"kind": "inline", "language": "", "code": span} for span in inline]
+ 
+ 
++def split_markdown_code_segments(markdown_text: str) -> list[dict[str, str]]:
++    """Split Markdown into ordered prose and fenced-code segments for inline code-block rendering."""
++    if not markdown_text:
++        return []
++    segments: list[dict[str, str]] = []
++    lines = markdown_text.splitlines()
++    prose_buf: list[str] = []
++    code_buf: list[str] = []
++    in_fence = False
++    fence_char = ""
++    fence_len = 0
++    lang = ""
++
++    def _flush_prose() -> None:
++        if prose_buf:
++            chunk = "\n".join(prose_buf)
++            if chunk.strip():
++                segments.append({"kind": "markdown", "text": chunk})
++            prose_buf.clear()
++
++    for line in lines:
++        if not in_fence:
++            m = _FENCE_OPEN_RE.match(line)
++            if m:
++                marker = m.group(1)
++                info = m.group(2).strip()
++                if marker[0] == "`" and "`" in info:
++                    prose_buf.append(line)
++                    continue
++                _flush_prose()
++                in_fence = True
++                fence_char = marker[0]
++                fence_len = len(marker)
++                lang = info.split()[0] if info else ""
++                code_buf = []
++                continue
++            prose_buf.append(line)
++        else:
++            stripped = line.strip()
++            if (
++                stripped
++                and all(ch == fence_char for ch in stripped)
++                and len(stripped) >= fence_len
++            ):
++                code = "\n".join(code_buf)
++                segments.append({"kind": "code", "language": lang, "code": code})
++                in_fence = False
++                fence_char = ""
++                fence_len = 0
++                lang = ""
++                code_buf = []
++            else:
++                code_buf.append(line)
++
++    if in_fence:
++        code = "\n".join(code_buf).rstrip("\n")
++        if code or lang:
++            segments.append({"kind": "code", "language": lang, "code": code})
++    else:
++        _flush_prose()
++
++    return segments
++
++
++def build_code_renderable(code: str, language: str = "", *, theme: str = "monokai") -> RichSyntax:
++    """Render a fenced code block with syntax highlighting and soft line wrapping."""
++    lexer = sanitize_terminal_text(language).strip() or "text"
++    clean_code = sanitize_terminal_text(code)
++    return RichSyntax(
++        clean_code,
++        lexer,
++        theme=theme,
++        word_wrap=True,
++        background_color="#0a101d",
++        padding=(0, 0),
++    )
++
++
+ class ChatScroll(VerticalScroll):
+     """Scrollable chat viewport that never fights user scrolling while streaming."""
+ 
+@@ -477,36 +556,59 @@ class MarkdownMessageBox(Vertical):
+     MarkdownMessageBox .msg-stats.has-stats {
+         display: block;
+     }
+-    MarkdownMessageBox .msg-code-bar {
++    MarkdownMessageBox .msg-content {
++        width: 100%;
+         height: auto;
++        background: transparent;
++    }
++    MarkdownMessageBox .msg-code-block {
+         width: 100%;
+-        margin-top: 1;
++        height: auto;
++        margin: 1 0;
++        border: round #1e3a5f;
++        background: #0a101d;
+         padding: 0;
++    }
++    MarkdownMessageBox .msg-code-header {
++        width: 100%;
++        height: 1;
++        background: #132036;
++        padding: 0 1;
++        align-vertical: middle;
++    }
++    MarkdownMessageBox .msg-code-lang {
++        width: 1fr;
++        height: 1;
++        color: #7dd3fc;
++        text-style: bold;
+         background: transparent;
+-        display: none;
+     }
+-    MarkdownMessageBox .msg-code-bar.has-code {
+-        display: block;
++    MarkdownMessageBox .msg-code-content {
++        width: 100%;
++        height: auto;
++        padding: 0 1;
++        background: #0a101d;
+     }
+     MarkdownMessageBox .msg-code-copy-btn {
+         height: 1;
+         min-height: 1;
+         max-height: 1;
+         width: auto;
+-        min-width: 9;
++        min-width: 6;
+         padding: 0 1;
+-        margin-right: 1;
+-        margin-left: 0;
++        margin: 0;
+         border: none;
+         border-top: none;
+         border-bottom: none;
+-        background: #17253d;
+-        color: #7dd3fc;
+-    }
+-    MarkdownMessageBox .msg-code-copy-btn:hover {
++        border-left: none;
++        border-right: none;
+         background: #1d3557;
+         color: #e0f2fe;
+     }
++    MarkdownMessageBox .msg-code-copy-btn:hover {
++        background: #2563eb;
++        color: #ffffff;
++    }
+     MarkdownMessageBox .msg-code-copy-btn.copied {
+         background: #166534;
+         color: #dcfce7;
+@@ -550,6 +652,7 @@ class MarkdownMessageBox(Vertical):
+         self._editable = editable
+         self._deletable = deletable
+         self._attachments_text = sanitize_terminal_text(attachments_text).strip()
++        self._content_box: Vertical | None = None
+         self._body_widget: Static | None = None
+         self._attachments_widget: Static | None = None
+         self._stats_widget: Static | None = None
+@@ -557,9 +660,9 @@ class MarkdownMessageBox(Vertical):
+         self._select_btn: Button | None = None
+         self._edit_btn: Button | None = None
+         self._delete_btn: Button | None = None
+-        self._code_bar: Horizontal | None = None
+         self._code_items: list[dict[str, str]] = extract_copyable_code_parts(self._raw_text)
+-        self._code_signature: tuple[tuple[str, str, str], ...] = ()
++        self._segment_kinds: tuple[str, ...] = ()
++        self._segment_nodes: list[dict[str, Any]] = []
+         self._code_btn_payloads: dict[int, tuple[Button, str, str]] = {}
+         self._raw_view: ClipboardTextArea | None = None
+         self._raw_view_open = False
+@@ -653,23 +756,9 @@ class MarkdownMessageBox(Vertical):
+             classes=att_classes,
+         )
+         yield self._attachments_widget
+-        self._body_widget = Static(
+-            build_markdown_renderable(self._raw_text, placeholder=self._placeholder),
+-            classes="msg-body",
+-        )
+-        yield self._body_widget
+-        self._code_items = extract_copyable_code_parts(self._raw_text)
+-        self._code_signature = tuple(
+-            (it["kind"], it["language"], it["code"]) for it in self._code_items
+-        )
+-        self._code_btn_payloads.clear()
+-        code_classes = "msg-code-bar has-code" if self._code_items else "msg-code-bar"
+-        self._code_bar = Horizontal(classes=code_classes)
+-        with self._code_bar:
+-            for lbl, code, tip in self._build_code_button_specs(self._code_items):
+-                btn = CompactActionButton(lbl, classes="msg-code-copy-btn", tooltip=tip)
+-                self._code_btn_payloads[id(btn)] = (btn, lbl, code)
+-                yield btn
++        self._content_box = Vertical(classes="msg-content")
++        with self._content_box:
++            yield from self._compose_content_segments()
+         stats_classes = "msg-stats has-stats" if self._stats_text else "msg-stats"
+         self._stats_widget = Static(
+             self._stats_text,
+@@ -751,55 +840,113 @@ class MarkdownMessageBox(Vertical):
+             return False
+         return self.copy_code_block(0 if len(parts) == 1 else -1)
+ 
+-    def _build_code_button_specs(self, items: list[dict[str, str]]) -> list[tuple[str, str, str]]:
+-        specs: list[tuple[str, str, str]] = []
+-        if not items:
+-            return specs
+-        has_blocks = any(it["kind"] == "block" for it in items)
+-        if has_blocks:
+-            total = len(items)
+-            for idx, it in enumerate(items):
+-                lang = sanitize_terminal_text(it["language"]).strip()
+-                if total == 1:
+-                    lbl = f"Copy Code ({lang})" if lang else "Copy Code"
+-                else:
+-                    lbl = f"Copy Code {idx + 1} ({lang})" if lang else f"Copy Code {idx + 1}"
+-                specs.append((lbl, it["code"], f"Copy code block {idx + 1} to clipboard"))
+-            if total > 1:
+-                all_code = "\n\n".join(it["code"] for it in items)
+-                specs.append(("Copy All Code", all_code, "Copy all code blocks in this message"))
+-        else:
+-            shown = items[:4]
+-            for idx, it in enumerate(shown):
+-                preview = sanitize_terminal_text(" ".join(it["code"].split()))
+-                if len(preview) > 20:
+-                    preview = preview[:17] + "..."
+-                lbl = "Copy Code" if len(shown) == 1 else f"Copy `{preview}`"
+-                specs.append((lbl, it["code"], f"Copy code snippet: {preview}"))
+-            if len(shown) > 1:
+-                all_code = "\n".join(it["code"] for it in items)
+-                specs.append(("Copy All Code", all_code, "Copy all code snippets in this message"))
+-        return specs
+-
+-    def _sync_code_bar(self) -> None:
+-        items = extract_copyable_code_parts(self._raw_text)
+-        self._code_items = items
+-        sig = tuple((it["kind"], it["language"], it["code"]) for it in items)
+-        if self._code_bar is None or not self._code_bar.is_mounted:
++    def _build_content_segments(self) -> list[dict[str, str]]:
++        segs = split_markdown_code_segments(self._raw_text)
++        has_code = any(s["kind"] == "code" for s in segs)
++        if not has_code:
++            return [{"kind": "markdown", "text": self._raw_text}]
++        return segs
++
++    def _make_segment_widget(self, seg: dict[str, str], *, is_rtl: bool) -> tuple[Any, dict[str, Any]]:
++        if seg["kind"] == "code":
++            lang = sanitize_terminal_text(seg.get("language", "")).strip()
++            code = seg.get("code", "")
++            lang_label = lang if lang else "code"
++            btn_label = "Copy"
++            tip = f"Copy {lang_label} code block to clipboard"
++            lang_widget = Static(lang_label, classes="msg-code-lang", markup=False)
++            btn = CompactActionButton(btn_label, classes="msg-code-copy-btn", tooltip=tip)
++            self._code_btn_payloads[id(btn)] = (btn, btn_label, code)
++            code_widget = Static(build_code_renderable(code, lang), classes="msg-code-content")
++            card = Vertical(
++                Horizontal(lang_widget, btn, classes="msg-code-header"),
++                code_widget,
++                classes="msg-code-block",
++            )
++            return card, {
++                "kind": "code",
++                "card": card,
++                "lang_widget": lang_widget,
++                "btn": btn,
++                "code_widget": code_widget,
++            }
++        md_classes = "msg-body rtl-body" if is_rtl else "msg-body"
++        md_widget = Static(
++            build_markdown_renderable(
++                seg.get("text", ""),
++                placeholder=self._placeholder if not self._raw_text else "",
++                text_direction=self._text_direction,
++                rtl_shaping=self._rtl_shaping,
++            ),
++            classes=md_classes,
++        )
++        return md_widget, {"kind": "markdown", "widget": md_widget}
++
++    def _compose_content_segments(self) -> ComposeResult:
++        segs = self._build_content_segments()
++        self._code_items = extract_copyable_code_parts(self._raw_text)
++        self._code_btn_payloads.clear()
++        self._segment_nodes = []
++        self._body_widget = None
++        is_rtl = self.effective_direction == "rtl"
++        for seg in segs:
++            widget, node = self._make_segment_widget(seg, is_rtl=is_rtl)
++            self._segment_nodes.append(node)
++            if seg["kind"] == "markdown" and self._body_widget is None:
++                self._body_widget = node["widget"]
++            yield widget
++        self._segment_kinds = tuple(s["kind"] for s in segs)
++
++    def _sync_content_segments(self) -> None:
++        if self._content_box is None or not self._content_box.is_mounted:
+             return
+-        if sig == self._code_signature:
++        segs = self._build_content_segments()
++        self._code_items = extract_copyable_code_parts(self._raw_text)
++        new_kinds = tuple(s["kind"] for s in segs)
++        is_rtl = self.effective_direction == "rtl"
++
++        if new_kinds == self._segment_kinds and len(segs) == len(self._segment_nodes):
++            # Fast in-place update without remounting widgets (flicker-free streaming)
++            self._code_btn_payloads.clear()
++            for seg, node in zip(segs, self._segment_nodes):
++                if seg["kind"] == "code":
++                    lang = sanitize_terminal_text(seg.get("language", "")).strip()
++                    code = seg.get("code", "")
++                    lang_label = lang if lang else "code"
++                    lang_w: Static = node["lang_widget"]
++                    code_w: Static = node["code_widget"]
++                    btn: Button = node["btn"]
++                    if lang_w.is_mounted:
++                        lang_w.update(lang_label)
++                    if code_w.is_mounted:
++                        code_w.update(build_code_renderable(code, lang))
++                    self._code_btn_payloads[id(btn)] = (btn, "Copy", code)
++                else:
++                    md_w: Static = node["widget"]
++                    if md_w.is_mounted:
++                        md_w.set_class(is_rtl, "rtl-body")
++                        md_w.update(
++                            build_markdown_renderable(
++                                seg.get("text", ""),
++                                placeholder=self._placeholder if not self._raw_text else "",
++                                text_direction=self._text_direction,
++                                rtl_shaping=self._rtl_shaping,
++                            )
++                        )
+             return
+-        self._code_signature = sig
++
++        # Segment layout changed (e.g., new code fence opened/closed): rebuild segment children
+         self._code_btn_payloads.clear()
+-        self._code_bar.remove_children()
+-        if not items:
+-            self._code_bar.remove_class("has-code")
+-            return
+-        self._code_bar.add_class("has-code")
+-        for lbl, code, tip in self._build_code_button_specs(items):
+-            btn = CompactActionButton(lbl, classes="msg-code-copy-btn", tooltip=tip)
+-            self._code_btn_payloads[id(btn)] = (btn, lbl, code)
+-            self._code_bar.mount(btn)
++        self._segment_nodes = []
++        self._body_widget = None
++        self._content_box.remove_children()
++        for seg in segs:
++            widget, node = self._make_segment_widget(seg, is_rtl=is_rtl)
++            self._segment_nodes.append(node)
++            if seg["kind"] == "markdown" and self._body_widget is None:
++                self._body_widget = node["widget"]
++            self._content_box.mount(widget)
++        self._segment_kinds = new_kinds
+ 
+     def get_selected_text_range(self) -> tuple[int, int, str] | None:
+         """Return (start_offset, end_offset, selected_text) from the inline raw text selector if active."""
+@@ -942,23 +1089,12 @@ class MarkdownMessageBox(Vertical):
+     def _render_now(self) -> None:
+         self._pending_render = False
+         self._last_render_at = time.monotonic()
+-        if self._body_widget is not None and self._body_widget.is_mounted:
+-            is_rtl = self.effective_direction == "rtl"
+-            self._body_widget.set_class(is_rtl, "rtl-body")
+-            self._body_widget.update(
+-                build_markdown_renderable(
+-                    self._raw_text,
+-                    placeholder=self._placeholder,
+-                    text_direction=self._text_direction,
+-                    rtl_shaping=self._rtl_shaping,
+-                )
+-            )
+-            if self._raw_view is not None and self._raw_view.is_mounted:
+-                try:
+-                    self._raw_view.load_text(self._raw_text)
+-                except Exception:
+-                    pass
+-        self._sync_code_bar()
++        self._sync_content_segments()
++        if self._raw_view is not None and self._raw_view.is_mounted:
++            try:
++                self._raw_view.load_text(self._raw_text)
++            except Exception:
++                pass
+ 
+     def _flush_pending(self) -> None:
+         if self._pending_render:
+diff --git a/tests/test_rsi_gates.py b/tests/test_rsi_gates.py
+index 3bdfff6..cff3388 100644
+--- a/tests/test_rsi_gates.py
++++ b/tests/test_rsi_gates.py
+@@ -36,10 +36,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_five_module_mode_metadata_and_version_zero_new_deps() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.6"' in pyproject_text
++    assert 'version = "0.3.7"' in pyproject_text
+     # Ensure zero Docker/container/extra third-party deps were added
+     assert "docker" not in pyproject_text.lower()
+     assert "podman" not in pyproject_text.lower()
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 29d7b97..67f112c 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.6"' in pyproject_text
++    assert 'version = "0.3.7"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.3.6" in app._format_status_bar()
++        assert "v0.3.7" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
+index c87c4ac..5e44775 100644
+--- a/tests/test_upgrade_conversation_editing.py
++++ b/tests/test_upgrade_conversation_editing.py
+@@ -278,8 +278,8 @@ def test_release_version_bumped_to_v021() -> None:
+     from em_harness import __version__
+ 
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.6"
+-    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.7"
++    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.1 Highlights" in readme
+     assert "v0.3.1" in readme
+diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
+index 1efaf4c..c69cb95 100644
+--- a/tests/test_v0110_audit_fixes.py
++++ b/tests/test_v0110_audit_fixes.py
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+index 8e3741d..68f50e2 100644
+--- a/tests/test_v0111_ux_models_titles_errors.py
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
+ 
+ 
+ def test_v0111_version_metadata() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.1.11 Highlights" in readme
+     assert "v0.1.11" in readme
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index 24f53c4..3eace43 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.3.6"' in pyproject_text
++    assert 'version = "0.3.7"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index 8411018..b22fa2d 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.6"' in pyproject_text
++    assert 'version = "0.3.7"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index e5a1a48..8e89f10 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.6"' in pyproject_text
++    assert 'version = "0.3.7"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index 87ee31d..193f02f 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.6"' in pyproject_text
++    assert 'version = "0.3.7"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -369,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.3.6" in ver_proc.stdout
++    assert "0.3.7" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index bee4a84..c7847d6 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.6"' in pyproject_text
++    assert 'version = "0.3.7"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index dd0b2e6..4a2a754 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,11 +215,11 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.3.6"' in pyproject_text
++    assert 'version = "0.3.7"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index f68237d..7211908 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,8 +151,8 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.6"
+-    assert 'version = "0.3.6"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.7"
++    assert 'version = "0.3.7"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
+index 6b7d9a3..846d4fe 100644
+--- a/tests/test_v022_fixes_and_features.py
++++ b/tests/test_v022_fixes_and_features.py
+@@ -49,8 +49,8 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ def test_release_version_bumped_to_v022() -> None:
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.3.6"
+-    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.3.7"
++    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.2 Highlights" in readme
+     assert "v0.2.2" in readme
+diff --git a/tests/test_v033_features.py b/tests/test_v033_features.py
+index 5622ca1..53785ae 100644
+--- a/tests/test_v033_features.py
++++ b/tests/test_v033_features.py
+@@ -91,7 +91,7 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_v033_version_and_standalone_packaging() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     assert "manager" in IMMUTABLE_MODES
+ 
+ 
+diff --git a/tests/test_v034_workspace_and_team_visibility.py b/tests/test_v034_workspace_and_team_visibility.py
+index 9b6eead..fbfbc79 100644
+--- a/tests/test_v034_workspace_and_team_visibility.py
++++ b/tests/test_v034_workspace_and_team_visibility.py
+@@ -73,9 +73,9 @@ class _TrackedWorkerProvider(LLMProvider):
+ 
+ 
+ def test_v034_version_matches_pyproject() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.3.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/test_v035_cross_chat_workspaces_and_api_delay.py b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+index 16f04ce..30326c6 100644
+--- a/tests/test_v035_cross_chat_workspaces_and_api_delay.py
++++ b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+@@ -37,7 +37,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v035_version_and_default_api_delay_settings() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     settings = HarnessSettings()
+     assert settings.api_delay_min_seconds == 2.0
+     assert settings.api_delay_max_seconds == 5.0
+diff --git a/tests/test_v036_features.py b/tests/test_v036_features.py
+index 3ef8a44..7a9acb6 100644
+--- a/tests/test_v036_features.py
++++ b/tests/test_v036_features.py
+@@ -44,7 +44,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v036_version_and_code_extraction_helpers() -> None:
+-    assert __version__ == "0.3.6"
++    assert __version__ == "0.3.7"
+     md = (
+         "Here is Python:\n```python\nprint('hello')\n```\n"
+         "And shell:\n```bash\nls -la\n```\n"
+@@ -102,7 +102,7 @@ async def test_user_and_assistant_boxes_have_copyable_code_buttons(tmp_path: Pat
+         u_btns = list(u_box.query(".msg-code-copy-btn"))
+         a_btns = list(a_box.query(".msg-code-copy-btn"))
+         assert len(u_btns) == 1
+-        assert len(a_btns) == 3  # 2 code blocks + Copy All Code
++        assert len(a_btns) == 2  # 1 top-right copy button per code block
+         assert u_box.code_blocks == ["x = 42"]
+         assert a_box.code_blocks == ["echo hi", "y = 7"]
+ 
+diff --git a/tests/test_v037_features.py b/tests/test_v037_features.py
+new file mode 100644
+index 0000000..aff7f67
+--- /dev/null
++++ b/tests/test_v037_features.py
+@@ -0,0 +1,222 @@
++"""Verification tests for EM Harness v0.3.7:
++  1. WorkspacePickerModal buttons render visible text (content_region.height >= 1, border: none).
++  2. WorkspacePickerModal directory suggestions never crash on invalid/tilde/NUL/rapid inputs.
++  3. Code block copy buttons are placed at the top-right of each code block only (never at the end of the message).
++  4. Per-chat session memory persists & restores mode, host/virtual workspace, model, approval, thinking, and streaming.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++from textual.widgets import Button, Input, ListView
++
++from em_harness import __version__
++from em_harness.history.store import ChatHistoryStore
++from em_harness.llm.base import Message
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.modals import (
++    ChatHistoryModal,
++    WorkspacePickerModal,
++    list_directory_suggestions,
++)
++from em_harness.tui.widgets import split_markdown_code_segments
++
++
++def test_version_is_0_3_7() -> None:
++    assert __version__ == "0.3.7"
++    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
++    assert 'version = "0.3.7"' in pyproject.read_text(encoding="utf-8")
++
++
++def test_list_directory_suggestions_handles_edge_inputs_without_crashing(tmp_path: Path) -> None:
++    sub = tmp_path / "alpha_dir"
++    sub.mkdir()
++    # Invalid ~user path previously raised RuntimeError
++    base_dir, entries = list_directory_suggestions("~nonexistent_user_em_harness_xyz", tmp_path)
++    assert base_dir == tmp_path.resolve()
++    assert isinstance(entries, list)
++
++    # NUL byte input must not raise ValueError
++    base_dir2, entries2 = list_directory_suggestions("/tmp/bad\x00path", tmp_path)
++    assert base_dir2 == tmp_path.resolve()
++    assert isinstance(entries2, list)
++
++    # Prefix matching finds matching directory
++    base_dir3, entries3 = list_directory_suggestions(str(tmp_path / "alp"), tmp_path)
++    assert base_dir3 == tmp_path.resolve()
++    assert any("alpha_dir" in lbl for lbl, _ in entries3)
++
++
++def test_split_markdown_code_segments_preserves_order_and_streaming() -> None:
++    md = "Intro text.\n```python\nprint(1)\n```\nMiddle.\n```bash\necho ok\n```\nOutro."
++    segs = split_markdown_code_segments(md)
++    assert [s["kind"] for s in segs] == ["markdown", "code", "markdown", "code", "markdown"]
++    assert segs[1]["language"] == "python"
++    assert segs[1]["code"] == "print(1)"
++    assert segs[3]["language"] == "bash"
++    assert segs[3]["code"] == "echo ok"
++
++    # Unclosed streaming fence still produces a code segment
++    streamed = "Working:\n```python\nx = 10"
++    segs_s = split_markdown_code_segments(streamed)
++    assert [s["kind"] for s in segs_s] == ["markdown", "code"]
++    assert segs_s[1]["code"] == "x = 10"
++
++
++@pytest.mark.asyncio
++async def test_ws_modal_buttons_have_visible_text_and_suggestions_never_crash(tmp_path: Path) -> None:
++    ws = tmp_path / "ws_main"
++    ws.mkdir()
++    child_dir = ws / "subdir_alpha"
++    child_dir.mkdir()
++    app = EMHarnessApp(workspace=ws, harness_home=tmp_path / ".em-harness")
++    async with app.run_test(size=(120, 42)) as pilot:
++        await pilot.pause()
++        modal = WorkspacePickerModal(ws)
++        app.push_screen(modal)
++        await pilot.pause()
++
++        buttons = list(modal.query(Button))
++        assert len(buttons) >= 10
++        for btn in buttons:
++            assert str(btn.label).strip() != ""
++            assert btn.content_region.height >= 1, (
++                f"Button {btn.id!r} ({btn.label!r}) has clipped height: {btn.content_region}"
++            )
++
++        inp = modal.query_one("#ws-path-input", Input)
++        lv = modal.query_one("#ws-dir-list", ListView)
++
++        # Edge-case tilde & NUL inputs must never crash
++        inp.value = "~nonexistent_user_em_harness_xyz"
++        await pilot.pause()
++        inp.value = str(ws) + "\x00bad"
++        await pilot.pause()
++
++        # Rapid path typing & selecting a suggestion works cleanly
++        inp.value = str(ws) + "/sub"
++        await pilot.pause()
++        assert lv.has_class("has-suggestions")
++        assert len(lv.children) >= 1
++        lv.index = 0
++        lv.action_select_cursor()
++        await pilot.pause()
++        assert Path(inp.value).resolve() == child_dir.resolve()
++        assert not lv.has_class("has-suggestions")
++
++
++@pytest.mark.asyncio
++async def test_code_copy_buttons_positioned_top_right_of_each_code_block_only(tmp_path: Path) -> None:
++    ws = tmp_path / "ws_code"
++    ws.mkdir()
++    app = EMHarnessApp(workspace=ws, harness_home=tmp_path / ".em-harness")
++    async with app.run_test(size=(120, 42)) as pilot:
++        await pilot.pause()
++        a_box = app._append_assistant_box(
++            "Here is Python:\n```python\nprint('one')\n```\nAnd Bash:\n```bash\necho two\n```\nClosing explanation.",
++            streaming=False,
++        )
++        await pilot.pause()
++
++        # No bottom .msg-code-bar at the end of the message
++        assert len(list(a_box.query(".msg-code-bar"))) == 0
++
++        code_blocks = list(a_box.query(".msg-code-block"))
++        assert len(code_blocks) == 2
++
++        for blk in code_blocks:
++            header = blk.query_one(".msg-code-header")
++            lang_w = header.query_one(".msg-code-lang")
++            copy_btn = header.query_one(".msg-code-copy-btn", Button)
++            code_body = blk.query_one(".msg-code-content")
++
++            # Copy button is in the header, to the right of the language label and above the code content
++            assert copy_btn.content_region.height >= 1
++            assert copy_btn.region.x >= lang_w.region.x
++            assert copy_btn.region.y == header.region.y
++            assert header.region.y < code_body.region.y
++
++        # Streaming into a code block updates copy payload in-place
++        s_box = app._append_assistant_box("", streaming=True)
++        await pilot.pause()
++        s_box.append_chunk("Example:\n```python\nval = 1")
++        s_box.mark_complete(final_text="Example:\n```python\nval = 123\n```")
++        await pilot.pause()
++        s_btns = list(s_box.query(".msg-code-copy-btn"))
++        assert len(s_btns) == 1
++        assert s_box.code_blocks == ["val = 123"]
++
++
++@pytest.mark.asyncio
++async def test_per_chat_session_memory_restores_mode_workspace_and_settings(tmp_path: Path) -> None:
++    home = tmp_path / ".em-harness"
++    ws_a = tmp_path / "project_alpha"
++    ws_b = tmp_path / "project_beta"
++    ws_a.mkdir()
++    ws_b.mkdir()
++
++    store = ChatHistoryStore(home)
++    sess_x = store.create_session(
++        mode="agent",
++        title="Alpha Agent Chat",
++        workspace_backend="host",
++        workspace_path=str(ws_a),
++        provider="openai",
++        model="gpt-4.1",
++        approval_policy="auto_approve",
++        thinking_enabled=False,
++        reasoning_effort="high",
++        streaming=False,
++    )
++    store.append_message(sess_x.session_id, Message(role="user", content="Work on alpha"), mode="agent")
++
++    sess_y = store.create_session(
++        mode="base",
++        title="Beta Base Chat",
++        workspace_backend="host",
++        workspace_path=str(ws_b),
++        provider="openai",
++        model="gpt-4o",
++        approval_policy="always_review",
++        thinking_enabled=True,
++        reasoning_effort="low",
++        streaming=True,
++    )
++    store.append_message(sess_y.session_id, Message(role="user", content="Discuss beta"), mode="base")
++
++    app = EMHarnessApp(workspace=ws_b, harness_home=home)
++    async with app.run_test(size=(120, 42)) as pilot:
++        await pilot.pause()
++
++        # Load Chat X -> restores agent mode, ws_a, gpt-4.1, auto_approve, thinking=False, effort=high, stream=False
++        app._load_chat_session(sess_x.session_id)
++        await pilot.pause()
++        assert app.mode_manager.active_mode.metadata.name == "agent"
++        assert app.workspace.resolve() == ws_a.resolve()
++        assert app.mode_manager.workspace.resolve() == ws_a.resolve()
++        assert app.settings.llm.model == "gpt-4.1"
++        assert app.settings.approval_policy == "auto_approve"
++        assert app.settings.llm.thinking_enabled is False
++        assert app.settings.llm.reasoning_effort == "high"
++        assert app.settings.llm.stream_enabled is False
++
++        # Load Chat Y -> restores base mode, ws_b, gpt-4o, always_review, thinking=True, effort=low, stream=True
++        app._load_chat_session(sess_y.session_id)
++        await pilot.pause()
++        assert app.mode_manager.active_mode.metadata.name == "base"
++        assert app.workspace.resolve() == ws_b.resolve()
++        assert app.mode_manager.workspace.resolve() == ws_b.resolve()
++        assert app.settings.llm.model == "gpt-4o"
++        assert app.settings.approval_policy == "always_review"
++        assert app.settings.llm.thinking_enabled is True
++        assert app.settings.llm.reasoning_effort == "low"
++        assert app.settings.llm.stream_enabled is True
++
++        # ChatHistoryModal renders remembered badges cleanly without clipped buttons
++        hist_modal = ChatHistoryModal(store, app.active_session_id)
++        app.push_screen(hist_modal)
++        await pilot.pause()
++        for btn in hist_modal.query(".chat-row Button"):
++            assert btn.content_region.height >= 1
