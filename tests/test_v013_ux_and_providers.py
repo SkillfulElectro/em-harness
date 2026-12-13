@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
 
 
 def test_release_version_is_0_1_4() -> None:
-    assert __version__ == "0.1.11"
+    assert __version__ == "0.3.7"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
         encoding="utf-8"
     )
-    assert 'version = "0.1.11"' in pyproject_text
+    assert 'version = "0.3.7"' in pyproject_text
 
 
 def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:

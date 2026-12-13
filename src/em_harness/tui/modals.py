@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.screen import ModalScreen
-from textual.widgets import Button, Label, Select, Static, Switch
+from textual.widgets import Button, Checkbox, Label, ListItem, ListView, Select, Static, Switch
 
 from em_harness.config import (
     DEFAULT_ENDPOINTS,
@@ -39,7 +41,10 @@ from em_harness.tui.approval_format import (
     format_tool_approval_summary,
 )
 from em_harness.tui.widgets import (
+    ClipboardInput,
+    copy_text_to_clipboard,
     ClipboardInput as Input,
+    ClipboardTextArea,
     ClipboardTextArea as TextArea,
     build_markdown_renderable,
 )
@@ -54,6 +59,7 @@ from em_harness.security.approval import (
 )
 from em_harness.security.paths import canonicalize_workspace
 from em_harness.security.sanitizer import sanitize_terminal_text
+from em_harness.tui.bidi import format_bidi_text
 from em_harness.security.secrets import SecretNotFoundError, SecretVault
 from em_harness.security.staging import StagingReview
 from em_harness.versioning.git_store import CommitRecord
@@ -83,6 +89,187 @@ def _clear_select_options(sel: Select[Any]) -> None:
                 sel.clear()
             except Exception:  # pragma: no cover - defensive across Textual versions
                 pass
+
+
+_COMMON_WORKSPACE_DIR_NAMES: tuple[str, ...] = (
+    "Projects",
+    "projects",
+    "workspace",
+    "workspaces",
+    "code",
+    "dev",
+    "repos",
+    "src",
+    "work",
+    "Documents",
+    "Desktop",
+    "Downloads",
+)
+
+
+def _format_workspace_option_label(path: Path, tag: str = "") -> str:
+    """Build a concise, readable label for a candidate workspace directory."""
+    try:
+        home = Path.home().resolve()
+        rel = path.relative_to(home)
+        display = "~" if str(rel) == "." else f"~/{rel}"
+    except Exception:
+        display = str(path)
+    if len(display) > 64:
+        display = "..." + display[-61:]
+    prefix = f"[{tag}] " if tag else ""
+    return sanitize_terminal_text(f"{prefix}{display}")
+
+
+def _format_browsing_label(path: Path) -> str:
+    """Format the browsing directory header so it stays on a single line across OS temp paths."""
+    display = sanitize_terminal_text(str(path))
+    if len(display) > 54:
+        display = "..." + display[-51:]
+    return f"Available directories in {display}:"
+
+
+def discover_workspace_options(
+    current_workspace: Path,
+    *,
+    max_options: int = 30,
+) -> list[tuple[str, str]]:
+    """Discover existing directories near the current workspace, CWD, and Home for easy picking."""
+    options: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path, tag: str = "") -> None:
+        if len(options) >= max_options:
+            return
+        try:
+            resolved = candidate.expanduser().resolve()
+            if not resolved.is_dir():
+                return
+        except Exception:
+            return
+        key = str(resolved)
+        if key in seen:
+            return
+        seen.add(key)
+        options.append((_format_workspace_option_label(resolved, tag), key))
+
+    cur = current_workspace.expanduser().resolve()
+    _add(cur, "current")
+    if cur.parent != cur:
+        _add(cur.parent, "parent")
+
+    try:
+        _add(Path.cwd(), "cwd")
+    except Exception:
+        pass
+
+    try:
+        home = Path.home().resolve()
+        _add(home, "home")
+    except Exception:
+        home = None
+
+    # Sibling directories next to current workspace (common for multi-repo folders)
+    try:
+        if cur.parent != cur and cur.parent.is_dir():
+            for child in sorted(cur.parent.iterdir(), key=lambda p: p.name.lower()):
+                if len(options) >= max_options:
+                    break
+                if child.name.startswith("."):
+                    continue
+                if child.is_dir():
+                    _add(child, "sibling")
+    except Exception:
+        pass
+
+    # Common workspace roots under Home
+    if home is not None:
+        for dirname in _COMMON_WORKSPACE_DIR_NAMES:
+            if len(options) >= max_options:
+                break
+            cand = home / dirname
+            if cand.is_dir():
+                _add(cand, "home")
+
+    # Direct subdirectories inside current workspace
+    try:
+        if cur.is_dir():
+            for child in sorted(cur.iterdir(), key=lambda p: p.name.lower()):
+                if len(options) >= max_options:
+                    break
+                if child.name.startswith("."):
+                    continue
+                if child.is_dir():
+                    _add(child, "subdir")
+    except Exception:
+        pass
+
+    return options
+
+
+def list_directory_suggestions(
+    raw_input: str,
+    fallback_dir: Path,
+    *,
+    max_entries: int = 40,
+) -> tuple[Path, list[tuple[str, str]]]:
+    """Return ``(base_dir, [(label, full_path_str), ...])`` matching the user's current input."""
+    try:
+        safe_fallback = fallback_dir.expanduser().resolve()
+    except Exception:
+        safe_fallback = Path.cwd()
+
+    text = raw_input.strip()
+    if not text or "\x00" in text:
+        base_dir = safe_fallback
+        prefix = ""
+    else:
+        try:
+            expanded = Path(text).expanduser()
+            if not expanded.is_absolute():
+                expanded = safe_fallback / expanded
+            if expanded.is_dir():
+                base_dir = expanded.resolve()
+                prefix = ""
+            else:
+                parent = expanded.parent
+                if parent.is_dir():
+                    base_dir = parent.resolve()
+                    prefix = expanded.name.lower()
+                else:
+                    base_dir = safe_fallback
+                    prefix = ""
+        except Exception:
+            base_dir = safe_fallback
+            prefix = ""
+
+    entries: list[tuple[str, str]] = []
+    try:
+        if not prefix and base_dir.parent != base_dir:
+            entries.append((f"[..]  {sanitize_terminal_text(str(base_dir.parent))}", str(base_dir.parent)))
+    except Exception:
+        pass
+
+    try:
+        children = sorted(base_dir.iterdir(), key=lambda p: (p.name.startswith("."), p.name.lower()))
+        for child in children:
+            if len(entries) >= max_entries:
+                break
+            try:
+                if not child.is_dir():
+                    continue
+                if prefix and not child.name.lower().startswith(prefix):
+                    continue
+                if not prefix and child.name.startswith("."):
+                    continue
+                resolved_child = child.resolve()
+            except Exception:
+                continue
+            entries.append((f"[dir] {sanitize_terminal_text(child.name)}/", str(resolved_child)))
+    except Exception:
+        pass
+
+    return base_dir, entries
 
 
 class ModeSwitchModal(ModalScreen[bool]):
@@ -185,6 +372,15 @@ class DiffApprovalModal(ModalScreen[bool]):
                 markup=False,
             )
             with VerticalScroll(id="diff-scroll"):
+                if getattr(self.review, "critic_warnings", None):
+                    critic_header = (
+                        "RRSI OVERFITTING CRITIC REJECTIONS:"
+                        if not getattr(self.review, "critic_passed", True)
+                        else "RRSI OVERFITTING CRITIC WARNINGS:"
+                    )
+                    yield Static(critic_header, markup=False)
+                    for cwarn in self.review.critic_warnings:
+                        yield Static(f"  [!] {sanitize_terminal_text(cwarn)}", markup=False)
                 if self.review.mcp_warnings:
                     yield Static("MCP SECURITY WARNINGS:", markup=False)
                     for warning in self.review.mcp_warnings:
@@ -362,6 +558,14 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
         margin-top: 1;
         align-vertical: middle;
     }
+    .workspace-input-row {
+        height: auto;
+        align-vertical: middle;
+    }
+    .workspace-input-row Input {
+        width: 1fr;
+        margin-right: 1;
+    }
     #settings-error {
         color: #fca5a5;
         height: auto;
@@ -391,6 +595,9 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
         ]
         self._selected_profile_id: str = self._settings.get_active_provider().id
         self._syncing_fields: bool = False
+        self._last_quick_workspace: str | None = None
+        self._initial_quick_workspace: str | None = None
+        self._initial_quick_workspace_consumed: bool = False
         self._discovered_models: list[DiscoveredModel] = []
         self._discovered_by_id: dict[str, DiscoveredModel] = {}
         self._fetch_models_task: asyncio.Task[None] | None = None
@@ -561,17 +768,49 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                     allow_blank=False,
                     id="set-approval-policy",
                 )
-                yield Static("Shell Command Timeout (seconds)", classes="field-label")
-                yield Input(value=str(self._settings.shell_timeout_seconds), id="set-shell-timeout")
-
-                yield Static("Workspace Directory (${workspace})", classes="field-label")
-                yield Input(value=str(self._workspace), id="set-workspace")
+                yield Static("Workspace Directory (${workspace}) — pick below, browse folders, or type a path", classes="field-label")
+                with Horizontal(classes="workspace-input-row"):
+                    yield Input(value=str(self._workspace), id="set-workspace")
+                    yield Button("Browse...", id="btn-browse-workspace", variant="primary")
+                ws_options = discover_workspace_options(self._workspace)
+                ws_values = {val for _lbl, val in ws_options}
+                ws_current = str(self._workspace.resolve())
+                ws_select_kwargs: dict[str, Any] = {
+                    "allow_blank": True,
+                    "prompt": "Quick select an available workspace directory...",
+                    "id": "set-workspace-quick",
+                }
+                if ws_current in ws_values:
+                    ws_select_kwargs["value"] = ws_current
+                    self._last_quick_workspace = ws_current
+                    self._initial_quick_workspace = ws_current
+                yield Select(ws_options, **ws_select_kwargs)
                 yield Static("Sandbox Timeout (seconds) / Max Memory (MiB)", classes="field-label")
                 with Horizontal():
                     yield Input(value=str(self._settings.tool_timeout_seconds), id="set-tool-timeout")
                     yield Input(value=str(self._settings.tool_max_memory_mb), id="set-tool-mem")
+                yield Static("API Message Break Min / Max (seconds between sending each message)", classes="field-label")
+                with Horizontal():
+                    yield Input(value=str(self._settings.api_delay_min_seconds), id="set-api-delay-min")
+                    yield Input(value=str(self._settings.api_delay_max_seconds), id="set-api-delay-max")
                 yield Static("Max TUI Scrollback Lines (lower = less RAM)", classes="field-label")
                 yield Input(value=str(self._settings.max_scrollback_lines), id="set-scrollback")
+                yield Static("TUI Text Direction (Persian / Arabic / Mixed RTL-LTR)", classes="field-label")
+                yield Select(
+                    [
+                        ("Auto (detect Persian / Arabic / English)", "auto"),
+                        ("RTL (Right-to-Left)", "rtl"),
+                        ("LTR (Left-to-Right)", "ltr"),
+                    ],
+                    value=self._settings.text_direction,
+                    allow_blank=False,
+                    id="set-text-direction",
+                )
+                yield Checkbox(
+                    "Enable Arabic/Persian contextual RTL shaping (standalone pure-Python)",
+                    value=self._settings.rtl_shaping_enabled,
+                    id="set-rtl-shaping",
+                )
 
             yield Static("", id="settings-error", markup=False)
             with Horizontal(id="settings-actions"):
@@ -921,6 +1160,21 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
             info = self._discovered_by_id.get(chosen)
             if info is not None:
                 self._apply_discovered_model_to_inputs(info)
+        elif sid == "set-workspace-quick":
+            chosen_ws = str(event.value).strip()
+            if (
+                not self._initial_quick_workspace_consumed
+                and self._initial_quick_workspace is not None
+                and chosen_ws == self._initial_quick_workspace
+            ):
+                self._initial_quick_workspace_consumed = True
+                return
+            self._initial_quick_workspace_consumed = True
+            if chosen_ws and chosen_ws != self._last_quick_workspace:
+                self._last_quick_workspace = chosen_ws
+                ws_input = self.query_one("#set-workspace", Input)
+                with ws_input.prevent(Input.Changed):
+                    ws_input.value = chosen_ws
 
     def action_cancel_modal(self) -> None:
         self.dismiss(None)
@@ -928,8 +1182,13 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
     def on_input_changed(self, event: Any) -> None:
         if self._syncing_fields:
             return
-        if getattr(event, "input", None) is not None and event.input.id in ("set-model", "set-context-window"):
-            self._refresh_max_tokens_placeholder()
+        inp = getattr(event, "input", None)
+        if inp is not None:
+            if inp.id in ("set-model", "set-context-window"):
+                self._refresh_max_tokens_placeholder()
+            elif inp.id == "set-workspace":
+                if event.value.strip() != (self._last_quick_workspace or ""):
+                    self._last_quick_workspace = None
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
@@ -1063,36 +1322,79 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
             self._load_profile_into_inputs(prof)
             return
 
+        if bid == "btn-browse-workspace":
+            raw_ws = self.query_one("#set-workspace", Input).value.strip()
+            try:
+                start_dir = canonicalize_workspace(raw_ws) if raw_ws else self._workspace
+            except Exception:
+                start_dir = self._workspace
+
+            def _after_browse(picked: Path | dict[str, Any] | None) -> None:
+                if not isinstance(picked, Path):
+                    return
+                picked_str = str(picked.resolve())
+                self.query_one("#set-workspace", Input).value = picked_str
+                try:
+                    sel = self.query_one("#set-workspace-quick", Select)
+                    opts = discover_workspace_options(picked)
+                    with sel.prevent(Select.Changed):
+                        sel.set_options(opts)
+                        if any(val == picked_str for _lbl, val in opts):
+                            sel.value = picked_str
+                            self._last_quick_workspace = picked_str
+                        else:
+                            self._last_quick_workspace = None
+                except NoMatches:
+                    pass
+
+            self.app.push_screen(WorkspacePickerModal(start_dir), callback=_after_browse)
+            return
+
         if bid != "save":
             return
 
         try:
             active_prof = self._capture_current_profile_from_inputs(strict=True)
             approval_policy = str(self.query_one("#set-approval-policy", Select).value)
-            shell_timeout = float(self.query_one("#set-shell-timeout", Input).value.strip())
             workspace_raw = self.query_one("#set-workspace", Input).value.strip()
             canon_ws = canonicalize_workspace(workspace_raw)
             tool_timeout = float(self.query_one("#set-tool-timeout", Input).value.strip())
             tool_mem = int(self.query_one("#set-tool-mem", Input).value.strip())
+            api_delay_min = float(self.query_one("#set-api-delay-min", Input).value.strip())
+            api_delay_max = float(self.query_one("#set-api-delay-max", Input).value.strip())
+            if api_delay_min < 0 or api_delay_max < 0:
+                raise ValueError("API message break seconds cannot be negative.")
+            if api_delay_max < api_delay_min:
+                raise ValueError("API message break max must be >= min seconds.")
             scrollback = int(self.query_one("#set-scrollback", Input).value.strip())
+            text_direction = str(self.query_one("#set-text-direction", Select).value or "auto")
+            if text_direction not in ("auto", "rtl", "ltr"):
+                text_direction = "auto"
+            rtl_shaping_enabled = bool(self.query_one("#set-rtl-shaping", Checkbox).value)
 
             new_windows = dict(self._settings.model_context_windows)
             active_entry = active_prof.get_model_entry()
             if active_entry is not None and active_entry.context_window_tokens is not None:
                 new_windows[active_entry.model_id] = active_entry.context_window_tokens
 
-            new_settings = HarnessSettings(
-                llm=active_prof.to_provider_settings(custom_registry=new_windows),
-                providers=[p.model_copy(deep=True) for p in self._profiles],
-                active_provider_id=active_prof.id,
-                model_context_windows=new_windows,
-                default_mode=self._settings.default_mode,
-                approval_policy=approval_policy,  # type: ignore[arg-type]
-                shell_timeout_seconds=shell_timeout,
-                tool_timeout_seconds=tool_timeout,
-                tool_max_memory_mb=tool_mem,
-                max_scrollback_lines=scrollback,
-                max_in_memory_thinking_turns=self._settings.max_in_memory_thinking_turns,
+            new_settings = HarnessSettings.model_validate(
+                self._settings.model_copy(
+                    update={
+                        "llm": active_prof.to_provider_settings(custom_registry=new_windows),
+                        "providers": [p.model_copy(deep=True) for p in self._profiles],
+                        "active_provider_id": active_prof.id,
+                        "model_context_windows": new_windows,
+                        "approval_policy": approval_policy,
+                        "shell_timeout_seconds": None,
+                        "tool_timeout_seconds": tool_timeout,
+                        "tool_max_memory_mb": tool_mem,
+                        "api_delay_min_seconds": api_delay_min,
+                        "api_delay_max_seconds": api_delay_max,
+                        "max_scrollback_lines": scrollback,
+                        "text_direction": text_direction,
+                        "rtl_shaping_enabled": rtl_shaping_enabled,
+                    }
+                ).model_dump()
             )
         except Exception as exc:
             err.update(f"Validation error: {sanitize_terminal_text(str(exc))}")
@@ -1113,15 +1415,17 @@ class SecretsModal(ModalScreen[bool]):
     #sec-box {
         width: 78;
         max-width: 95%;
-        max-height: 85%;
+        height: 90%;
+        max-height: 28;
         background: #0f172a;
         border: heavy #38bdf8;
         padding: 1 2;
     }
     #sec-list-scroll {
-        height: 10;
+        height: 1fr;
+        min-height: 4;
         border: solid #334155;
-        padding: 1;
+        padding: 0 1;
         margin: 1 0;
     }
     #sec-list {
@@ -1129,12 +1433,22 @@ class SecretsModal(ModalScreen[bool]):
     }
     #sec-status {
         color: #86efac;
+        height: auto;
         margin-top: 1;
+    }
+    #sec-status.status-warn {
+        color: #fcd34d;
+    }
+    #sec-status.status-error {
+        color: #fda4af;
     }
     #sec-actions {
         margin-top: 1;
         height: auto;
         align-horizontal: right;
+    }
+    #sec-actions Button {
+        margin-left: 1;
     }
     """
 
@@ -1165,51 +1479,88 @@ class SecretsModal(ModalScreen[bool]):
                 yield Button("Delete Key", id="delete", variant="error")
                 yield Button("Close", id="close")
 
+    def on_mount(self) -> None:
+        try:
+            self.query_one("#sec-key", Input).focus()
+        except NoMatches:
+            pass
+
+    def _set_status(self, message: str, *, kind: str = "ok") -> None:
+        status = self.query_one("#sec-status", Static)
+        status.remove_class("status-warn", "status-error")
+        if kind == "warn":
+            status.add_class("status-warn")
+        elif kind == "error":
+            status.add_class("status-error")
+        status.update(message)
+
+    def _save_secret_from_inputs(self) -> None:
+        key = self.query_one("#sec-key", Input).value.strip()
+        val = self.query_one("#sec-val", Input).value
+        self._pending_delete_key = None
+        if not key or not val:
+            self._set_status("Both secret key name and value are required.", kind="error")
+            return
+        try:
+            self._vault.set_secret(key, val)
+            self.query_one("#sec-val", Input).value = ""
+            self.query_one("#sec-list", Static).update(self._render_keys())
+            safe_key = sanitize_terminal_text(key)
+            self._set_status(
+                f"Stored secret '{safe_key}' securely. Reference as ${{secret:{safe_key}}}.",
+                kind="ok",
+            )
+        except Exception as exc:
+            self._set_status(
+                f"Error: {sanitize_terminal_text(self._vault.redact(str(exc)))}",
+                kind="error",
+            )
+
     def action_cancel_modal(self) -> None:
         self.dismiss(True)
+
+    def on_input_submitted(self, event: Any) -> None:
+        if event.input.id == "sec-key":
+            try:
+                self.query_one("#sec-val", Input).focus()
+            except NoMatches:
+                pass
+        elif event.input.id == "sec-val":
+            self._save_secret_from_inputs()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "close":
             self.dismiss(True)
             return
-        key = self.query_one("#sec-key", Input).value.strip()
-        val = self.query_one("#sec-val", Input).value
-        status = self.query_one("#sec-status", Static)
-
         if event.button.id == "save":
-            self._pending_delete_key = None
-            if not key or not val:
-                status.update("Both secret key name and value are required.")
-                return
-            try:
-                self._vault.set_secret(key, val)
-                self.query_one("#sec-val", Input).value = ""
-                self.query_one("#sec-list", Static).update(self._render_keys())
-                safe_key = sanitize_terminal_text(key)
-                status.update(
-                    f"Stored secret '{safe_key}' securely. Reference as ${{secret:{safe_key}}}."
-                )
-            except Exception as exc:
-                status.update(f"Error: {sanitize_terminal_text(self._vault.redact(str(exc)))}")
+            self._save_secret_from_inputs()
         elif event.button.id == "delete":
+            key = self.query_one("#sec-key", Input).value.strip()
             if not key:
                 self._pending_delete_key = None
-                status.update("Enter the secret key name to delete.")
+                self._set_status("Enter the secret key name to delete.", kind="error")
                 return
             safe_key = sanitize_terminal_text(key)
             if self._pending_delete_key != key:
                 self._pending_delete_key = key
-                status.update(
-                    f"Click 'Delete Key' again to confirm permanently deleting '{safe_key}'."
+                self._set_status(
+                    f"Click 'Delete Key' again to confirm permanently deleting '{safe_key}'.",
+                    kind="warn",
                 )
                 return
             self._pending_delete_key = None
             try:
                 removed = self._vault.delete_secret(key)
                 self.query_one("#sec-list", Static).update(self._render_keys())
-                status.update(f"Deleted '{safe_key}'." if removed else f"Key '{safe_key}' not found.")
+                self._set_status(
+                    f"Deleted '{safe_key}'." if removed else f"Key '{safe_key}' not found.",
+                    kind="ok" if removed else "warn",
+                )
             except Exception as exc:
-                status.update(f"Error: {sanitize_terminal_text(self._vault.redact(str(exc)))}")
+                self._set_status(
+                    f"Error: {sanitize_terminal_text(self._vault.redact(str(exc)))}",
+                    kind="error",
+                )
 
 
 class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
@@ -1247,7 +1598,9 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
         width: 100%;
     }
     #modes-list-pane {
-        width: 44;
+        width: 38%;
+        min-width: 26;
+        max-width: 44;
         height: 100%;
         border: solid #1e293b;
         background: #0b1120;
@@ -1496,6 +1849,14 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
                 Static("filesystem  (built-in workspace read/write/search tools)", classes="toggle-label"),
                 classes="toggle-row",
             ),
+            Horizontal(
+                Switch(value=False, id="create-tool-documents"),
+                Static(
+                    "documents   (Word, PowerPoint, Excel, PDF & local offline OCR tools)",
+                    classes="toggle-label",
+                ),
+                classes="toggle-row",
+            ),
         ]
 
     def _build_editor_widgets(self) -> list[Any]:
@@ -1550,6 +1911,15 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
         if not non_mcp_tools:
             widgets.append(Static("No built-in or custom tools registered for this mode.", classes="mode-submeta"))
         else:
+            has_doc_tools = any(src == "built-in doc" for _tn, src, _on in non_mcp_tools)
+            if has_doc_tools:
+                widgets.append(
+                    Horizontal(
+                        Button("+ Enable All Doc Tools", id="btn-enable-all-doc-tools", variant="primary"),
+                        Button("Disable All Doc Tools", id="btn-disable-all-doc-tools", variant="default"),
+                        classes="inline-add-row",
+                    )
+                )
             for idx, (tool_name, source_tag, is_enabled) in enumerate(non_mcp_tools):
                 sw_id = f"tool-sw--{idx}"
                 self._tool_switch_map[sw_id] = (tool_name, source_tag)
@@ -1829,6 +2199,8 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
             pass
 
     async def _rebuild_panes(self) -> None:
+        if not self.is_mounted:
+            return
         self._refresh_modes_cache()
         try:
             self.query_one("#modes-title", Label).update(
@@ -1837,15 +2209,24 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
         except NoMatches:
             pass
 
-        list_scroll = self.query_one("#modes-scroll", VerticalScroll)
-        await list_scroll.remove_children()
-        await list_scroll.mount(*self._build_mode_list_widgets())
+        try:
+            list_scroll = self.query_one("#modes-scroll", VerticalScroll)
+            await list_scroll.remove_children()
+            if not self.is_mounted:
+                return
+            await list_scroll.mount(*self._build_mode_list_widgets())
 
-        detail_scroll = self.query_one("#mode-detail-scroll", VerticalScroll)
-        await detail_scroll.remove_children()
-        children = self._build_create_widgets() if self._creating else self._build_editor_widgets()
-        await detail_scroll.mount(*children)
-        detail_scroll.scroll_home(animate=False)
+            if not self.is_mounted:
+                return
+            detail_scroll = self.query_one("#mode-detail-scroll", VerticalScroll)
+            await detail_scroll.remove_children()
+            if not self.is_mounted:
+                return
+            children = self._build_create_widgets() if self._creating else self._build_editor_widgets()
+            await detail_scroll.mount(*children)
+            detail_scroll.scroll_home(animate=False)
+        except NoMatches:
+            return
 
         try:
             confirm_btn = self.query_one("#btn-confirm-create", Button)
@@ -1871,13 +2252,17 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
 
         disabled_tools: list[str] = []
         enabled_builtins: list[str] = []
-        is_agent_or_custom_builtin = inv.name in ("agent", "customization")
         for sw_id, (tool_name, source_tag) in self._tool_switch_map.items():
             try:
                 is_on = bool(self.query_one(f"#{sw_id}", Switch).value)
             except NoMatches:
                 continue
-            if not is_agent_or_custom_builtin and source_tag.startswith("built-in"):
+            is_default_builtin = (
+                self._mode_manager.is_default_builtin_tool_for_mode(inv.name, tool_name)
+                if hasattr(self._mode_manager, "is_default_builtin_tool_for_mode")
+                else inv.name in ("agent", "customization")
+            )
+            if source_tag.startswith("built-in") and not is_default_builtin:
                 if is_on:
                     enabled_builtins.append(tool_name)
             else:
@@ -2028,6 +2413,11 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
             if bool(self.query_one("#create-tool-filesystem", Switch).value):
                 enabled_builtins.extend(sorted(self._mode_manager._get_fs_toolkit().tool_names))
             try:
+                if bool(self.query_one("#create-tool-documents", Switch).value):
+                    enabled_builtins.extend(sorted(self._mode_manager._get_doc_toolkit().tool_names))
+            except NoMatches:
+                pass
+            try:
                 created = self._mode_manager.create_mode(
                     name,
                     description=desc,
@@ -2064,12 +2454,30 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
                 self._set_status(f"Cannot delete '{target}': {exc}")
             return
 
+        if bid in ("btn-enable-all-doc-tools", "btn-disable-all-doc-tools"):
+            target_state = bid == "btn-enable-all-doc-tools"
+            toggled = 0
+            for sw_id, (_tname, src) in self._tool_switch_map.items():
+                if src == "built-in doc":
+                    try:
+                        self.query_one(f"#{sw_id}", Switch).value = target_state
+                        toggled += 1
+                    except NoMatches:
+                        continue
+            action_word = "Enabled" if target_state else "Disabled"
+            self._set_status(
+                f"{action_word} all {toggled} built-in document tool(s) — click Save Mode to apply."
+            )
+            return
+
         if bid == "btn-save-mode":
             try:
                 self._save_current_editor()
                 if self._selected_mode == self._active_name and self._mode_manager is not None:
+                    self._set_status("Saving mode and reloading MCP servers...")
                     await self._mode_manager.reload_active_mode()
                 await self._rebuild_panes()
+                self._set_status(f"Saved changes for mode '{self._selected_mode}'.")
             except Exception as exc:
                 self._set_status(f"Error saving mode: {exc}")
             return
@@ -2199,6 +2607,28 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
     .chat-row {
         height: auto;
         margin-bottom: 1;
+        padding: 0 1;
+        align-vertical: middle;
+    }
+    .chat-row.active-chat {
+        background: #132238;
+        border-left: thick #38bdf8;
+    }
+    #chats-box .chat-row Button,
+    #chats-box .chat-row Button.-style-default,
+    #chats-box .chat-row Button.-style-flat {
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 6;
+        padding: 0 1;
+        margin-right: 1;
+        border: none;
+        border-top: none;
+        border-bottom: none;
+        border-left: none;
+        border-right: none;
     }
     #chats-hint {
         color: #fcd34d;
@@ -2225,12 +2655,35 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
                     yield Static("No saved chat sessions yet.", markup=False)
                 for meta in sessions:
                     active_mark = " *" if meta.session_id == self._active_session_id else ""
-                    with Horizontal(classes="chat-row"):
+                    if meta.has_virtual_workspace:
+                        ws_badge = f" [VIRTUAL:{sanitize_terminal_text(meta.workspace_image)}]"
+                    elif getattr(meta, "workspace_path", ""):
+                        ws_dir_name = Path(meta.workspace_path).name or meta.workspace_path
+                        ws_badge = f" [ACTUAL:{sanitize_terminal_text(ws_dir_name)}]"
+                    else:
+                        ws_badge = " [ACTUAL]"
+                    model_val = sanitize_terminal_text(getattr(meta, "model", "") or "").strip()
+                    model_badge = f" [{model_val}]" if model_val else ""
+                    row_classes = "chat-row active-chat" if meta.session_id == self._active_session_id else "chat-row"
+                    shaped_title = format_bidi_text(sanitize_terminal_text(meta.title))
+                    with Horizontal(classes=row_classes):
                         yield Button("Open", id=f"open--{meta.session_id}", variant="success")
+                        if meta.has_virtual_workspace:
+                            if meta.session_id != self._active_session_id:
+                                yield Button(
+                                    "Use WS",
+                                    id=f"use-ws--{meta.session_id}",
+                                    variant="warning",
+                                )
+                            yield Button(
+                                "Export WS",
+                                id=f"export-ws--{meta.session_id}",
+                                variant="primary",
+                            )
                         yield Button("Del", id=f"del--{meta.session_id}", variant="error")
                         yield Static(
-                            f"  [{sanitize_terminal_text(meta.mode)}] ({meta.message_count} msgs){active_mark} "
-                            f"{sanitize_terminal_text(meta.title)}  ({meta.updated_at})",
+                            f" [{sanitize_terminal_text(meta.mode)}]{ws_badge}{model_badge} ({meta.message_count} msgs){active_mark} "
+                            f"{shaped_title}  ({meta.updated_at})",
                             markup=False,
                         )
             yield Static("", id="chats-hint", markup=False)
@@ -2249,6 +2702,10 @@ class ChatHistoryModal(ModalScreen[dict[str, str] | None]):
             self.dismiss({"action": "new"})
         elif bid.startswith("open--"):
             self.dismiss({"action": "open", "session_id": bid[len("open--") :]})
+        elif bid.startswith("use-ws--"):
+            self.dismiss({"action": "use_workspace", "session_id": bid[len("use-ws--") :]})
+        elif bid.startswith("export-ws--"):
+            self.dismiss({"action": "export_workspace", "session_id": bid[len("export-ws--") :]})
         elif bid.startswith("del--"):
             sid = bid[len("del--") :]
             if self._pending_delete_id != sid:
@@ -2365,22 +2822,27 @@ class ApprovalPolicyModal(ModalScreen[ApprovalPolicy | None]):
     #approval-box {
         width: 84;
         max-width: 95%;
-        height: auto;
-        max-height: 85%;
+        height: 92%;
+        max-height: 36;
         background: #0f172a;
         border: heavy #38bdf8;
         padding: 1 2;
     }
+    #approval-scroll {
+        height: 1fr;
+        min-height: 6;
+        margin-top: 1;
+    }
     .policy-row {
         height: auto;
         margin-top: 1;
-        padding: 1;
+        padding: 0 1;
         border: solid #1e293b;
         background: #111c33;
     }
     .policy-desc {
         color: #cbd5e1;
-        margin-top: 1;
+        margin-top: 0;
     }
     #approval-actions {
         margin-top: 1;
@@ -2404,19 +2866,20 @@ class ApprovalPolicyModal(ModalScreen[ApprovalPolicy | None]):
                 f"TOOL APPROVAL POLICY (CURRENT: {APPROVAL_POLICY_LABELS[self._current_policy]})",
                 markup=False,
             )
-            for policy_key, variant in options:
-                active = " [ACTIVE]" if policy_key == self._current_policy else ""
-                with Vertical(classes="policy-row"):
-                    yield Button(
-                        f"{APPROVAL_POLICY_LABELS[policy_key]}{active}",
-                        id=f"policy-{policy_key}",
-                        variant=variant,
-                    )
-                    yield Static(
-                        APPROVAL_POLICY_DESCRIPTIONS[policy_key],
-                        classes="policy-desc",
-                        markup=False,
-                    )
+            with VerticalScroll(id="approval-scroll"):
+                for policy_key, variant in options:
+                    active = " [ACTIVE]" if policy_key == self._current_policy else ""
+                    with Vertical(classes="policy-row"):
+                        yield Button(
+                            f"{APPROVAL_POLICY_LABELS[policy_key]}{active}",
+                            id=f"policy-{policy_key}",
+                            variant=variant,
+                        )
+                        yield Static(
+                            APPROVAL_POLICY_DESCRIPTIONS[policy_key],
+                            classes="policy-desc",
+                            markup=False,
+                        )
             with Horizontal(id="approval-actions"):
                 yield Button("Cancel", id="cancel")
 
@@ -2568,3 +3031,2321 @@ class ToolApprovalModal(ModalScreen[bool]):
             toggle_btn.remove_class("-active")
             return
         self.dismiss(bid == "approve")
+class ConfirmDeleteMessageModal(ModalScreen[bool]):
+    """Confirmation dialog before deleting a message (and any dependent tool entries) from context."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    DEFAULT_CSS = """
+    ConfirmDeleteMessageModal {
+        align: center middle;
+        background: rgba(2, 6, 23, 0.78);
+    }
+    #delete-msg-dialog {
+        width: 72;
+        max-width: 90%;
+        height: auto;
+        padding: 1 2;
+        background: #0f172a;
+        border: round #ef4444;
+    }
+    #delete-msg-title {
+        text-style: bold;
+        color: #fca5a5;
+        margin-bottom: 1;
+    }
+    #delete-msg-preview {
+        height: auto;
+        max-height: 8;
+        padding: 1;
+        margin-bottom: 1;
+        background: #090e1a;
+        border: solid #1e293b;
+        color: #e2e8f0;
+    }
+    #delete-msg-impact {
+        color: #fbbf24;
+        margin-bottom: 1;
+    }
+    #delete-msg-actions {
+        height: auto;
+        align-horizontal: right;
+    }
+    #delete-msg-actions Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        role: str,
+        preview: str,
+        dependent_count: int = 0,
+    ) -> None:
+        super().__init__()
+        self._role = sanitize_terminal_text(role)
+        clean_preview = sanitize_terminal_text(preview).strip()
+        if len(clean_preview) > 280:
+            clean_preview = clean_preview[:277] + "..."
+        self._preview = clean_preview or "(empty message)"
+        self._dependent_count = max(0, dependent_count)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="delete-msg-dialog"):
+            yield Static(f"Delete {self._role} message?", id="delete-msg-title", markup=False)
+            yield Static(self._preview, id="delete-msg-preview", markup=False)
+            if self._dependent_count > 0:
+                impact = (
+                    f"This will also remove {self._dependent_count} linked tool-call/result "
+                    f"message(s) to preserve valid conversation structure. Future model calls "
+                    f"will no longer see these messages."
+                )
+            else:
+                impact = (
+                    "Deleting removes this message from persistent chat history and from all "
+                    "future model context."
+                )
+            yield Static(impact, id="delete-msg-impact", markup=False)
+            with Horizontal(id="delete-msg-actions"):
+                yield Button("Cancel", id="btn-cancel-delete")
+                yield Button("Delete Message", id="btn-confirm-delete", variant="error")
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-confirm-delete":
+            self.dismiss(True)
+        else:
+            self.dismiss(False)
+
+
+class EditMessageModal(ModalScreen[dict[str, Any] | None]):
+    """Modal for editing either a selected substring or an entire message with downstream truncation notice."""
+
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel", show=False),
+        Binding("ctrl+s", "save", "Save", show=False),
+    ]
+
+    DEFAULT_CSS = """
+    EditMessageModal {
+        align: center middle;
+        background: rgba(2, 6, 23, 0.80);
+    }
+    #edit-msg-dialog {
+        width: 84;
+        max-width: 94%;
+        height: 88%;
+        max-height: 28;
+        padding: 1 2;
+        background: #0f172a;
+        border: round #38bdf8;
+    }
+    #edit-msg-title {
+        text-style: bold;
+        color: #7dd3fc;
+        margin-bottom: 1;
+    }
+    #edit-msg-context {
+        height: auto;
+        max-height: 5;
+        padding: 0 1;
+        margin-bottom: 1;
+        background: #090e1a;
+        color: #94a3b8;
+        border-left: thick #334155;
+    }
+    #edit-msg-editor {
+        height: 1fr;
+        min-height: 5;
+        width: 100%;
+        border: round #334155;
+        background: #080d18;
+        color: #f8fafc;
+        margin-bottom: 1;
+    }
+    #edit-msg-note {
+        color: #fbbf24;
+        margin-bottom: 1;
+    }
+    #edit-msg-actions {
+        height: auto;
+        align-horizontal: right;
+    }
+    #edit-msg-actions Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        role: str,
+        full_text: str,
+        selection_start: int | None = None,
+        selection_end: int | None = None,
+        downstream_count: int = 0,
+    ) -> None:
+        super().__init__()
+        self._role = sanitize_terminal_text(role)
+        self._full_text = full_text
+        self._selection_start = selection_start
+        self._selection_end = selection_end
+        self._downstream_count = max(0, downstream_count)
+        self._is_selection = (
+            selection_start is not None
+            and selection_end is not None
+            and 0 <= selection_start < selection_end <= len(full_text)
+        )
+        self._initial_edit_text = (
+            full_text[selection_start:selection_end] if self._is_selection else full_text
+        )
+
+    def compose(self) -> ComposeResult:
+        mode_label = "Edit Selected Text" if self._is_selection else f"Edit {self._role} Message"
+        with Vertical(id="edit-msg-dialog"):
+            yield Static(mode_label, id="edit-msg-title", markup=False)
+            if self._is_selection and self._selection_start is not None and self._selection_end is not None:
+                before = sanitize_terminal_text(self._full_text[max(0, self._selection_start - 48) : self._selection_start])
+                after = sanitize_terminal_text(self._full_text[self._selection_end : self._selection_end + 48])
+                ctx_line = (
+                    f"Unselected text is preserved verbatim.\n"
+                    f"Before: …{before!r}  |  After: {after!r}…"
+                )
+                yield Static(ctx_line, id="edit-msg-context", markup=False)
+            yield ClipboardTextArea(self._initial_edit_text, id="edit-msg-editor")
+            if self._downstream_count > 0:
+                note = (
+                    f"Saving will persist the edit and truncate {self._downstream_count} downstream "
+                    f"message(s) so future model responses stay consistent with the edited context."
+                )
+            else:
+                note = "Saving updates persistent chat history and future model context (Ctrl+S to save)."
+            yield Static(note, id="edit-msg-note", markup=False)
+            with Horizontal(id="edit-msg-actions"):
+                yield Button("Cancel", id="btn-edit-cancel")
+                yield Button("Save Edit (Ctrl+S)", id="btn-edit-save", variant="primary")
+
+    def on_mount(self) -> None:
+        try:
+            self.query_one("#edit-msg-editor", ClipboardTextArea).focus()
+        except Exception:
+            pass
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_save(self) -> None:
+        editor = self.query_one("#edit-msg-editor", ClipboardTextArea)
+        self.dismiss(
+            {
+                "text": editor.text,
+                "selection_start": self._selection_start if self._is_selection else None,
+                "selection_end": self._selection_end if self._is_selection else None,
+                "truncate_downstream": True,
+            }
+        )
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-edit-save":
+            self.action_save()
+        else:
+            self.action_cancel()
+
+
+class AttachFileModal(ModalScreen[str | None]):
+    """Workspace file attachment picker supporting images, PDFs, Office docs, CSV, JSON, and code."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+
+    DEFAULT_CSS = """
+    AttachFileModal {
+        align: center middle;
+        background: rgba(2, 6, 23, 0.80);
+    }
+    #attach-dialog {
+        width: 78;
+        max-width: 92%;
+        height: 88%;
+        max-height: 26;
+        padding: 1 2;
+        background: #0f172a;
+        border: round #38bdf8;
+    }
+    #attach-title {
+        text-style: bold;
+        color: #7dd3fc;
+        margin-bottom: 1;
+    }
+    #attach-hint {
+        color: #94a3b8;
+        margin-bottom: 1;
+    }
+    #attach-path-input {
+        margin-bottom: 1;
+    }
+    #attach-list {
+        height: 1fr;
+        min-height: 4;
+        border: round #1e293b;
+        background: #090e1a;
+        margin-bottom: 1;
+    }
+    #attach-actions {
+        height: auto;
+        align-horizontal: right;
+    }
+    #attach-actions Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(self, workspace: Path) -> None:
+        super().__init__()
+        self._workspace = workspace.resolve()
+        self._candidate_files = self._discover_workspace_files()
+        self._filtered_files: list[str] = list(self._candidate_files)
+
+    def _discover_workspace_files(self) -> list[str]:
+        from em_harness.attachments import (
+            SUPPORTED_ATTACHMENT_EXTENSIONS,
+            is_supported_attachment_path,
+        )
+
+        _ = SUPPORTED_ATTACHMENT_EXTENSIONS
+        skip_dirs = {
+            ".git",
+            "node_modules",
+            "__pycache__",
+            ".venv",
+            "venv",
+            "dist",
+            "build",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+        }
+        found: list[str] = []
+        try:
+            for dirpath, dirnames, filenames in os.walk(self._workspace):
+                # Prune ignored directories in-place before descending to prevent UI freezes
+                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+                parent = Path(dirpath)
+                for fname in sorted(filenames):
+                    if len(found) >= 80:
+                        return found
+                    item = parent / fname
+                    if item.is_file() and is_supported_attachment_path(item):
+                        try:
+                            rel = str(item.relative_to(self._workspace))
+                        except ValueError:
+                            continue
+                        found.append(rel)
+        except Exception:
+            pass
+        return found
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="attach-dialog"):
+            yield Static("Attach Workspace File", id="attach-title", markup=False)
+            yield Static(
+                "Supported: PNG, JPEG, WEBP, PDF, DOCX, PPTX, XLSX, TXT, MD, CSV, JSON, code files.",
+                id="attach-hint",
+                markup=False,
+            )
+            yield ClipboardInput(
+                placeholder="Type to filter or enter relative workspace path (e.g. docs/spec.pdf)",
+                id="attach-path-input",
+            )
+            with ListView(id="attach-list"):
+                for rel in self._filtered_files:
+                    yield ListItem(Static(sanitize_terminal_text(rel), markup=False))
+            with Horizontal(id="attach-actions"):
+                yield Button("Cancel", id="btn-attach-cancel")
+                yield Button("Attach", id="btn-attach-confirm", variant="primary")
+
+    def on_mount(self) -> None:
+        try:
+            self.query_one("#attach-path-input", ClipboardInput).focus()
+        except Exception:
+            pass
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    async def on_input_changed(self, event: Any) -> None:
+        if getattr(event.input, "id", None) != "attach-path-input":
+            return
+        query = str(event.value or "").strip().lower()
+        if not query:
+            matched = list(self._candidate_files)
+        else:
+            matched = [rel for rel in self._candidate_files if query in rel.lower()]
+        if matched == self._filtered_files:
+            return
+        self._filtered_files = matched
+        try:
+            lv = self.query_one("#attach-list", ListView)
+            await lv.clear()
+            for rel in self._filtered_files:
+                await lv.append(ListItem(Static(sanitize_terminal_text(rel), markup=False)))
+        except NoMatches:
+            pass
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        idx = event.list_view.index
+        if idx is not None and 0 <= idx < len(self._filtered_files):
+            inp = self.query_one("#attach-path-input", ClipboardInput)
+            inp.value = self._filtered_files[idx]
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        val = event.value.strip()
+        if val:
+            self.dismiss(val)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-attach-confirm":
+            val = self.query_one("#attach-path-input", ClipboardInput).value.strip()
+            self.dismiss(val or None)
+        else:
+            self.dismiss(None)
+
+
+
+class WorkspacePickerModal(ModalScreen[Path | dict[str, Any] | None]):
+    """Interactive workspace picker supporting Host directories AND Virtual OCI workspaces."""
+
+    BINDINGS = [Binding("escape", "cancel", "Cancel", show=False)]
+    DEFAULT_CSS = """
+    WorkspacePickerModal {
+        align: center middle;
+        background: rgba(8, 13, 25, 0.88);
+    }
+    #ws-dialog {
+        width: 114;
+        max-width: 98%;
+        height: 96%;
+        min-height: 16;
+        max-height: 98%;
+        background: #0f172a;
+        border: heavy #38bdf8;
+        padding: 0 1;
+    }
+    #ws-dialog Button,
+    #ws-dialog Button.-style-default,
+    #ws-dialog Button.-style-flat,
+    #ws-dialog Button:hover,
+    #ws-dialog Button:focus,
+    #ws-dialog Button:disabled {
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 8;
+        padding: 0 1;
+        border: none;
+        border-top: none;
+        border-bottom: none;
+        border-left: none;
+        border-right: none;
+    }
+    #ws-title {
+        color: #f8fafc;
+        text-style: bold;
+        margin-bottom: 0;
+    }
+    #ws-active-banner {
+        height: auto;
+        padding: 0 1;
+        margin-bottom: 0;
+        text-style: bold;
+    }
+    #ws-active-banner.ws-mode-actual {
+        background: #0d2b1d;
+        color: #86efac;
+        border-left: thick #22c55e;
+    }
+    #ws-active-banner.ws-mode-virtual {
+        background: #2b1d09;
+        color: #fde68a;
+        border-left: thick #f59e0b;
+    }
+    #ws-top-activation-bar {
+        height: auto;
+        padding: 0 1;
+        margin-bottom: 0;
+        background: #111c33;
+        align-vertical: middle;
+    }
+    .ws-top-label {
+        width: auto;
+        color: #cbd5e1;
+        margin-right: 1;
+    }
+    #ws-top-activation-bar Button {
+        margin-right: 2;
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 10;
+        padding: 0 1;
+        border: none;
+        border-top: none;
+        border-bottom: none;
+        border-left: none;
+        border-right: none;
+    }
+    .ws-section-header {
+        height: auto;
+        align-vertical: middle;
+        margin-bottom: 0;
+    }
+    .ws-section-header Static {
+        width: 1fr;
+    }
+    .ws-section-header Button {
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 10;
+        padding: 0 1;
+        border: none;
+        border-top: none;
+        border-bottom: none;
+        border-left: none;
+        border-right: none;
+    }
+    #ws-host-section {
+        height: auto;
+        border: round #1e293b;
+        background: #0b1324;
+        padding: 0 1;
+        margin-bottom: 0;
+    }
+    #ws-host-section.ws-section-active {
+        border: heavy #22c55e;
+        background: #0a1b16;
+    }
+    #ws-host-title {
+        color: #86efac;
+        text-style: bold;
+        margin-bottom: 0;
+    }
+    #ws-virtual-section.ws-section-active {
+        border: heavy #f59e0b;
+        background: #1d160b;
+    }
+    #ws-body-scroll {
+        height: 1fr;
+        min-height: 6;
+    }
+    #ws-hint {
+        color: #94a3b8;
+        margin-bottom: 0;
+    }
+    #ws-quick-row {
+        height: auto;
+        margin-bottom: 0;
+        align-vertical: middle;
+    }
+    #ws-quick-row Button {
+        margin-right: 1;
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 9;
+        padding: 0 1;
+        border: none;
+        border-top: none;
+        border-bottom: none;
+        border-left: none;
+        border-right: none;
+    }
+    #ws-quick-select {
+        width: 1fr;
+        margin-bottom: 0;
+    }
+    #ws-path-input {
+        margin-bottom: 0;
+    }
+    #ws-dir-list {
+        height: auto;
+        min-height: 3;
+        max-height: 8;
+        border: round #38bdf8;
+        background: #090e1a;
+        margin-bottom: 0;
+        display: none;
+    }
+    #ws-dir-list.has-suggestions {
+        display: block;
+    }
+    #ws-virtual-section {
+        height: auto;
+        border: round #1e3a5f;
+        background: #0b1324;
+        padding: 0 1;
+        margin-top: 0;
+    }
+    #ws-virtual-title {
+        color: #7dd3fc;
+        text-style: bold;
+        margin-bottom: 0;
+    }
+    #ws-virtual-status {
+        color: #cbd5e1;
+        margin-bottom: 0;
+    }
+    #ws-vws-list {
+        height: auto;
+        max-height: 6;
+        border: round #1e293b;
+        background: #090f1d;
+        padding: 0 1;
+        margin-bottom: 0;
+    }
+    .ws-vws-row {
+        height: auto;
+        align-vertical: middle;
+        margin-bottom: 0;
+        padding: 0;
+    }
+    .ws-vws-info {
+        width: 1fr;
+        color: #e2e8f0;
+    }
+    .ws-vws-row Button {
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 8;
+        padding: 0 1;
+        margin-left: 1;
+        border: none;
+        border-top: none;
+        border-bottom: none;
+        border-left: none;
+        border-right: none;
+    }
+    .ws-virtual-row {
+        height: auto;
+        margin-bottom: 0;
+        align-vertical: middle;
+    }
+    .ws-virtual-row Input {
+        width: 1fr;
+        margin-right: 1;
+    }
+    .ws-virtual-row Select {
+        width: 1fr;
+        margin-right: 1;
+    }
+    #ws-import-path {
+        width: 2fr;
+    }
+    #ws-import-name {
+        width: 1fr;
+    }
+    .ws-virtual-row Button {
+        margin-right: 1;
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 9;
+        padding: 0 1;
+        border: none;
+        border-top: none;
+        border-bottom: none;
+        border-left: none;
+        border-right: none;
+    }
+    #ws-error {
+        color: #fca5a5;
+        height: auto;
+        margin-bottom: 0;
+    }
+    #ws-actions {
+        height: auto;
+        margin-top: 1;
+        align-horizontal: right;
+    }
+    #ws-actions Button {
+        margin-left: 1;
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 10;
+        padding: 0 2;
+        border: none;
+        border-top: none;
+        border-bottom: none;
+        border-left: none;
+        border-right: none;
+    }
+    """
+
+    def __init__(
+        self,
+        current_workspace: Path,
+        *,
+        active_oci_image: str | None = None,
+        available_oci_images: list[str] | None = None,
+        available_chat_workspaces: list[dict[str, str]] | None = None,
+        virtual_workspaces: list[dict[str, Any]] | None = None,
+        oci_store: Any | None = None,
+        mode_manager: Any | None = None,
+        can_export_virtual: bool = False,
+        default_export_path: str = "",
+        effective_workspace: Path | None = None,
+        workspace_session_id: str = "",
+    ) -> None:
+        super().__init__()
+        self._current_workspace = current_workspace.expanduser().resolve()
+        self._active_oci_image = (active_oci_image or "").strip()
+        self._is_virtual_active = bool(self._active_oci_image)
+        self._effective_workspace = (
+            effective_workspace.expanduser().resolve()
+            if effective_workspace is not None
+            else self._current_workspace
+        )
+        self._workspace_session_id = sanitize_terminal_text(workspace_session_id).strip()
+        self._available_oci_images = list(available_oci_images or [])
+        self._available_chat_workspaces = list(available_chat_workspaces or [])
+        self._oci_store = oci_store
+        self._mode_manager = mode_manager
+        self._virtual_workspaces: list[dict[str, Any]] = list(virtual_workspaces or [])
+        if not self._virtual_workspaces and self._oci_store is not None:
+            self._virtual_workspaces = self._build_vws_items_from_store()
+        self._chat_ws_by_key = {
+            str(item.get("key") or ""): item
+            for item in self._available_chat_workspaces
+            if item.get("key")
+        }
+        self._can_export_virtual = bool(can_export_virtual or self._active_oci_image)
+        self._default_export_path = default_export_path.strip() or str(
+            self._current_workspace / "em-workspace-export.tar"
+        )
+        self._quick_options = discover_workspace_options(self._current_workspace)
+        self._browsing_dir = self._current_workspace
+        self._dir_entries: list[tuple[str, str]] = []
+        self._syncing = False
+        self._last_quick_value: str | None = None
+        self._initial_quick_value: str | None = None
+        self._initial_quick_consumed: bool = False
+        self._last_input_value: str = str(self._current_workspace)
+        self._pending_remove_idx: int | None = None
+        self._dir_refresh_seq: int = 0
+
+    def _build_vws_items_from_store(self) -> list[dict[str, Any]]:
+        if self._oci_store is None:
+            return []
+        items: list[dict[str, Any]] = []
+        try:
+            recs = self._oci_store.list_virtual_workspace_records()
+        except Exception:
+            recs = []
+        for rec in recs:
+            is_act = (
+                self._is_virtual_active
+                and rec.image_ref == self._active_oci_image
+                and rec.workspace_id == self._workspace_session_id
+            )
+            items.append(
+                {
+                    "workspace_id": rec.workspace_id,
+                    "image_ref": rec.image_ref,
+                    "dir_name": rec.dir_name,
+                    "upperdir_path": str(rec.upperdir_path),
+                    "file_count": int(getattr(rec, "file_count", 0) or 0),
+                    "is_active": is_act,
+                }
+            )
+        return items
+
+    def _format_active_banner(self) -> str:
+        if self._is_virtual_active:
+            img = sanitize_terminal_text(self._active_oci_image)
+            sid_part = f" · id={self._workspace_session_id}" if self._workspace_session_id else ""
+            eff = sanitize_terminal_text(str(self._effective_workspace))
+            return (
+                f"ACTIVE MODE: [VIRTUAL — OCI CONTAINER: {img}{sid_part}]\n"
+                f"Isolated root: {eff}  (Host directory paused)"
+            )
+        cur = sanitize_terminal_text(str(self._current_workspace))
+        return (
+            f"ACTIVE MODE: [ACTUAL — HOST DIRECTORY]\n"
+            f"Direct host path: {cur}"
+        )
+
+    def _compose_host_section(self, host_section_class: str, host_badge: str) -> ComposeResult:
+        with Vertical(id="ws-host-section", classes=host_section_class):
+            with Horizontal(classes="ws-section-header"):
+                yield Static(
+                    f"ACTUAL MODE — Host Directory  {host_badge}",
+                    id="ws-host-title",
+                    markup=False,
+                )
+                if not self._is_virtual_active:
+                    yield Button("Activated", id="btn-ws-host-state", variant="success", disabled=True)
+                else:
+                    yield Button("Activate", id="btn-ws-activate-host", variant="primary")
+            yield Static(
+                "Pick a quick location or type a path (matching folders appear as you type):",
+                id="ws-hint",
+                markup=False,
+            )
+            ws_values = {val for _lbl, val in self._quick_options}
+            cur_str = str(self._current_workspace)
+            quick_kwargs: dict[str, Any] = {
+                "allow_blank": True,
+                "prompt": "Jump to an available workspace location...",
+                "id": "ws-quick-select",
+            }
+            if cur_str in ws_values:
+                quick_kwargs["value"] = cur_str
+                self._last_quick_value = cur_str
+                self._initial_quick_value = cur_str
+            with Horizontal(id="ws-quick-row"):
+                yield Button("Up (..)", id="btn-ws-up")
+                yield Button("Home (~)", id="btn-ws-home")
+                yield Button("Current (cwd)", id="btn-ws-cwd")
+                yield Select(self._quick_options, **quick_kwargs)
+            yield Input(
+                value=cur_str,
+                placeholder="Type a host directory path to see matching folders...",
+                id="ws-path-input",
+            )
+            yield ListView(id="ws-dir-list")
+
+    def _build_vws_row_widgets(self) -> list[Any]:
+        if not self._virtual_workspaces:
+            return [
+                Static(
+                    "No virtual workspaces created yet. Create or import one below.",
+                    id="ws-vws-empty",
+                    markup=False,
+                )
+            ]
+        rows: list[Any] = []
+        for idx, item in enumerate(self._virtual_workspaces):
+            ws_id = sanitize_terminal_text(str(item.get("workspace_id") or "default"))
+            img_ref = sanitize_terminal_text(str(item.get("image_ref") or "ubuntu:24.04"))
+            fcount = int(item.get("file_count", 0) or 0)
+            is_act = bool(item.get("is_active"))
+            active_tag = " [ACTIVE]" if is_act else ""
+            action_btn = (
+                Button("Activated", id=f"btn-vws-active--{idx}", variant="success", disabled=True)
+                if is_act
+                else Button("Attach", id=f"btn-vws-attach--{idx}", variant="primary")
+            )
+            rows.append(
+                Horizontal(
+                    Static(
+                        f"{ws_id} · {img_ref} · {fcount} file(s){active_tag}",
+                        classes="ws-vws-info",
+                        markup=False,
+                    ),
+                    action_btn,
+                    Button("Modify", id=f"btn-vws-modify--{idx}"),
+                    Button("Export", id=f"btn-vws-export--{idx}", variant="warning"),
+                    Button("Remove", id=f"btn-vws-remove--{idx}", variant="error"),
+                    classes="ws-vws-row",
+                )
+            )
+        return rows
+
+    def _compose_virtual_section(self, virtual_section_class: str, virtual_badge: str) -> ComposeResult:
+        with Vertical(id="ws-virtual-section", classes=virtual_section_class):
+            with Horizontal(classes="ws-section-header"):
+                yield Static(
+                    f"VIRTUAL MODE — Virtual Workspaces (OCI)  {virtual_badge}",
+                    id="ws-virtual-title",
+                    markup=False,
+                )
+                if self._is_virtual_active:
+                    yield Button("Activated", id="btn-ws-virtual-state", variant="success", disabled=True)
+                else:
+                    yield Button("Activate", id="btn-ws-activate-virtual", variant="primary")
+            status_line = (
+                f"Active virtual workspace: {sanitize_terminal_text(self._active_oci_image)} "
+                f"({sanitize_terminal_text(str(self._effective_workspace))})"
+                if self._is_virtual_active
+                else "Zero-Docker-daemon OCI sandboxes (create, modify, import, export, or attach)"
+            )
+            yield Static(status_line, id="ws-virtual-status", markup=False)
+            yield Static("Virtual Workspaces List:", markup=False)
+            with Vertical(id="ws-vws-list"):
+                yield from self._build_vws_row_widgets()
+            img_choices = [img for img in dict.fromkeys(["ubuntu:24.04", *self._available_oci_images]) if isinstance(img, str) and img.strip()]
+            with Horizontal(classes="ws-virtual-row"):
+                yield Input(
+                    value="",
+                    placeholder="New workspace name/id (optional)",
+                    id="ws-create-name",
+                )
+                yield Select(
+                    [(img, img) for img in img_choices],
+                    value="ubuntu:24.04",
+                    allow_blank=False,
+                    id="ws-create-image-select",
+                )
+                yield Button("Create", id="btn-ws-create-virtual", variant="primary")
+            with Horizontal(classes="ws-virtual-row"):
+                yield Button(
+                    "Create Empty Ubuntu Workspace",
+                    id="btn-ws-create-ubuntu",
+                    variant="primary",
+                )
+                if self._active_oci_image:
+                    yield Button(
+                        "Switch to Actual (Host) Mode",
+                        id="btn-ws-host-mode",
+                        variant="success",
+                    )
+            if self._available_chat_workspaces:
+                chat_ws_opts = [
+                    (
+                        sanitize_terminal_text(str(item.get("label") or item["key"])),
+                        str(item["key"]),
+                    )
+                    for item in self._available_chat_workspaces
+                    if item.get("key")
+                ]
+                yield Static(
+                    "Reuse virtual workspace from another chat (share live files or clone a copy):",
+                    markup=False,
+                )
+                with Horizontal(classes="ws-virtual-row"):
+                    yield Select(
+                        chat_ws_opts,
+                        allow_blank=True,
+                        prompt="Select another chat's virtual workspace...",
+                        id="ws-chat-ws-select",
+                    )
+                    yield Button(
+                        "Attach Chat Workspace",
+                        id="btn-ws-attach-chat-ws",
+                        variant="primary",
+                    )
+                    yield Button(
+                        "Clone to This Chat",
+                        id="btn-ws-clone-chat-ws",
+                    )
+            if self._available_oci_images:
+                img_opts = [(img, img) for img in self._available_oci_images]
+                with Horizontal(classes="ws-virtual-row"):
+                    yield Select(
+                        img_opts,
+                        allow_blank=True,
+                        prompt="Select an existing local OCI image...",
+                        id="ws-oci-image-select",
+                    )
+                    yield Button("Attach Selected Image", id="btn-ws-use-image")
+            yield Static(
+                "Import Docker/OCI image (.tar / .tar.gz from `docker save` or OCI layout):",
+                markup=False,
+            )
+            with Horizontal(classes="ws-virtual-row"):
+                yield Input(
+                    value="",
+                    placeholder="/path/to/my-image.tar or .tar.gz",
+                    id="ws-import-path",
+                )
+                yield Input(
+                    value="",
+                    placeholder="Optional name:tag",
+                    id="ws-import-name",
+                )
+                yield Button("Import & Use Image", id="btn-ws-import-image", variant="success")
+                yield Button("Import to List", id="btn-ws-import-only")
+            yield Static(
+                "Export active virtual workspace (Docker-loadable .tar + SHA256SUMS):",
+                markup=False,
+            )
+            with Horizontal(classes="ws-virtual-row"):
+                yield Input(
+                    value=self._default_export_path,
+                    placeholder="/path/to/exported-workspace.tar",
+                    id="ws-export-path",
+                )
+                yield Button(
+                    "Export Virtual Workspace",
+                    id="btn-ws-export-oci",
+                    variant="warning",
+                    disabled=not self._can_export_virtual,
+                )
+
+    def compose(self) -> ComposeResult:
+        banner_class = "ws-mode-virtual" if self._is_virtual_active else "ws-mode-actual"
+        host_section_class = "ws-section-active" if not self._is_virtual_active else ""
+        virtual_section_class = "ws-section-active" if self._is_virtual_active else ""
+        host_badge = "[CURRENTLY ACTIVE]" if not self._is_virtual_active else "[INACTIVE — click Activate to switch back]"
+        virtual_badge = (
+            f"[CURRENTLY ACTIVE: {sanitize_terminal_text(self._active_oci_image)}]"
+            if self._is_virtual_active
+            else "[INACTIVE]"
+        )
+        host_short = sanitize_terminal_text(self._current_workspace.name or str(self._current_workspace))
+        virt_short = (
+            sanitize_terminal_text(f"{self._active_oci_image} ({self._workspace_session_id or 'active'})")
+            if self._is_virtual_active
+            else "Virtual OCI"
+        )
+        with Vertical(id="ws-dialog"):
+            yield Static("Workspace Mode & Location (Actual Host vs Virtual OCI)", id="ws-title", markup=False)
+            yield Static(
+                self._format_active_banner(),
+                id="ws-active-banner",
+                classes=banner_class,
+                markup=False,
+            )
+            with Horizontal(id="ws-top-activation-bar"):
+                yield Static(f"Actual: {host_short}", classes="ws-top-label", markup=False)
+                if not self._is_virtual_active:
+                    yield Button("Activated", id="btn-ws-top-actual-state", variant="success", disabled=True)
+                else:
+                    yield Button("Activate", id="btn-ws-top-activate-host", variant="primary")
+                yield Static(f"Virtual: {virt_short}", classes="ws-top-label", markup=False)
+                if self._is_virtual_active:
+                    yield Button("Activated", id="btn-ws-top-virtual-state", variant="success", disabled=True)
+                else:
+                    yield Button("Activate", id="btn-ws-top-activate-virtual", variant="primary")
+            with VerticalScroll(id="ws-body-scroll"):
+                if self._is_virtual_active:
+                    yield from self._compose_virtual_section(virtual_section_class, virtual_badge)
+                    yield from self._compose_host_section(host_section_class, host_badge)
+                else:
+                    yield from self._compose_host_section(host_section_class, host_badge)
+                    yield from self._compose_virtual_section(virtual_section_class, virtual_badge)
+            yield Static("", id="ws-error", markup=False)
+            with Horizontal(id="ws-actions"):
+                yield Button("Cancel", id="btn-ws-cancel")
+                yield Button(
+                    "Save",
+                    id="btn-ws-select",
+                    variant="success",
+                )
+
+    def on_mount(self) -> None:
+        focus_targets = (
+            ("#ws-export-path", "#btn-ws-top-activate-host", "#ws-path-input")
+            if self._is_virtual_active
+            else ("#ws-path-input",)
+        )
+        for selector in focus_targets:
+            try:
+                self.query_one(selector).focus()
+                return
+            except Exception:
+                continue
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    async def _refresh_directory_list(self, raw_path: str, *, show: bool = True) -> None:
+        self._dir_refresh_seq += 1
+        seq = self._dir_refresh_seq
+        text = raw_path.strip()
+        try:
+            lv = self.query_one("#ws-dir-list", ListView)
+        except NoMatches:
+            return
+        if not show or not text:
+            self._dir_entries = []
+            try:
+                if lv.has_focus:
+                    self.query_one("#ws-path-input", Input).focus()
+            except Exception:
+                pass
+            try:
+                await lv.clear()
+            except Exception:
+                pass
+            if seq == self._dir_refresh_seq:
+                lv.remove_class("has-suggestions")
+            return
+        try:
+            base_dir, entries = list_directory_suggestions(text, self._current_workspace)
+        except Exception:
+            base_dir, entries = self._current_workspace, []
+        if seq != self._dir_refresh_seq:
+            return
+        self._browsing_dir = base_dir
+        self._dir_entries = entries
+        try:
+            await lv.clear()
+        except Exception:
+            return
+        if seq != self._dir_refresh_seq:
+            return
+        if entries:
+            try:
+                await lv.extend(
+                    [ListItem(Static(label, markup=False)) for label, _path_str in entries]
+                )
+            except Exception:
+                return
+            if seq == self._dir_refresh_seq:
+                lv.add_class("has-suggestions")
+        else:
+            try:
+                if lv.has_focus:
+                    self.query_one("#ws-path-input", Input).focus()
+            except Exception:
+                pass
+            lv.remove_class("has-suggestions")
+
+    async def _set_input_path(self, target_path: str, *, show_suggestions: bool = False) -> None:
+        self._syncing = True
+        self._last_input_value = target_path
+        try:
+            ws_input = self.query_one("#ws-path-input", Input)
+            with ws_input.prevent(Input.Changed):
+                ws_input.value = target_path
+            self.query_one("#ws-error", Static).update("")
+        except NoMatches:
+            pass
+        finally:
+            self._syncing = False
+        await self._refresh_directory_list(target_path, show=show_suggestions)
+
+    async def _refresh_virtual_workspaces_list(self) -> None:
+        if self._oci_store is not None:
+            self._virtual_workspaces = self._build_vws_items_from_store()
+        self._pending_remove_idx = None
+        try:
+            banner = self.query_one("#ws-active-banner", Static)
+            banner.update(self._format_active_banner())
+            banner.set_class(self._is_virtual_active, "ws-mode-virtual")
+            banner.set_class(not self._is_virtual_active, "ws-mode-actual")
+        except NoMatches:
+            pass
+        try:
+            container = self.query_one("#ws-vws-list", Vertical)
+        except NoMatches:
+            return
+        await container.remove_children()
+        rows = self._build_vws_row_widgets()
+        if rows:
+            await container.mount(*rows)
+
+    def _confirm_current_path(self) -> None:
+        raw = self.query_one("#ws-path-input", Input).value.strip()
+        try:
+            canon = canonicalize_workspace(raw)
+        except Exception as exc:
+            self.query_one("#ws-error", Static).update(
+                f"Invalid workspace directory: {sanitize_terminal_text(str(exc))}"
+            )
+            return
+        self.dismiss(canon)
+
+    async def on_input_changed(self, event: Any) -> None:
+        if self._syncing:
+            return
+        if getattr(event, "input", None) is not None and event.input.id == "ws-path-input":
+            if event.value == self._last_input_value:
+                return
+            self._last_input_value = event.value
+            self._last_quick_value = None
+            try:
+                self.query_one("#ws-error", Static).update("")
+            except NoMatches:
+                pass
+            await self._refresh_directory_list(event.value, show=bool(event.value.strip()))
+
+    def on_input_submitted(self, event: Any) -> None:
+        if getattr(event, "input", None) is not None and event.input.id == "ws-path-input":
+            self._confirm_current_path()
+
+    async def on_select_changed(self, event: Select.Changed) -> None:
+        if self._syncing or event.select.id != "ws-quick-select" or _is_blank_select_value(event.value):
+            return
+        if event.select.value != event.value:
+            return
+        chosen = str(event.value)
+        if (
+            not self._initial_quick_consumed
+            and self._initial_quick_value is not None
+            and chosen == self._initial_quick_value
+        ):
+            self._initial_quick_consumed = True
+            return
+        self._initial_quick_consumed = True
+        if chosen == self._last_quick_value:
+            return
+        self._last_quick_value = chosen
+        await self._set_input_path(chosen, show_suggestions=False)
+
+    async def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if getattr(event.list_view, "id", "") != "ws-dir-list":
+            return
+        idx = event.list_view.index
+        if idx is not None and 0 <= idx < len(self._dir_entries):
+            _label, path_str = self._dir_entries[idx]
+            self._last_quick_value = None
+            await self._set_input_path(path_str, show_suggestions=False)
+            try:
+                self.query_one("#ws-path-input", Input).focus()
+            except Exception:
+                pass
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "down":
+            try:
+                ws_input = self.query_one("#ws-path-input", Input)
+                lv = self.query_one("#ws-dir-list", ListView)
+                if ws_input.has_focus and lv.has_class("has-suggestions") and self._dir_entries:
+                    lv.focus()
+                    if lv.index is None:
+                        lv.index = 0
+                    event.stop()
+            except Exception:
+                pass
+
+    def _activate_host_workspace(self) -> None:
+        raw = self.query_one("#ws-path-input", Input).value.strip()
+        try:
+            canon = canonicalize_workspace(raw) if raw else self._current_workspace
+        except Exception:
+            canon = self._current_workspace
+        self.dismiss({"action": "use_host", "workspace": str(canon)})
+
+    def _activate_virtual_workspace(self) -> None:
+        if self._virtual_workspaces:
+            first = self._virtual_workspaces[0]
+            self.dismiss(
+                {
+                    "action": "attach_virtual",
+                    "image_ref": str(first.get("image_ref") or "ubuntu:24.04"),
+                    "workspace_id": str(first.get("workspace_id") or ""),
+                }
+            )
+            return
+        if self._available_chat_workspaces:
+            chosen = self._available_chat_workspaces[0]
+            self.dismiss(
+                {
+                    "action": "attach_chat_workspace",
+                    "source_session_id": chosen.get("source_session_id", ""),
+                    "image_ref": chosen.get("image_ref", ""),
+                    "workspace_id": chosen.get("workspace_id", ""),
+                }
+            )
+            return
+        if self._available_oci_images:
+            self.dismiss({"action": "use_image", "image_ref": self._available_oci_images[0]})
+            return
+        self.dismiss({"action": "create_ubuntu"})
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        if bid == "btn-ws-cancel":
+            self.dismiss(None)
+        elif bid == "btn-ws-select":
+            self._confirm_current_path()
+        elif bid == "btn-ws-up":
+            self._last_quick_value = None
+            cur = self._browsing_dir
+            await self._set_input_path(str(cur.parent if cur.parent != cur else cur), show_suggestions=False)
+        elif bid == "btn-ws-home":
+            self._last_quick_value = None
+            await self._set_input_path(str(Path.home().resolve()), show_suggestions=False)
+        elif bid == "btn-ws-cwd":
+            self._last_quick_value = None
+            await self._set_input_path(str(Path.cwd().resolve()), show_suggestions=False)
+        elif bid in {"btn-ws-host-mode", "btn-ws-activate-host", "btn-ws-top-activate-host"}:
+            self._activate_host_workspace()
+        elif bid in {"btn-ws-activate-virtual", "btn-ws-top-activate-virtual"}:
+            self._activate_virtual_workspace()
+        elif bid == "btn-ws-create-ubuntu":
+            name_val = ""
+            try:
+                name_val = self.query_one("#ws-create-name", Input).value.strip()
+            except NoMatches:
+                name_val = ""
+            if name_val:
+                self.dismiss({"action": "create_virtual", "workspace_id": name_val, "image_ref": "ubuntu:24.04"})
+            else:
+                self.dismiss({"action": "create_ubuntu"})
+        elif bid == "btn-ws-create-virtual":
+            name_val = self.query_one("#ws-create-name", Input).value.strip()
+            img_sel = self.query_one("#ws-create-image-select", Select)
+            img_val = "ubuntu:24.04" if _is_blank_select_value(img_sel.value) else str(img_sel.value)
+            self.dismiss({"action": "create_virtual", "workspace_id": name_val, "image_ref": img_val})
+        elif bid.startswith("btn-vws-attach--"):
+            try:
+                idx = int(bid.split("--", 1)[1])
+            except ValueError:
+                return
+            if 0 <= idx < len(self._virtual_workspaces):
+                item = self._virtual_workspaces[idx]
+                self.dismiss(
+                    {
+                        "action": "attach_virtual",
+                        "image_ref": str(item.get("image_ref") or "ubuntu:24.04"),
+                        "workspace_id": str(item.get("workspace_id") or ""),
+                    }
+                )
+        elif bid.startswith("btn-vws-export--"):
+            try:
+                idx = int(bid.split("--", 1)[1])
+            except ValueError:
+                return
+            if 0 <= idx < len(self._virtual_workspaces):
+                item = self._virtual_workspaces[idx]
+                out_raw = self.query_one("#ws-export-path", Input).value.strip()
+                if not out_raw:
+                    ws_id = str(item.get("workspace_id") or "workspace")
+                    out_raw = str(self._current_workspace / f"em-workspace-{ws_id}.tar")
+                self.dismiss(
+                    {
+                        "action": "export_virtual_target",
+                        "image_ref": str(item.get("image_ref") or ""),
+                        "workspace_id": str(item.get("workspace_id") or ""),
+                        "output_path": out_raw,
+                    }
+                )
+        elif bid.startswith("btn-vws-remove--"):
+            try:
+                idx = int(bid.split("--", 1)[1])
+            except ValueError:
+                return
+            if 0 <= idx < len(self._virtual_workspaces):
+                item = self._virtual_workspaces[idx]
+                ws_id = str(item.get("workspace_id") or "")
+                img_ref = str(item.get("image_ref") or "")
+                if self._pending_remove_idx != idx:
+                    if self._pending_remove_idx is not None:
+                        try:
+                            self.query_one(f"#btn-vws-remove--{self._pending_remove_idx}", Button).label = "Remove"
+                        except NoMatches:
+                            pass
+                    self._pending_remove_idx = idx
+                    event.button.label = "Confirm"
+                    self.query_one("#ws-error", Static).update(
+                        f"Click 'Confirm' again to permanently remove virtual workspace '{sanitize_terminal_text(ws_id)}'."
+                    )
+                    return
+                if self._mode_manager is not None:
+                    self._mode_manager.delete_virtual_workspace(img_ref, workspace_id=ws_id)
+                    self._is_virtual_active = bool(self._mode_manager.has_virtual_workspace())
+                    self._active_oci_image = str(getattr(self._mode_manager, "_workspace_image", "") or "")
+                    self._workspace_session_id = str(getattr(self._mode_manager, "_workspace_session_id", "") or "")
+                    await self._refresh_virtual_workspaces_list()
+                    self.query_one("#ws-error", Static).update(
+                        f"Removed virtual workspace '{sanitize_terminal_text(ws_id)}'."
+                    )
+                else:
+                    self.dismiss(
+                        {
+                            "action": "delete_virtual",
+                            "image_ref": img_ref,
+                            "workspace_id": ws_id,
+                        }
+                    )
+        elif bid.startswith("btn-vws-modify--"):
+            try:
+                idx = int(bid.split("--", 1)[1])
+            except ValueError:
+                return
+            if 0 <= idx < len(self._virtual_workspaces):
+                item = self._virtual_workspaces[idx]
+                ws_id = str(item.get("workspace_id") or "")
+                img_ref = str(item.get("image_ref") or "")
+                if self._oci_store is not None:
+                    async def _after_modify(_res: dict[str, Any] | None) -> None:
+                        if self._mode_manager is not None:
+                            self._is_virtual_active = bool(self._mode_manager.has_virtual_workspace())
+                            self._active_oci_image = str(getattr(self._mode_manager, "_workspace_image", "") or "")
+                            self._workspace_session_id = str(getattr(self._mode_manager, "_workspace_session_id", "") or "")
+                        await self._refresh_virtual_workspaces_list()
+                        if isinstance(_res, dict) and _res.get("cloned_workspace_id"):
+                            self.query_one("#ws-error", Static).update(
+                                f"Cloned virtual workspace into '{sanitize_terminal_text(str(_res['cloned_workspace_id']))}'."
+                            )
+
+                    self.app.push_screen(
+                        VirtualWorkspaceModifyModal(
+                            oci_store=self._oci_store,
+                            mode_manager=self._mode_manager,
+                            image_ref=img_ref,
+                            workspace_id=ws_id,
+                        ),
+                        callback=_after_modify,
+                    )
+                else:
+                    self.dismiss(
+                        {
+                            "action": "modify_virtual",
+                            "image_ref": img_ref,
+                            "workspace_id": ws_id,
+                        }
+                    )
+        elif bid in {"btn-ws-attach-chat-ws", "btn-ws-clone-chat-ws"}:
+            try:
+                sel = self.query_one("#ws-chat-ws-select", Select)
+                if _is_blank_select_value(sel.value):
+                    self.query_one("#ws-error", Static).update(
+                        "Select a virtual workspace from another chat first."
+                    )
+                    return
+                chosen = self._chat_ws_by_key.get(str(sel.value))
+                if not chosen:
+                    self.query_one("#ws-error", Static).update("Selected virtual workspace not found.")
+                    return
+                self.dismiss(
+                    {
+                        "action": "clone_chat_workspace"
+                        if bid == "btn-ws-clone-chat-ws"
+                        else "attach_chat_workspace",
+                        "source_session_id": chosen.get("source_session_id", ""),
+                        "image_ref": chosen.get("image_ref", ""),
+                        "workspace_id": chosen.get("workspace_id", ""),
+                    }
+                )
+            except NoMatches:
+                self.query_one("#ws-error", Static).update(
+                    "No virtual workspaces from other chats are available yet."
+                )
+        elif bid == "btn-ws-use-image":
+            try:
+                sel = self.query_one("#ws-oci-image-select", Select)
+                if _is_blank_select_value(sel.value):
+                    self.query_one("#ws-error", Static).update("Select a local OCI image first.")
+                    return
+                self.dismiss({"action": "use_image", "image_ref": str(sel.value)})
+            except NoMatches:
+                self.query_one("#ws-error", Static).update("No local OCI images available yet.")
+        elif bid in {"btn-ws-import-image", "btn-ws-import-only"}:
+            tar_raw = self.query_one("#ws-import-path", Input).value.strip()
+            img_name = self.query_one("#ws-import-name", Input).value.strip()
+            if not tar_raw:
+                self.query_one("#ws-error", Static).update(
+                    "Enter the path to a Docker/OCI .tar or .tar.gz image archive to import."
+                )
+                return
+            tar_path = Path(tar_raw).expanduser()
+            if not tar_path.is_file():
+                self.query_one("#ws-error", Static).update(
+                    f"Image archive not found: {sanitize_terminal_text(str(tar_path))}"
+                )
+                return
+            self.dismiss(
+                {
+                    "action": "import_image",
+                    "tar_path": str(tar_path.resolve()),
+                    "image_name": img_name,
+                    "activate": bid == "btn-ws-import-image",
+                }
+            )
+        elif bid == "btn-ws-export-oci":
+            if not self._can_export_virtual:
+                self.query_one("#ws-error", Static).update(
+                    "No virtual workspace is active for this chat."
+                )
+                return
+            out_raw = self.query_one("#ws-export-path", Input).value.strip()
+            if not out_raw:
+                self.query_one("#ws-error", Static).update("Enter an output .tar path to export to.")
+                return
+            self.dismiss({"action": "export_workspace", "output_path": out_raw})
+
+
+class VirtualWorkspaceModifyModal(ModalScreen[dict[str, Any] | None]):
+    """Modify a virtual workspace: rename ID, inspect/create/edit/delete files, or clone."""
+
+    BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
+    DEFAULT_CSS = """
+    VirtualWorkspaceModifyModal {
+        align: center middle;
+        background: rgba(8, 13, 25, 0.90);
+    }
+    #vws-dialog {
+        width: 96;
+        max-width: 95%;
+        height: 90%;
+        min-height: 18;
+        background: #0f172a;
+        border: heavy #38bdf8;
+        padding: 1 2;
+    }
+    #vws-title {
+        color: #f8fafc;
+        text-style: bold;
+    }
+    #vws-subtitle {
+        color: #7dd3fc;
+        margin-bottom: 1;
+    }
+    .vws-row {
+        height: auto;
+        margin-bottom: 1;
+        align-vertical: middle;
+    }
+    .vws-row Input {
+        width: 1fr;
+        margin-right: 1;
+    }
+    .vws-row Select {
+        width: 1fr;
+        margin-right: 1;
+    }
+    .vws-row Button {
+        margin-right: 1;
+    }
+    #vws-file-content {
+        height: 1fr;
+        min-height: 8;
+        border: round #2b3b55;
+        background: #080d18;
+        color: #e2e8f0;
+        margin-bottom: 1;
+    }
+    #vws-status {
+        color: #86efac;
+        height: auto;
+        margin-bottom: 1;
+    }
+    #vws-actions {
+        height: auto;
+        align-horizontal: right;
+    }
+    #vws-actions Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        oci_store: Any,
+        mode_manager: Any | None = None,
+        image_ref: str,
+        workspace_id: str,
+    ) -> None:
+        super().__init__()
+        self._store = oci_store
+        self._mode_manager = mode_manager
+        self._image_ref = image_ref
+        self._workspace_id = workspace_id
+        self._changed = False
+
+    def _list_files(self) -> list[str]:
+        try:
+            return self._store.list_workspace_files(self._image_ref, session_id=self._workspace_id)
+        except Exception:
+            return []
+
+    def compose(self) -> ComposeResult:
+        files = self._list_files()
+        file_opts = [(f, f) for f in files]
+        with Vertical(id="vws-dialog"):
+            yield Static(
+                f"Modify Virtual Workspace: {sanitize_terminal_text(self._workspace_id)}",
+                id="vws-title",
+                markup=False,
+            )
+            yield Static(
+                f"Image: {sanitize_terminal_text(self._image_ref)} · {len(files)} file(s) in /workspace",
+                id="vws-subtitle",
+                markup=False,
+            )
+            with Horizontal(classes="vws-row"):
+                yield Input(
+                    value=self._workspace_id,
+                    placeholder="New workspace ID",
+                    id="vws-rename-input",
+                )
+                yield Button("Rename ID", id="btn-vws-rename", variant="primary")
+                yield Button("Clone Copy", id="btn-vws-clone", variant="default")
+            with Horizontal(classes="vws-row"):
+                yield Select(
+                    file_opts,
+                    allow_blank=True,
+                    prompt="Select a file in /workspace...",
+                    id="vws-file-select",
+                )
+                yield Button("Load File", id="btn-vws-load-file")
+                yield Button("Delete File", id="btn-vws-del-file", variant="error")
+            with Horizontal(classes="vws-row"):
+                yield Input(
+                    value="",
+                    placeholder="Relative file path (e.g. notes.txt or src/main.py)",
+                    id="vws-file-path",
+                )
+                yield Button("Save File", id="btn-vws-save-file", variant="success")
+            yield ClipboardTextArea("", id="vws-file-content")
+            yield Static("", id="vws-status", markup=False)
+            with Horizontal(id="vws-actions"):
+                yield Button("Done", id="btn-vws-close", variant="primary")
+
+    def _refresh_file_select(self) -> None:
+        files = self._list_files()
+        try:
+            self.query_one("#vws-subtitle", Static).update(
+                f"Image: {sanitize_terminal_text(self._image_ref)} · {len(files)} file(s) in /workspace"
+            )
+            sel = self.query_one("#vws-file-select", Select)
+            sel.set_options([(f, f) for f in files])
+        except NoMatches:
+            pass
+
+    def action_cancel(self) -> None:
+        self.dismiss({"changed": self._changed, "workspace_id": self._workspace_id})
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        if bid == "btn-vws-close":
+            self.dismiss({"changed": self._changed, "workspace_id": self._workspace_id})
+        elif bid == "btn-vws-rename":
+            new_id = self.query_one("#vws-rename-input", Input).value.strip()
+            if not new_id:
+                self.query_one("#vws-status", Static).update("Enter a valid new workspace ID.")
+                return
+            try:
+                if self._mode_manager is not None:
+                    self._mode_manager.rename_virtual_workspace(
+                        self._image_ref,
+                        old_workspace_id=self._workspace_id,
+                        new_workspace_id=new_id,
+                    )
+                else:
+                    self._store.rename_workspace_upperdir(
+                        self._image_ref,
+                        old_session_id=self._workspace_id,
+                        new_session_id=new_id,
+                    )
+                self._workspace_id = new_id
+                self._changed = True
+                self.query_one("#vws-title", Static).update(
+                    f"Modify Virtual Workspace: {sanitize_terminal_text(new_id)}"
+                )
+                self._refresh_file_select()
+                self.query_one("#vws-status", Static).update(
+                    f"Renamed workspace to '{sanitize_terminal_text(new_id)}'."
+                )
+            except Exception as exc:
+                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
+        elif bid == "btn-vws-clone":
+            import secrets as _secrets
+
+            target_id = f"{self._workspace_id}-copy-{_secrets.token_hex(2)}"
+            try:
+                self._store.clone_workspace_upperdir(
+                    self._image_ref,
+                    source_session_id=self._workspace_id,
+                    target_session_id=target_id,
+                    overwrite=True,
+                )
+                self._changed = True
+                self.dismiss(
+                    {
+                        "changed": True,
+                        "workspace_id": self._workspace_id,
+                        "cloned_workspace_id": target_id,
+                    }
+                )
+            except Exception as exc:
+                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
+        elif bid == "btn-vws-load-file":
+            sel = self.query_one("#vws-file-select", Select)
+            if _is_blank_select_value(sel.value):
+                self.query_one("#vws-status", Static).update("Select a file to load first.")
+                return
+            rel = str(sel.value)
+            try:
+                text = self._store.read_workspace_file(
+                    self._image_ref, session_id=self._workspace_id, rel_path=rel
+                )
+                self.query_one("#vws-file-path", Input).value = rel
+                self.query_one("#vws-file-content", ClipboardTextArea).load_text(text)
+                self.query_one("#vws-status", Static).update(f"Loaded '{sanitize_terminal_text(rel)}'.")
+            except Exception as exc:
+                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
+        elif bid == "btn-vws-save-file":
+            rel = self.query_one("#vws-file-path", Input).value.strip()
+            if not rel:
+                self.query_one("#vws-status", Static).update("Enter a relative file path to save.")
+                return
+            content = self.query_one("#vws-file-content", ClipboardTextArea).text
+            try:
+                self._store.write_workspace_file(
+                    self._image_ref,
+                    session_id=self._workspace_id,
+                    rel_path=rel,
+                    content=content,
+                )
+                self._changed = True
+                self._refresh_file_select()
+                self.query_one("#vws-status", Static).update(f"Saved '{sanitize_terminal_text(rel)}'.")
+            except Exception as exc:
+                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
+        elif bid == "btn-vws-del-file":
+            sel = self.query_one("#vws-file-select", Select)
+            rel = self.query_one("#vws-file-path", Input).value.strip()
+            if not _is_blank_select_value(sel.value):
+                rel = str(sel.value)
+            if not rel:
+                self.query_one("#vws-status", Static).update("Select or enter a file path to delete.")
+                return
+            try:
+                deleted = self._store.delete_workspace_file(
+                    self._image_ref, session_id=self._workspace_id, rel_path=rel
+                )
+                if deleted:
+                    self._changed = True
+                    self._refresh_file_select()
+                    self.query_one("#vws-status", Static).update(f"Deleted '{sanitize_terminal_text(rel)}'.")
+                else:
+                    self.query_one("#vws-status", Static).update(f"File not found: '{sanitize_terminal_text(rel)}'.")
+            except Exception as exc:
+                self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
+
+
+class ToolInspectionModal(ModalScreen[None]):
+    """Interactive inspector modal for launched tool calls (arguments, status, and full result)."""
+
+    BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
+    DEFAULT_CSS = """
+    ToolInspectionModal {
+        align: center middle;
+        background: rgba(8, 13, 25, 0.88);
+    }
+    #ti-dialog {
+        width: 96;
+        max-width: 95%;
+        height: 88%;
+        min-height: 16;
+        background: #0f172a;
+        border: heavy #38bdf8;
+        padding: 1 2;
+    }
+    #ti-title {
+        color: #f8fafc;
+        text-style: bold;
+    }
+    #ti-subtitle {
+        color: #7dd3fc;
+        margin-bottom: 1;
+    }
+    .ti-label {
+        color: #cbd5e1;
+        text-style: bold;
+        margin-bottom: 0;
+    }
+    #ti-args-view {
+        height: 8;
+        min-height: 4;
+        border: round #2b3b55;
+        background: #080d18;
+        color: #e2e8f0;
+        margin-bottom: 1;
+    }
+    #ti-output-view {
+        height: 1fr;
+        min-height: 8;
+        border: round #2b3b55;
+        background: #080d18;
+        color: #e2e8f0;
+        margin-bottom: 1;
+    }
+    #ti-actions {
+        height: auto;
+        align-horizontal: right;
+    }
+    #ti-actions Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        outcome: dict[str, Any] | None = None,
+        status: str = "completed",
+    ) -> None:
+        super().__init__()
+        self._tool_name = sanitize_terminal_text(tool_name)
+        self._arguments_text = self._format_payload(arguments if arguments is not None else {})
+        self._outcome_text = (
+            self._format_payload(outcome)
+            if outcome is not None
+            else "(Tool is still running or awaiting completion)"
+        )
+        self._status = sanitize_terminal_text(status)
+
+    @staticmethod
+    def _format_payload(payload: Any) -> str:
+        if isinstance(payload, str):
+            return sanitize_terminal_text(payload)
+        try:
+            return sanitize_terminal_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
+        except Exception:
+            return sanitize_terminal_text(str(payload))
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="ti-dialog"):
+            yield Static(f"Tool Inspector: {self._tool_name}", id="ti-title", markup=False)
+            yield Static(f"Status: {self._status}", id="ti-subtitle", markup=False)
+            yield Static("Arguments:", classes="ti-label", markup=False)
+            yield ClipboardTextArea(self._arguments_text, read_only=True, id="ti-args-view")
+            yield Static("Result / Output:", classes="ti-label", markup=False)
+            yield ClipboardTextArea(self._outcome_text, read_only=True, id="ti-output-view")
+            with Horizontal(id="ti-actions"):
+                yield Button("Copy Arguments", id="btn-ti-copy-args")
+                yield Button("Copy Output", id="btn-ti-copy-out", variant="primary")
+                yield Button("Close", id="btn-ti-close")
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        if bid == "btn-ti-close":
+            self.dismiss(None)
+        elif bid == "btn-ti-copy-args":
+            if copy_text_to_clipboard(self, self._arguments_text):
+                event.button.label = "Copied ✓"
+        elif bid == "btn-ti-copy-out":
+            if copy_text_to_clipboard(self, self._outcome_text):
+                event.button.label = "Copied ✓"
+
+
+class TeamManagerModal(ModalScreen[dict[str, Any] | None]):
+    """Boss / Manager control modal with live agent status refresh and full activity/output inspector."""
+
+    BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
+    DEFAULT_CSS = """
+    TeamManagerModal {
+        align: center middle;
+        background: rgba(8, 13, 25, 0.88);
+    }
+    #tm-dialog {
+        width: 108;
+        max-width: 96%;
+        height: 92%;
+        min-height: 16;
+        max-height: 94%;
+        background: #0f172a;
+        border: heavy #38bdf8;
+        padding: 1 2;
+    }
+    #tm-title {
+        color: #f8fafc;
+        text-style: bold;
+    }
+    #tm-subtitle {
+        color: #7dd3fc;
+        margin-bottom: 1;
+    }
+    #tm-body-scroll {
+        height: 1fr;
+        min-height: 6;
+    }
+    #tm-agents-container {
+        height: auto;
+    }
+    .tm-agent-row {
+        height: auto;
+        border: round #1e293b;
+        background: #0b1324;
+        padding: 0 1;
+        margin-bottom: 1;
+    }
+    .tm-agent-row.tm-status-running {
+        border: round #0284c7;
+        background: #0b192c;
+    }
+    .tm-agent-row.tm-status-completed {
+        border: round #16a34a;
+        background: #0a1f16;
+    }
+    .tm-agent-row.tm-status-error {
+        border: round #dc2626;
+        background: #241016;
+    }
+    .tm-agent-row.tm-status-stopped {
+        border: round #d97706;
+        background: #221a0b;
+    }
+    .tm-agent-header {
+        color: #f8fafc;
+        text-style: bold;
+    }
+    .tm-agent-meta {
+        color: #cbd5e1;
+    }
+    .tm-agent-activity {
+        color: #93c5fd;
+    }
+    .tm-agent-actions {
+        height: auto;
+        margin-top: 0;
+    }
+    .tm-agent-actions Button {
+        margin-right: 1;
+    }
+    #tm-inspector-panel {
+        height: auto;
+        border: heavy #38bdf8;
+        background: #071121;
+        padding: 1;
+        margin-bottom: 1;
+        display: none;
+    }
+    #tm-inspector-panel.visible {
+        display: block;
+    }
+    #tm-inspector-title {
+        color: #38bdf8;
+        text-style: bold;
+        margin-bottom: 0;
+    }
+    #tm-inspector-scroll {
+        height: auto;
+        max-height: 16;
+        border: round #1e293b;
+        background: #090e1a;
+        padding: 0 1;
+        margin-top: 0;
+        margin-bottom: 1;
+    }
+    #tm-inspector-body {
+        color: #e2e8f0;
+        height: auto;
+    }
+    .tm-section-title {
+        color: #fde68a;
+        text-style: bold;
+        margin-top: 1;
+    }
+    #tm-error {
+        color: #fca5a5;
+        height: auto;
+    }
+    #tm-actions {
+        height: auto;
+        margin-top: 1;
+        align-horizontal: right;
+    }
+    #tm-actions Button {
+        margin-left: 1;
+    }
+    """
+
+    def __init__(
+        self,
+        *,
+        workspace_label: str,
+        agents: list[dict[str, Any]],
+        active_mode: str,
+        agents_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        trace_provider: Callable[[str], list[dict[str, Any]]] | None = None,
+        initial_inspect_agent_id: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._workspace_label = sanitize_terminal_text(workspace_label)
+        self._agents = [dict(a) for a in agents]
+        self._active_mode = active_mode
+        self._agents_provider = agents_provider
+        self._trace_provider = trace_provider
+        self._selected_inspect_id: str | None = initial_inspect_agent_id
+        self._last_render_sig: str = ""
+        self._poll_timer: Any | None = None
+        self._rebuilding: bool = False
+        self._rebuild_pending: bool = False
+
+    def _format_subtitle(self) -> str:
+        running = sum(1 for a in self._agents if str(a.get("status")) == "running")
+        live_tag = " · Live auto-refresh ON" if self._agents_provider is not None else ""
+        return (
+            f"Shared Workspace: {self._workspace_label} | Mode: {self._active_mode} "
+            f"| Agents: {running} running / {len(self._agents)} total{live_tag}"
+        )
+
+    @staticmethod
+    def _agent_render_signature(agents: list[dict[str, Any]], inspect_id: str | None) -> str:
+        compact = [
+            (
+                a.get("agent_id"),
+                a.get("status"),
+                a.get("rounds_used"),
+                a.get("tool_calls_count"),
+                a.get("tokens_used"),
+                a.get("current_action"),
+                len(a.get("activity_log") or []),
+                len(a.get("touched_files") or []),
+                a.get("last_updated_at"),
+                a.get("summary"),
+                a.get("error"),
+            )
+            for a in agents
+        ]
+        return json.dumps({"inspect": inspect_id, "agents": compact}, default=str)
+
+    def _build_agent_row_widgets(self, ag: dict[str, Any]) -> Vertical:
+        aid = str(ag.get("agent_id", ""))
+        name = sanitize_terminal_text(str(ag.get("name", aid)))
+        role = sanitize_terminal_text(str(ag.get("role", "")))
+        mode = sanitize_terminal_text(str(ag.get("mode", "agent")))
+        status = sanitize_terminal_text(str(ag.get("status", "idle")))
+        rounds = int(ag.get("rounds_used", 0) or 0)
+        tools = int(ag.get("tool_calls_count", 0) or 0)
+        tokens = int(ag.get("tokens_used", 0) or 0)
+        cur_act = sanitize_terminal_text(str(ag.get("current_action") or "")).strip()
+        touched = list(ag.get("touched_files") or [])
+        conflicts = list(ag.get("conflict_warnings") or [])
+        events = list(ag.get("activity_log") or [])
+        touched_str = ", ".join(sanitize_terminal_text(str(p)) for p in touched[:4]) + (
+            f" (+{len(touched) - 4} more)" if len(touched) > 4 else ""
+        )
+        summary_raw = str(ag.get("error") if status == "error" and ag.get("error") else (ag.get("summary") or ag.get("task") or ""))
+        summary_snip = format_bidi_text(sanitize_terminal_text(summary_raw)[:200])
+
+        children: list[Any] = [
+            Static(
+                f"[{status.upper()}] {name} ({aid}) | Role: {role} | Mode: {mode} "
+                f"| Rounds: {rounds} | Tools: {tools} | Tokens: {tokens}",
+                classes="tm-agent-header",
+                markup=False,
+            )
+        ]
+        if cur_act:
+            children.append(Static(f"  Now: {cur_act}", classes="tm-agent-activity", markup=False))
+        if touched_str:
+            children.append(Static(f"  Touched files ({len(touched)}): {touched_str}", classes="tm-agent-meta", markup=False))
+        if conflicts:
+            children.append(
+                Static(
+                    f"  Conflicts: {' | '.join(sanitize_terminal_text(str(c)) for c in conflicts[:2])}",
+                    classes="tm-agent-meta",
+                    markup=False,
+                )
+            )
+        if events:
+            recent_lines = [
+                f"    [{sanitize_terminal_text(str(ev.get('ts', '')))}] {sanitize_terminal_text(str(ev.get('message', '')))}"
+                for ev in events[-3:]
+            ]
+            children.append(
+                Static(
+                    "  Recent steps:\n" + "\n".join(recent_lines),
+                    classes="tm-agent-activity",
+                    markup=False,
+                )
+            )
+        if summary_snip:
+            label_prefix = "  Summary: " if ag.get("summary") else "  Task: "
+            children.append(Static(f"{label_prefix}{summary_snip}", classes="tm-agent-meta", markup=False))
+
+        action_btns: list[Button] = [
+            Button(
+                "Inspect Output & Log",
+                id=f"tm-inspect--{aid}",
+                variant="primary",
+            )
+        ]
+        if status == "running":
+            action_btns.append(Button("Stop", id=f"tm-stop--{aid}", variant="error"))
+        action_btns.append(Button("Dismiss (Free RAM)", id=f"tm-dismiss--{aid}"))
+        children.append(Horizontal(*action_btns, classes="tm-agent-actions"))
+
+        status_cls = f"tm-status-{status}" if status in {"running", "completed", "error", "stopped"} else ""
+        return Vertical(*children, classes=f"tm-agent-row {status_cls}".strip())
+
+    def _format_inspector_report(self, ag: dict[str, Any]) -> str:
+        aid = str(ag.get("agent_id", ""))
+        name = sanitize_terminal_text(str(ag.get("name", aid)))
+        role = sanitize_terminal_text(str(ag.get("role", "")))
+        mode = sanitize_terminal_text(str(ag.get("mode", "agent")))
+        status = sanitize_terminal_text(str(ag.get("status", "idle"))).upper()
+        rounds = int(ag.get("rounds_used", 0) or 0)
+        tools = int(ag.get("tool_calls_count", 0) or 0)
+        tokens = int(ag.get("tokens_used", 0) or 0)
+        started = sanitize_terminal_text(str(ag.get("started_at") or "-"))
+        finished = sanitize_terminal_text(str(ag.get("finished_at") or "running"))
+        cur_act = sanitize_terminal_text(str(ag.get("current_action") or "-"))
+        task_txt = sanitize_terminal_text(str(ag.get("task") or ""))
+        touched = list(ag.get("touched_files") or [])
+        conflicts = list(ag.get("conflict_warnings") or [])
+        events = list(ag.get("activity_log") or [])
+        summary = sanitize_terminal_text(str(ag.get("summary") or "")).strip()
+        err = sanitize_terminal_text(str(ag.get("error") or "")).strip()
+        trace_path = sanitize_terminal_text(str(ag.get("trace_path") or "")).strip()
+
+        lines = [
+            f"Agent:   {name} ({aid}) | Status: {status} | Mode: {mode} | Role: {role}",
+            f"Metrics: Rounds={rounds} | Tool Calls={tools} | Tokens={tokens}",
+            f"Timing:  Started={started} | Finished={finished}",
+            f"Current: {cur_act}",
+            f"Task:    {task_txt}",
+        ]
+        if touched:
+            lines.append("Touched Files:")
+            for p in touched:
+                lines.append(f"  - {sanitize_terminal_text(str(p))}")
+        else:
+            lines.append("Touched Files: (none yet)")
+        if conflicts:
+            lines.append("Conflict Warnings:")
+            for c in conflicts:
+                lines.append(f"  ! {sanitize_terminal_text(str(c))}")
+
+        lines.append(f"Activity Timeline ({len(events)} event(s)):")
+        if events:
+            for ev in events:
+                ts = sanitize_terminal_text(str(ev.get("ts") or ""))
+                kind = sanitize_terminal_text(str(ev.get("kind") or ""))
+                msg = sanitize_terminal_text(str(ev.get("message") or ""))
+                lines.append(f"  [{ts}] ({kind}) {msg}")
+                if ev.get("detail"):
+                    lines.append(f"      {sanitize_terminal_text(str(ev.get('detail')))}")
+        elif self._trace_provider is not None:
+            trace_events = self._trace_provider(aid)
+            if trace_events:
+                for tev in trace_events[-40:]:
+                    ts = sanitize_terminal_text(str(tev.get("ts") or ""))
+                    ev_name = sanitize_terminal_text(str(tev.get("event") or ""))
+                    extra = sanitize_terminal_text(str(tev.get("summary") or tev.get("message") or tev.get("tool") or ""))
+                    lines.append(f"  [{ts}] ({ev_name}) {extra}")
+            else:
+                lines.append("  (No events recorded yet)")
+        else:
+            lines.append("  (No events recorded yet)")
+
+        if err:
+            lines.append(f"Error:\n  {err}")
+        lines.append("Full Output / Summary:")
+        if summary:
+            lines.append(format_bidi_text(summary))
+        else:
+            lines.append("  (Worker is still running or has not produced final output yet.)")
+        if trace_path:
+            lines.append(f"Trace JSONL: {trace_path}")
+        return "\n".join(lines)
+
+    def _find_agent(self, agent_id: str | None) -> dict[str, Any] | None:
+        if not agent_id:
+            return None
+        for ag in self._agents:
+            if str(ag.get("agent_id") or "") == agent_id:
+                return ag
+        return None
+
+    def _sync_inspector_panel(self) -> None:
+        try:
+            panel = self.query_one("#tm-inspector-panel", Vertical)
+            title = self.query_one("#tm-inspector-title", Static)
+            body = self.query_one("#tm-inspector-body", Static)
+        except NoMatches:
+            return
+        ag = self._find_agent(self._selected_inspect_id)
+        if ag is None:
+            panel.remove_class("visible")
+            body.update("")
+            return
+        name = sanitize_terminal_text(str(ag.get("name") or ag.get("agent_id") or ""))
+        status = sanitize_terminal_text(str(ag.get("status") or "idle")).upper()
+        title.update(f"AGENT INSPECTOR — {name} ({ag.get('agent_id')}) [{status}]")
+        body.update(self._format_inspector_report(ag))
+        panel.add_class("visible")
+
+    async def _rebuild_agents_view(self) -> None:
+        if self._rebuilding:
+            self._rebuild_pending = True
+            return
+        self._rebuilding = True
+        try:
+            while True:
+                self._rebuild_pending = False
+                if not self.is_mounted:
+                    return
+                try:
+                    subtitle = self.query_one("#tm-subtitle", Static)
+                    container = self.query_one("#tm-agents-container", Vertical)
+                except NoMatches:
+                    return
+                subtitle.update(self._format_subtitle())
+                await container.remove_children()
+                if not self._agents:
+                    await container.mount(
+                        Static(
+                            "No worker agents spawned yet. Create one below or switch to 'manager' mode.",
+                            markup=False,
+                        )
+                    )
+                else:
+                    for ag in list(self._agents):
+                        await container.mount(self._build_agent_row_widgets(ag))
+                self._sync_inspector_panel()
+                if not self._rebuild_pending:
+                    break
+        finally:
+            self._rebuilding = False
+
+    def refresh_agents(self, agents: list[dict[str, Any]]) -> None:
+        """Accept live agent list updates while the modal is open."""
+        self._agents = [dict(a) for a in agents]
+        sig = self._agent_render_signature(self._agents, self._selected_inspect_id)
+        if sig == self._last_render_sig:
+            return
+        self._last_render_sig = sig
+        if self.is_mounted:
+            asyncio.create_task(self._rebuild_agents_view())
+
+    def _poll_live_agents(self) -> None:
+        if self._agents_provider is None or not self.is_mounted:
+            return
+        try:
+            fresh = self._agents_provider()
+        except Exception:
+            return
+        self.refresh_agents(fresh)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="tm-dialog"):
+            yield Static("BOSS / MANAGER — MULTI-AGENT WORKSPACE CONTROL", id="tm-title", markup=False)
+            yield Static(self._format_subtitle(), id="tm-subtitle", markup=False)
+            with VerticalScroll(id="tm-body-scroll"):
+                with Vertical(id="tm-inspector-panel"):
+                    yield Static("AGENT INSPECTOR", id="tm-inspector-title", markup=False)
+                    with VerticalScroll(id="tm-inspector-scroll"):
+                        yield Static("", id="tm-inspector-body", markup=False)
+                    with Horizontal(classes="tm-agent-actions"):
+                        yield Button("Copy Full Report", id="btn-tm-copy-inspect", variant="success")
+                        yield Button("Close Inspector", id="btn-tm-close-inspect")
+
+                yield Static("Active & Managed Agents (Shared Workspace)", classes="tm-section-title", markup=False)
+                with Vertical(id="tm-agents-container"):
+                    if not self._agents:
+                        yield Static(
+                            "No worker agents spawned yet. Create one below or switch to 'manager' mode.",
+                            markup=False,
+                        )
+                    for ag in self._agents:
+                        yield self._build_agent_row_widgets(ag)
+
+                yield Static("Spawn New Worker Agent on Same Workspace", classes="tm-section-title", markup=False)
+                yield Input(value="", placeholder="Agent Name (e.g. Backend-Coder)", id="tm-new-name")
+                yield Input(value="", placeholder="Role (e.g. Implement API & unit tests)", id="tm-new-role")
+                yield Select(
+                    [
+                        ("agent (full coding & shell tools)", "agent"),
+                        ("explorer (read-only codebase search)", "explorer"),
+                        ("documents (DOCX/PPTX/XLSX/PDF/OCR)", "documents"),
+                    ],
+                    value="agent",
+                    allow_blank=False,
+                    id="tm-new-mode",
+                )
+                yield Input(value="", placeholder="Concrete task for this worker agent...", id="tm-new-task")
+                yield Button("Spawn Agent", id="btn-tm-spawn", variant="success")
+
+                yield Static("Send Boss Directive / Broadcast", classes="tm-section-title", markup=False)
+                yield Input(value="", placeholder="Target agent ID or name (blank for Broadcast All)", id="tm-dir-agent")
+                yield Input(value="", placeholder="Boss directive or follow-up instruction...", id="tm-dir-text")
+                with Horizontal(classes="tm-agent-actions"):
+                    yield Button("Send Directive", id="btn-tm-direct", variant="primary")
+                    yield Button("Broadcast All", id="btn-tm-broadcast")
+            yield Static("", id="tm-error", markup=False)
+            with Horizontal(id="tm-actions"):
+                if self._active_mode != "manager":
+                    yield Button("Enter Manager Mode", id="btn-tm-mode", variant="primary")
+                yield Button("Stop All", id="btn-tm-stop-all", variant="error")
+                yield Button("Purge Finished", id="btn-tm-purge")
+                yield Button("Close", id="btn-tm-close")
+
+    def on_mount(self) -> None:
+        self._last_render_sig = self._agent_render_signature(self._agents, self._selected_inspect_id)
+        if self._selected_inspect_id:
+            self._sync_inspector_panel()
+        if self._agents_provider is not None:
+            try:
+                self._poll_timer = self.set_interval(0.5, self._poll_live_agents)
+            except Exception:
+                self._poll_timer = None
+
+    def on_unmount(self) -> None:
+        if self._poll_timer is not None:
+            try:
+                self._poll_timer.stop()
+            except Exception:
+                pass
+            self._poll_timer = None
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        bid = event.button.id or ""
+        if bid == "btn-tm-close":
+            self.dismiss(None)
+        elif bid == "btn-tm-mode":
+            self.dismiss({"action": "switch_manager_mode"})
+        elif bid == "btn-tm-stop-all":
+            self.dismiss({"action": "stop_all"})
+        elif bid == "btn-tm-purge":
+            self.dismiss({"action": "purge_finished"})
+        elif bid == "btn-tm-close-inspect":
+            self._selected_inspect_id = None
+            self._sync_inspector_panel()
+        elif bid == "btn-tm-copy-inspect":
+            ag = self._find_agent(self._selected_inspect_id)
+            if ag is not None:
+                copied = copy_text_to_clipboard(self, self._format_inspector_report(ag))
+                event.button.label = "Copied ✓" if copied else "Copy Failed"
+        elif bid.startswith("tm-inspect--"):
+            self._selected_inspect_id = bid[len("tm-inspect--") :]
+            self._sync_inspector_panel()
+            try:
+                self.query_one("#tm-body-scroll", VerticalScroll).scroll_home(animate=False)
+            except Exception:
+                pass
+        elif bid.startswith("tm-stop--"):
+            self.dismiss({"action": "stop_agent", "agent_id": bid[len("tm-stop--") :]})
+        elif bid.startswith("tm-dismiss--"):
+            self.dismiss({"action": "dismiss_agent", "agent_id": bid[len("tm-dismiss--") :]})
+        elif bid == "btn-tm-spawn":
+            name = self.query_one("#tm-new-name", Input).value.strip()
+            role = self.query_one("#tm-new-role", Input).value.strip() or "Workspace Worker"
+            mode = str(self.query_one("#tm-new-mode", Select).value or "agent")
+            task = self.query_one("#tm-new-task", Input).value.strip()
+            if not task:
+                self.query_one("#tm-error", Static).update("Enter a task for the worker agent.")
+                return
+            self.dismiss(
+                {
+                    "action": "spawn_agent",
+                    "name": name or f"Agent-{len(self._agents) + 1}",
+                    "role": role,
+                    "mode": mode,
+                    "task": task,
+                }
+            )
+        elif bid == "btn-tm-direct":
+            target = self.query_one("#tm-dir-agent", Input).value.strip()
+            directive = self.query_one("#tm-dir-text", Input).value.strip()
+            if not directive:
+                self.query_one("#tm-error", Static).update("Enter a directive message first.")
+                return
+            if not target:
+                self.dismiss({"action": "broadcast", "message": directive})
+            else:
+                self.dismiss({"action": "assign_task", "agent_id": target, "task": directive})
+        elif bid == "btn-tm-broadcast":
+            directive = self.query_one("#tm-dir-text", Input).value.strip()
+            if not directive:
+                self.query_one("#tm-error", Static).update("Enter a directive message to broadcast.")
+                return
+            self.dismiss({"action": "broadcast", "message": directive})

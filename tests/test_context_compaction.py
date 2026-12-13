@@ -87,10 +87,10 @@ async def test_compaction_triggers_above_threshold_redacts_secrets_and_wipes_in_
     )
 
     assert result.compacted is True
-    assert result.messages_compacted == 6
-    assert result.messages_preserved == 2
+    assert result.messages_compacted == 8
+    assert result.messages_preserved == 0
     assert result.tokens_after < result.tokens_before
-    assert len(compacted_msgs) == 3
+    assert len(compacted_msgs) == 1
     assert compacted_msgs[0].content.startswith("[COMPACTED CONTEXT SUMMARY")
     assert "sk-compaction-leak-9999" not in compacted_msgs[0].content
     assert "[REDACTED_SECRET]" in compacted_msgs[0].content

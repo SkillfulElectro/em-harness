@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -55,11 +58,11 @@ def apply_single_patch(
 
     patch_arg = str(patch_file)
 
-    # Try exact match first, then EOL-tolerant fallback (handles LF patches on Windows CRLF checkouts
-    # without loosening leading Python indentation).
+    # Try exact match first, then whitespace-tolerant fallback (handles LF patches on Windows CRLF
+    # checkouts; note `git apply` uses `--ignore-space-change`, not `--ignore-space-at-eol`).
     flag_variants = [
         ["--whitespace=nowarn"],
-        ["--ignore-space-at-eol", "--whitespace=nowarn"],
+        ["--ignore-space-change", "--whitespace=nowarn"],
     ]
 
     last_stderr = ""
@@ -101,6 +104,56 @@ def apply_all_patches(
     applied_names: list[str] = []
     mode_label = "Checking" if check_only else "Applying"
     print(f"{mode_label} {len(patches)} patch(es) from {patches_dir}:")
+
+    if check_only and len(patches) > 1:
+        # Stacked patches often edit the same files sequentially. Validate them by applying
+        # sequentially inside an isolated temporary staging copy of the touched files so the
+        # real working tree is never modified.
+        touched_paths: set[Path] = set()
+        header_re = re.compile(
+            r"^(?:--- a/|\+\+\+ b/|rename from |copy from )(.+?)(?:\t.*)?$"
+        )
+        diff_git_re = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+        for pf in patches:
+            content = pf.read_text(encoding="utf-8", errors="replace")
+            if not content.strip():
+                raise ValueError(f"Patch file is empty: {pf.name}")
+            for raw_line in content.splitlines():
+                m_git = diff_git_re.match(raw_line)
+                if m_git:
+                    for rel_str in (m_git.group(1), m_git.group(2)):
+                        rel = Path(rel_str.strip('"'))
+                        if not rel.is_absolute() and ".." not in rel.parts:
+                            touched_paths.add(rel)
+                    continue
+                m_hdr = header_re.match(raw_line)
+                if m_hdr:
+                    rel_str = m_hdr.group(1).strip('"')
+                    if rel_str != "/dev/null":
+                        rel = Path(rel_str)
+                        if not rel.is_absolute() and ".." not in rel.parts:
+                            touched_paths.add(rel)
+
+        with tempfile.TemporaryDirectory(prefix="em_patch_check_") as tmp_dir:
+            stage_root = Path(tmp_dir)
+            for rel in touched_paths:
+                src = repo_root / rel
+                if src.is_file():
+                    dst = stage_root / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+            for patch_file in patches:
+                status = apply_single_patch(
+                    stage_root,
+                    patch_file,
+                    check_only=False,
+                    skip_applied=skip_applied,
+                )
+                reported = "checked" if status == "applied" else status
+                print(f"  [{reported}] {patch_file.name}")
+                if reported == "checked":
+                    applied_names.append(patch_file.name)
+        return applied_names
 
     for patch_file in patches:
         status = apply_single_patch(

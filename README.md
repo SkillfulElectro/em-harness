@@ -96,7 +96,7 @@ Drop unified diff `.patch` files into `patches/` (for example `patches/0001-my-f
 ## Releasing via GitHub Actions
 
 Trigger **.github/workflows/release.yml** via `workflow_dispatch` with:
-- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.1.11`)
+- `version`: Semantic tag matching `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` (e.g. `v0.3.1`)
 - `prerelease`: `false` or `true`
 
 The pipeline applies all `patches/*.patch` files in sorted order, runs the full test suite, builds single-file executables for Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`), bundles `monty` / `monty.exe`, runs `--version` smoke tests, generates `SHA256SUMS.txt`, and publishes a GitHub Release.
@@ -131,6 +131,53 @@ clipboard utility (such as `wl-paste`/`wl-copy` or `xclip`); terminals may
 intercept shortcuts before the app receives them. Token counts marked `~` are
 estimates, not exact billing figures.
 
+### v0.3.1 Highlights — Zero-Install Daemonless OCI Workspaces, Ephemeral Sub-Agents, Modular & Regularized RSI & Automatic Memory Unloading
+
+- **100% Standalone Daemonless OCI / Docker Image Workspaces (Zero Docker, Zero Python, Zero Git Required)**:
+  - Pure-Python `OCIImageStore` & `OCIArchiveReader` (`sandbox/oci_store.py`) streams `docker save` (`manifest.json`), OCI Image Layout (`index.json`), and plain rootfs `.tar`/`.tar.gz` archives in bounded 1 MiB chunks with whiteout (`.wh.*`, `.wh..wh..opq`) handling and strict path-traversal/symlink-escape rejection.
+  - Default Ubuntu 24.04 workspace (`ubuntu:24.04`) pulls directly via bundled `httpx` from OCI Registry v2 / Ubuntu Cloud Images (or bootstraps an embedded offline Ubuntu 24.04 rootfs with non-root UID 1000 `agent` + `/workspace`).
+  - Pure-Python subset `Dockerfile` builder (`FROM`, `ENV`, `WORKDIR`, `COPY`, `RUN`, `USER`) and CoW upperdir layer snapshot exporter producing standard `docker load -i out.tar`-compatible archives + `SHA256SUMS`.
+  - Cross-platform `RootfsRunner` (`sandbox/rootfs_runner.py`): native Linux unprivileged `ctypes` `unshare(CLONE_NEWUSER|CLONE_NEWNS)` + `chroot`, bundled static `proot` fallback, macOS/Windows SHA-256-verified self-contained microVM runtime resolution, and portable rootfs fallback — plus `--workspace-image`, `/workspace-image`, and `em-harness image` CLI commands.
+- **Ephemeral Sub-Agent Delegation (Zero Extra Dependencies)**:
+  - New immutable read-only built-in `explorer` mode (`SAFE_FILESYSTEM_TOOLS` only, auto-approved under `auto_safe`).
+  - `SubagentRunner` (`runtime/subagent.py`) & `spawn_subagent` tool with blank child conversation context (zero parent history leak), configurable `max_nesting_depth` / `max_subagent_rounds` / `max_subagent_tokens`, pure-`dulwich` isolated temp-tree workspace diffs (zero host `git` binary), line-streamed `sessions/<id>.subagents.jsonl` traces, and guaranteed `try ... finally` immediate memory teardown.
+- **Modular & Regularized Recursive Self-Improvement (ModularRSI + RRSI)**:
+  - 5-module `ModeMetadata` Pydantic sub-configs (`loop_policy`, `observation_policy`, `context_policy`, `completion_gate`).
+  - Line-streaming Contrastive Trajectory Analysis (CTA) distiller (`history/trajectory.py`) over `sessions/*.jsonl` capped at <= 32 KiB with secret redaction & anonymization.
+  - RRSI guards in `StagingBuffer`: temporally annealed per-cycle edit budgets, pre-review overfitting critic pass, and dead-skill/tool structural pruner.
+  - `EvalGate` (`runtime/eval_gate.py`) + `em-harness eval --mode <name>` CLI + automatic `DulwichConfigStore.rollback()` on validation regression.
+- **Always-On Automatic Unused Memory Release**:
+  - Upgraded `MemoryManager` automatically unloads idle OCI rootfs/microVM runtimes, OCI metadata caches, Monty sandbox runners, inactive toolkits, CTA distillers, EvalGate objects, stale staging buffers, and older in-memory thinking turns after every turn, mode switch, sub-agent run, idle timeout, and `Ctrl+U`, plus OS heap arena trimming (`malloc_trim(0)` / `EmptyWorkingSet`).
+
+### v0.2.2 Highlights — Attachment & Chat History Fixes, Easy Workspace Picker, Portable Document Tools & No Shell Timeouts
+- **File Attachment Discovery Fix**: Exported `SUPPORTED_ATTACHMENT_EXTENSIONS` (and compound-suffix helper `is_supported_attachment_path`) from `em_harness.attachments` so the **Attach File** modal (`Ctrl+O`) opens and lists workspace files cleanly without `ImportError`.
+- **Saved Chat History Reload Fix**: Fixed `_rebuild_chat_timeline` to read `msg.tool_name` instead of `msg.name` when restoring saved chat sessions containing tool calls, eliminating `AttributeError` when opening previous chats.
+- **Interactive Workspace Directory Picker**: Added a dedicated `WorkspacePickerModal` (accessible via the top-bar **Workspace** button, `/workspace [path]`, and **Browse...** in **F2 Settings**) plus a quick-select dropdown of discovered directories (current, parent, CWD, Home, sibling & subdirectory folders) with live path filtering.
+- **Built-in Document Tools for Any Agent**: Built-in Word, PowerPoint, Excel, PDF, and local OCR tools can now be enabled/disabled on `agent`, `base`, or any custom mode (individually or via one-click **+ Enable All Doc Tools** / **Disable All Doc Tools** in **F4 Modes**) and enabled directly when creating a new custom agent.
+- **Unbounded Shell Execution (No Timeouts)**: Removed shell command timeouts across `run_shell_tool`, `SHELL_TOOL_DEFINITION`, and **F2 Settings** so long-running builds, tests, and scripts never abort prematurely while remaining instantly cancellable via **Stop** (`Esc`).
+
+### v0.2.1 Highlights — UX, Context Engineering & Document Agent Upgrade
+
+- **Modernized OpenCode / KiloCode-inspired TUI & Composer**: Cleaner dark visual hierarchy, message-level top toolbars (**Select Text**, **Edit / Edit Selection**, **Copy Message**, **Delete**), docked composer metadata strip with active mode/model/shortcuts, **Attach File** (`Ctrl+O`), live attachment chips with individual removal, and preserved clipboard workflows.
+- **Message-Level Context Editing**:
+  - **Delete** any message from the top toolbar (with confirmation showing linked tool-call/result dependencies) or via `/delete <index>`. Deletion persists to JSONL and genuinely removes the content from all subsequent provider requests while preserving tool-call/tool-result invariants.
+  - **Edit or Edit Selection**: Select text inside **Select Text** view and click **Edit Selection** (or click **Edit** for full-message edits, or `/edit <index> <text>`). Unselected text is preserved verbatim, edited turns display an `edited` badge, stale downstream turns are consistently truncated, and changes persist across restarts.
+- **Full-Conversation Context Compaction (Zero Recent-Message Retention)**:
+  - Manual (**Compact** / `/compact`) and automatic compaction now summarize the **entire** conversation into a single structured Markdown summary message (`messages_preserved == 0`, zero raw recent messages retained), normalizing tool-call integrity before compaction.
+  - Atomic failure protection preserves the original conversation untouched if summary generation fails, and the compaction card reports original tokens, resulting tokens, tokens saved, and compression ratio.
+- **Prompt Caching Optimization & Real Telemetry**:
+  - Deterministic static system prompt normalization, sorted canonical tool definitions/schemas, and canonical JSON tool-argument serialization keep static prompt prefixes byte-stable across turns.
+  - Provider-aware prompt caching: Anthropic `cache_control: {"type": "ephemeral"}` breakpoints (with automatic fallback stripping for strict compatible endpoints), OpenAI/DeepSeek prefix ordering and cached-token usage parsing, and Gemini `cachedContentTokenCount` parsing.
+  - Real cache read/write/hit-ratio telemetry is surfaced in the chat header and message footers **only when returned by the provider** — never fabricated.
+- **First-Class File Attachments & Multimodal Input**:
+  - Attach multiple workspace files (`Ctrl+O`, **Attach File**, or `/attach <path>`) across images (`PNG`, `JPEG`, `WEBP`), `PDF`, `DOCX`, `PPTX`, `XLSX`, `TXT`, `MD`, `CSV`, `JSON`, and code files with size limits, path-traversal protection, and bounded text extraction.
+  - Native multimodal serialization for OpenAI (`image_url`), Anthropic (`image` and `document` PDF blocks), and Gemini (`inlineData`), with automatic text extraction fallbacks and lightweight JSONL history persistence (no base64 bloat on disk).
+- **New Immutable Built-in `documents` Mode (Zero MCP Required)**:
+  - Built-in **Documents & Presentations Agent** (`em-harness --mode documents` or `/mode documents`) protected as an immutable mode in `SecurityPolicy` and strictly isolated from `customization`.
+  - Built-in tools cover universal inspection (`inspect_document`, `extract_document_text`, `extract_document_metadata`, `extract_tables`, `list_document_pages`), Word (`create_docx`, `read_docx`, `edit_docx`, `add_docx_content`), PowerPoint (`create_presentation`, `read_presentation`, `inspect_slide`, `edit_slide`, `add_slide`, `delete_slide`, `add_slide_image`, `add_slide_chart` with curated high-contrast themes and layout quality checks), Excel (`create_workbook`, `read_workbook`, `edit_workbook`, `inspect_worksheet`), PDF (`read_pdf`, `extract_pdf_text`, `extract_pdf_tables`, `render_pdf_pages`), and **local offline OCR** (`ocr_image`, `ocr_pdf`, `extract_scanned_document_text`).
+  - **Local Offline OCR Engine**: Powered by `rapidocr-onnxruntime` (100% local ONNX inference, cross-platform with zero external system binary requirement and zero cloud uploads) with optional local `tesseract` CLI fallback for additional language packs.
+  - All document read/inspection/OCR tools are classified as safe read-only; document creation and editing tools require write approval under `auto_safe`/`always_review` and prevent silent overwrites unless `overwrite=True`.
+
 ### v0.1.11 Highlights
 
 - **Descriptive, readable message action buttons**: Fixed Textual tall button border clipping that rendered blank dark boxes on message cards by introducing `CompactActionButton` (`compact=True` + borderless single-row styling) with clear labels (**Select Text** / **Hide Text**, **Copy Message**, **Copy Notice**, **Copy Activity**) and hover tooltips.
@@ -152,3 +199,12 @@ estimates, not exact billing figures.
 - **Agent Skills (`SKILL.md`) best practices**: Full YAML frontmatter parsing/validation (`name`, trigger-oriented `description`, `license`, `compatibility`, `metadata`, `allowed-tools`), automatic frontmatter scaffolding, `<skill-name>/SKILL.md` directory support (`references/`, `scripts/`, `assets/`), and **Progressive Disclosure** with the on-demand `read_skill` tool.
 - **Dedicated chat header**: Provider, model ID, active mode, stream/approval state, and `tokens/context_size (X% filled)` live in a dedicated chat header directly beneath the top action buttons instead of inside chat messages.
 - **Live compaction animation**: Pressing **Compact** (or `/compact`) renders an animated progress card with live spinner, progress bar, phase updates (analyzing, summarizing, applying), and token savings.
+
+
+## What's New in v0.3.3
+
+- **Stop Compaction Button**: Pressing `Compact` turns the button into a clickable red `Stop Compact` button (also cancellable via `/stop`) that aborts in-progress compaction cleanly without losing any conversation messages.
+- **Virtual Workspace Creation, Image Import & Export (Standalone)**: Inside the `Workspace` modal (and `/workspace create ubuntu`, `/workspace import <tar> [tag]`, `/workspace export [tar]`), users can create an empty Ubuntu Docker/OCI virtual workspace with zero Docker daemon required, import their own `docker save` / OCI `.tar` or `.tar.gz` image, bind virtual workspaces per chat session, and export any chat's virtual workspace from the Workspace modal or `Chats` history modal (`Export WS`).
+- **RTL & BiDi TUI Support (Persian, Arabic & Mixed Persian-English)**: Built-in pure-Python contextual letter shaping (including Persian `پ چ ژ گ ک ی`, Lam-Alef ligatures, and ZWNJ half-spaces) and UAX #9 compatible BiDi visual reordering with auto/RTL/LTR controls in Settings and `/rtl`, preserving code blocks and unshaped logical Unicode for Copy/Edit/LLM.
+- **Boss / Manager Mode (`manager`) & Multi-Agent Team Control**: New built-in `manager` mode and `Team` control modal (`/manager`, `/agents`, `/agent ...`) where the user acts as Boss/Manager to spawn, direct, broadcast to, inspect, stop, and dismiss multiple worker agents operating concurrently on the same shared workspace (host or virtual OCI) with per-path write lock coordination.
+- **Standalone & Lean Memory Management**: Zero new third-party dependencies (single standalone PyInstaller executable intact) with automatic reclamation of unused BiDi shaping caches, finished team worker contexts, idle OCI runtimes, and compaction buffers.

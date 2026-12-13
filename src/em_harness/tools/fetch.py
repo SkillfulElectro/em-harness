@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import ipaddress
 import mimetypes
 from pathlib import PurePosixPath
 from typing import Any
@@ -111,6 +112,15 @@ def _assert_not_metadata_url(url: str) -> None:
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if host in _CLOUD_METADATA_HOSTS:
         raise ValueError(f"Access to cloud metadata endpoint '{host}' is blocked.")
+    # Also block link-local IPs (169.254.0.0/16, fe80::/10) and IPv4-mapped IPv6 metadata forms
+    bare_host = host.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(bare_host)
+    except ValueError:
+        return
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if ip_obj.is_link_local or (mapped is not None and mapped.is_link_local):
+        raise ValueError(f"Access to link-local / cloud metadata address '{host}' is blocked.")
 
 
 async def _read_bounded_http_body(response: httpx.Response, max_bytes: int) -> bytes:

@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from em_harness.sandbox.monty_runner import resolve_monty_binary
+from em_harness.sandbox.rootfs_runner import resolve_proot_binary
 
 
 def main() -> int:
@@ -44,6 +45,11 @@ def main() -> int:
         str(repo_root / "src"),
         "--add-binary",
         f"{monty_bin}{sep}.",
+    ]
+    proot_bin = resolve_proot_binary()
+    if proot_bin is not None:
+        cmd.extend(["--add-binary", f"{proot_bin}{sep}."])
+    cmd.extend([
         "--collect-all",
         "textual",
         "--collect-all",
@@ -58,8 +64,22 @@ def main() -> int:
         "pydantic_monty",
         "--collect-data",
         "magika",
+        "--collect-submodules",
+        "docx",
+        "--collect-submodules",
+        "pptx",
+        "--collect-submodules",
+        "openpyxl",
+        "--collect-submodules",
+        "pypdf",
+        "--collect-submodules",
+        "pdfplumber",
+        "--collect-all",
+        "pypdfium2",
+        "--collect-all",
+        "rapidocr_onnxruntime",
         str(entrypoint),
-    ]
+    ])
     print("Running PyInstaller:", " ".join(cmd))
     subprocess.run(cmd, check=True, cwd=str(repo_root))
 

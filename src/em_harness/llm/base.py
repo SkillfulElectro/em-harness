@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 import json
+import random
 import re
+import time
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -130,6 +133,36 @@ class ToolCall:
     arguments: dict[str, Any]
 
 
+AttachmentCategory = Literal[
+    "image",
+    "pdf",
+    "text",
+    "document",
+    "spreadsheet",
+    "presentation",
+]
+
+
+@dataclass(slots=True)
+class FileAttachment:
+    """First-class workspace file attachment carried on a user Message.
+
+    ``inline_b64`` is a transient, in-memory base64 cache hydrated right before
+    provider serialization; it is NEVER persisted into ``sessions/*.jsonl``.
+    """
+
+    id: str
+    name: str
+    path: str
+    media_type: str
+    category: AttachmentCategory
+    size_bytes: int
+    extracted_text: str = ""
+    truncated: bool = False
+    page_count: int | None = None
+    inline_b64: str = field(default="", repr=False)
+
+
 @dataclass(slots=True)
 class Message:
     """Normalized conversation turn."""
@@ -141,6 +174,10 @@ class Message:
     tool_call_id: str | None = None
     tool_name: str | None = None
     stats: dict[str, Any] = field(default_factory=dict)
+    id: str = ""
+    attachments: list[FileAttachment] = field(default_factory=list)
+    edited: bool = False
+    edited_at: str | None = None
 
 
 @dataclass(slots=True)
@@ -438,6 +475,125 @@ def emit_response_chunks(
         )
 
 
+DEFAULT_API_DELAY_MIN_SECONDS = 2.0
+DEFAULT_API_DELAY_MAX_SECONDS = 5.0
+
+
+class APIMessagePacer:
+    """Async pacer enforcing a random delay break between consecutive API requests."""
+
+    def __init__(
+        self,
+        *,
+        min_delay_seconds: float = DEFAULT_API_DELAY_MIN_SECONDS,
+        max_delay_seconds: float = DEFAULT_API_DELAY_MAX_SECONDS,
+        clock: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
+        rng_fn: Callable[[float, float], float] | None = None,
+        on_wait: Callable[[float], None] | None = None,
+    ) -> None:
+        self.min_delay_seconds = max(0.0, float(min_delay_seconds))
+        self.max_delay_seconds = max(self.min_delay_seconds, float(max_delay_seconds))
+        self._clock = clock or time.monotonic
+        self._sleep_fn = sleep_fn or asyncio.sleep
+        self._rng_fn = rng_fn or random.uniform
+        self._on_wait = on_wait
+        self._lock = asyncio.Lock()
+        self._last_request_at: float | None = None
+        self._next_target_gap: float = 0.0
+
+    def configure(
+        self,
+        *,
+        min_delay_seconds: float,
+        max_delay_seconds: float,
+        on_wait: Callable[[float], None] | None = None,
+    ) -> None:
+        self.min_delay_seconds = max(0.0, float(min_delay_seconds))
+        self.max_delay_seconds = max(self.min_delay_seconds, float(max_delay_seconds))
+        if on_wait is not None:
+            self._on_wait = on_wait
+        if self.max_delay_seconds <= 0.0:
+            self._next_target_gap = 0.0
+        elif self._next_target_gap > 0.0:
+            self._next_target_gap = max(
+                self.min_delay_seconds,
+                min(self.max_delay_seconds, self._next_target_gap),
+            )
+
+    def _draw_gap(self) -> float:
+        if self.max_delay_seconds <= 0.0:
+            return 0.0
+        if self.max_delay_seconds <= self.min_delay_seconds:
+            return self.min_delay_seconds
+        return float(self._rng_fn(self.min_delay_seconds, self.max_delay_seconds))
+
+    async def wait_before_send(
+        self,
+        *,
+        on_wait: Callable[[float], None] | None = None,
+    ) -> float:
+        """Pause if needed so a random min..max break separates consecutive API sends."""
+        async with self._lock:
+            waited = 0.0
+            if self._last_request_at is not None and self.max_delay_seconds > 0.0:
+                target_gap = self._next_target_gap if self._next_target_gap > 0.0 else self._draw_gap()
+                elapsed = max(0.0, self._clock() - self._last_request_at)
+                remaining = target_gap - elapsed
+                if remaining > 0.0:
+                    cb = on_wait or self._on_wait
+                    if cb is not None:
+                        cb(remaining)
+                    await self._sleep_fn(remaining)
+                    waited = remaining
+            self._last_request_at = self._clock()
+            self._next_target_gap = self._draw_gap()
+            return waited
+
+    def mark_completed(self) -> None:
+        """Refresh the activity timestamp when an API exchange completes."""
+        self._last_request_at = self._clock()
+        self._next_target_gap = self._draw_gap()
+
+    def reset(self) -> None:
+        self._last_request_at = None
+        self._next_target_gap = 0.0
+
+
+_SHARED_API_PACERS: dict[str, APIMessagePacer] = {}
+
+
+def get_shared_api_pacer(
+    key: str = "default",
+    *,
+    min_delay_seconds: float = DEFAULT_API_DELAY_MIN_SECONDS,
+    max_delay_seconds: float = DEFAULT_API_DELAY_MAX_SECONDS,
+    on_wait: Callable[[float], None] | None = None,
+) -> APIMessagePacer:
+    """Return a process-wide APIMessagePacer keyed by endpoint base URL."""
+    norm_key = (key or "default").strip().rstrip("/").lower() or "default"
+    pacer = _SHARED_API_PACERS.get(norm_key)
+    if pacer is None:
+        pacer = APIMessagePacer(
+            min_delay_seconds=min_delay_seconds,
+            max_delay_seconds=max_delay_seconds,
+            on_wait=on_wait,
+        )
+        _SHARED_API_PACERS[norm_key] = pacer
+    else:
+        pacer.configure(
+            min_delay_seconds=min_delay_seconds,
+            max_delay_seconds=max_delay_seconds,
+            on_wait=on_wait,
+        )
+    return pacer
+
+
+def reset_shared_api_pacers() -> None:
+    """Reset all shared API message pacers (useful in unit tests)."""
+    _SHARED_API_PACERS.clear()
+
+
 class LLMProvider(ABC):
     """Base class for OpenAI, Anthropic, and Gemini compatible HTTP adapters."""
 
@@ -453,6 +609,9 @@ class LLMProvider(ABC):
         reasoning_effort: str = "medium",
         thinking_budget_tokens: int = 2048,
         http_transport: httpx.AsyncBaseTransport | None = None,
+        api_pacer: APIMessagePacer | None = None,
+        api_delay_min_seconds: float | None = None,
+        api_delay_max_seconds: float | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -469,6 +628,35 @@ class LLMProvider(ABC):
         self.reasoning_effort = reasoning_effort
         self.thinking_budget_tokens = thinking_budget_tokens
         self._http_transport = http_transport
+        if api_pacer is not None:
+            self._api_pacer: APIMessagePacer | None = api_pacer
+        elif http_transport is None:
+            delay_min = (
+                DEFAULT_API_DELAY_MIN_SECONDS
+                if api_delay_min_seconds is None
+                else float(api_delay_min_seconds)
+            )
+            delay_max = (
+                DEFAULT_API_DELAY_MAX_SECONDS
+                if api_delay_max_seconds is None
+                else float(api_delay_max_seconds)
+            )
+            self._api_pacer = get_shared_api_pacer(
+                self.base_url or "default",
+                min_delay_seconds=delay_min,
+                max_delay_seconds=delay_max,
+            )
+        else:
+            self._api_pacer = None
+
+    async def _pace_api_send(self) -> float:
+        if self._api_pacer is None:
+            return 0.0
+        return await self._api_pacer.wait_before_send()
+
+    def _mark_api_send_finished(self) -> None:
+        if self._api_pacer is not None:
+            self._api_pacer.mark_completed()
 
     @abstractmethod
     def build_request(

@@ -13,9 +13,25 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from em_harness.attachments import hydrate_messages_attachments
 from em_harness.llm.base import LLMProvider, Message, StreamChunk, ToolCall, ToolDefinition
+from em_harness.llm.caching import canonicalize_tool_definitions
+from em_harness.llm.conversation import (
+    DeleteMessageResult,
+    EditMessageResult,
+    delete_message_at,
+    edit_message_at,
+    new_message_id,
+)
 from em_harness.mcp.manager import MCPServerManager
-from em_harness.modes.builtin import AGENT_MODE, BASE_MODE, CUSTOMIZATION_MODE
+from em_harness.modes.builtin import (
+    AGENT_MODE,
+    BASE_MODE,
+    CUSTOMIZATION_MODE,
+    DOCUMENTS_MODE,
+    EXPLORER_MODE,
+    MANAGER_MODE,
+)
 from em_harness.modes.models import (
     MCPServerConfig,
     ModeBundle,
@@ -31,15 +47,23 @@ from em_harness.modes.skill_loader import (
     resolve_skill_input,
     should_auto_activate_skill,
 )
-from em_harness.security.approval import ApprovalPolicy, ToolSafetyInfo, requires_user_approval
+from em_harness.security.approval import (
+    SAFE_FILESYSTEM_TOOLS,
+    ApprovalPolicy,
+    ToolSafetyInfo,
+    requires_user_approval,
+)
 from em_harness.security.policy import IMMUTABLE_MODES, VALID_MODE_NAME_RE, SecurityPolicy
 from em_harness.security.sanitizer import sanitize_terminal_text
 from em_harness.security.secrets import SecretVault
 from em_harness.security.staging import StagingBuffer
 from em_harness.tools.fetch import FETCH_TOOL_DEFINITION, run_fetch_tool
+from em_harness.tools.documents import DocumentToolkit
 from em_harness.tools.filesystem import FilesystemToolkit
 from em_harness.tools.markitdown_tool import MARKITDOWN_TOOL_DEFINITION, run_markitdown_tool
 from em_harness.tools.shell import SHELL_TOOL_DEFINITION, run_shell_tool
+from em_harness.tools.subagent import SPAWN_SUBAGENT_TOOL_DEFINITION, run_spawn_subagent_tool
+from em_harness.tools.team import TEAM_TOOL_DEFINITIONS, TEAM_TOOL_NAMES, run_team_tool
 from em_harness.versioning.git_store import DulwichConfigStore
 
 MAX_AGENT_TOOL_ROUNDS = 24
@@ -48,8 +72,18 @@ _VALID_RESOURCE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _BUILTIN_MODE_MAP: dict[str, ModeBundle] = {
     "base": BASE_MODE,
     "agent": AGENT_MODE,
+    "documents": DOCUMENTS_MODE,
+    "explorer": EXPLORER_MODE,
+    "manager": MANAGER_MODE,
     "customization": CUSTOMIZATION_MODE,
 }
+_DOCUMENTS_FS_HELPER_TOOLS: tuple[str, ...] = (
+    "list_directory",
+    "search_files",
+    "get_file_info",
+    "read_text_file",
+    "write_file",
+)
 
 
 @dataclass(slots=True)
@@ -75,11 +109,13 @@ class ModeManager:
         vault: SecretVault,
         git_store: DulwichConfigStore,
         mcp_manager: MCPServerManager | None = None,
+        nesting_depth: int = 0,
     ) -> None:
         self.harness_home = harness_home.resolve()
         self.workspace = workspace.resolve()
         self.vault = vault
         self.git_store = git_store
+        self.nesting_depth = max(0, int(nesting_depth))
         self.policy = SecurityPolicy(self.harness_home, vault_dir=self.vault.vault_dir)
         self.staging = StagingBuffer(self.policy)
         self.mcp_manager = mcp_manager or MCPServerManager(workspace=self.workspace, vault=self.vault)
@@ -88,7 +124,24 @@ class ModeManager:
         self.context_wipe_count: int = 0
         self._sandbox_runner: Any | None = None
         self._fs_toolkit: FilesystemToolkit | None = None
+        self._doc_toolkit: DocumentToolkit | None = None
+        self._oci_store: Any | None = None
+        self._rootfs_runner: Any | None = None
+        self._workspace_image: str | None = None
+        self._cta_distiller: Any | None = None
+        self._eval_gate: Any | None = None
+        self._team_orchestrator: Any | None = None
+        self._team_status_callback: Callable[[Any], None] | None = None
+        self._shared_workspace_locks: Any | None = None
+        self._team_agent_id: str | None = None
+        self._workspace_session_id: str = "default"
+        self._mode_lifecycle_lock: asyncio.Lock | None = None
         self.active_mode: ModeBundle = self.load_mode("base")
+
+    def _get_mode_lifecycle_lock(self) -> asyncio.Lock:
+        if self._mode_lifecycle_lock is None:
+            self._mode_lifecycle_lock = asyncio.Lock()
+        return self._mode_lifecycle_lock
 
     @property
     def _overrides_path(self) -> Path:
@@ -190,6 +243,49 @@ class ModeManager:
                 ),
                 input_schema={"type": "object", "properties": {}},
             ),
+            ToolDefinition(
+                name="get_cta_digest",
+                description=(
+                    "Stream sessions/*.jsonl line-by-line to produce a bounded (<=32 KiB) "
+                    "anonymized Contrastive Trajectory Analysis digest pairing recurring tool failures "
+                    "with successful turns (preserves hard context isolation)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "max_sessions": {"type": "integer", "minimum": 1, "maximum": 100},
+                        "mode_filter": {"type": "string"},
+                    },
+                },
+            ),
+            ToolDefinition(
+                name="find_dead_mode_assets",
+                description=(
+                    "Identify unused custom skills and custom tools in a user mode based on "
+                    "streamed session usage counts for RRSI structural pruning."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode_name": {"type": "string"},
+                        "min_uses": {"type": "integer", "minimum": 1, "default": 1},
+                    },
+                    "required": ["mode_name"],
+                },
+            ),
+            ToolDefinition(
+                name="run_mode_eval",
+                description=(
+                    "Run deterministic ModularRSI Validation Gate checks on a mode inside the active workspace."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode_name": {"type": "string"},
+                    },
+                    "required": ["mode_name"],
+                },
+            ),
         ]
 
     def _all_builtin_tool_definitions(self) -> dict[str, ToolDefinition]:
@@ -197,14 +293,364 @@ class ModeManager:
             MARKITDOWN_TOOL_DEFINITION.name: MARKITDOWN_TOOL_DEFINITION,
             FETCH_TOOL_DEFINITION.name: FETCH_TOOL_DEFINITION,
             SHELL_TOOL_DEFINITION.name: SHELL_TOOL_DEFINITION,
+            SPAWN_SUBAGENT_TOOL_DEFINITION.name: SPAWN_SUBAGENT_TOOL_DEFINITION,
         }
         for td in self._get_fs_toolkit().get_tool_definitions():
             defs[td.name] = td
+        for td in self._get_doc_toolkit().get_tool_definitions():
+            defs[td.name] = td
         return defs
+
+    def get_oci_store(self) -> Any:
+        if self._oci_store is None:
+            from em_harness.sandbox.oci_store import OCIImageStore
+
+            self._oci_store = OCIImageStore(self.harness_home)
+        return self._oci_store
+
+    def get_active_rootfs_runner(self) -> Any | None:
+        return self._rootfs_runner
+
+    def set_team_status_callback(self, callback: Callable[[Any], None] | None) -> None:
+        """Register a live status callback automatically applied to the lazy team orchestrator."""
+        self._team_status_callback = callback
+        if self._team_orchestrator is not None:
+            self._team_orchestrator.set_status_callback(callback)
+
+    def get_team_orchestrator(self) -> Any:
+        """Lazily create the Boss/Manager multi-agent orchestrator bound to this workspace."""
+        if self._team_orchestrator is None:
+            from em_harness.runtime.team_manager import WorkspaceAgentOrchestrator
+
+            self._team_orchestrator = WorkspaceAgentOrchestrator(self)
+            if self._team_status_callback is not None:
+                self._team_orchestrator.set_status_callback(self._team_status_callback)
+        return self._team_orchestrator
+
+    def effective_workspace(self) -> Path:
+        """Return active isolated virtual workspace `/workspace` path, or host workspace."""
+        if self._rootfs_runner is not None and getattr(self._rootfs_runner, "mount_mode", "isolated") == "isolated":
+            return self._rootfs_runner.resolve_workspace_path(".")
+        return self.workspace
+
+    def has_virtual_workspace(self) -> bool:
+        return self._rootfs_runner is not None and bool(self._workspace_image)
+
+    def set_workspace_image(
+        self,
+        image_ref: str | None,
+        *,
+        mount_mode: str = "isolated",
+        idle_timeout_seconds: float = 30.0,
+        allow_network: bool = False,
+        session_id: str | None = None,
+        seed_host_workspace: bool = True,
+        reuse_existing_upperdir: bool = True,
+    ) -> Any | None:
+        """Select a daemonless OCI workspace image (or None to return to host directory)."""
+        if self._rootfs_runner is not None:
+            self._rootfs_runner.close(delete_upperdir=False)
+            self._rootfs_runner = None
+        # Drop cached toolkits so they re-bind lazily to the newly active workspace & free memory
+        self._fs_toolkit = None
+        self._doc_toolkit = None
+        if not image_ref or image_ref.strip().lower() in {"host", "none"}:
+            self._workspace_image = None
+            self._workspace_session_id = "default"
+            return None
+
+        cleaned_ref = image_ref.strip()
+        store = self.get_oci_store()
+        meta = store.get_image(cleaned_ref)
+        if meta is None and cleaned_ref.startswith("ubuntu"):
+            meta = store.ensure_default_ubuntu(allow_network=allow_network)
+        if meta is None:
+            raise FileNotFoundError(
+                f"OCI workspace image {cleaned_ref!r} not found. Import a .tar or pull it first."
+            )
+        from em_harness.sandbox.rootfs_runner import RootfsRunner
+
+        ws_sid = (session_id or self._workspace_session_id or "default").strip() or "default"
+        self._workspace_session_id = ws_sid
+        self._workspace_image = meta.full_ref
+        self._rootfs_runner = RootfsRunner(
+            image_store=store,
+            image_ref=meta.full_ref,
+            vault=self.vault,
+            host_workspace=self.workspace if seed_host_workspace else None,
+            mount_mode="bind" if mount_mode == "bind" else "isolated",
+            idle_timeout_seconds=idle_timeout_seconds,
+            session_id=ws_sid,
+            seed_host_workspace=seed_host_workspace,
+            reuse_existing_upperdir=reuse_existing_upperdir,
+        )
+        return self._rootfs_runner
+
+    def create_empty_ubuntu_workspace(
+        self,
+        *,
+        session_id: str | None = None,
+        image_ref: str = "ubuntu:24.04",
+        idle_timeout_seconds: float = 30.0,
+        allow_network: bool = False,
+    ) -> tuple[Any, Path]:
+        """Create and activate a brand-new, empty Ubuntu Docker/OCI virtual workspace (standalone)."""
+        import secrets as _secrets
+
+        ws_sid = (session_id or f"ubuntu-{_secrets.token_hex(3)}").strip()
+        store = self.get_oci_store()
+        meta, upperdir = store.create_empty_ubuntu_workspace(
+            session_id=ws_sid,
+            image_ref=image_ref,
+            allow_network=allow_network,
+        )
+        runner = self.set_workspace_image(
+            meta.full_ref,
+            mount_mode="isolated",
+            idle_timeout_seconds=idle_timeout_seconds,
+            allow_network=False,
+            session_id=ws_sid,
+            seed_host_workspace=False,
+            reuse_existing_upperdir=True,
+        )
+        return runner, upperdir
+
+    def attach_virtual_workspace(
+        self,
+        image_ref: str,
+        *,
+        workspace_id: str,
+        mount_mode: str = "isolated",
+        idle_timeout_seconds: float = 30.0,
+        allow_network: bool = False,
+    ) -> Any:
+        """Attach an existing virtual workspace (e.g. from another chat) by image_ref & workspace_id."""
+        ws_id = workspace_id.strip()
+        if not ws_id:
+            raise ValueError("workspace_id cannot be empty when attaching an existing virtual workspace.")
+        return self.set_workspace_image(
+            image_ref,
+            mount_mode=mount_mode,
+            idle_timeout_seconds=idle_timeout_seconds,
+            allow_network=allow_network,
+            session_id=ws_id,
+            seed_host_workspace=False,
+            reuse_existing_upperdir=True,
+        )
+
+    def clone_virtual_workspace(
+        self,
+        image_ref: str,
+        *,
+        source_workspace_id: str,
+        target_workspace_id: str,
+        mount_mode: str = "isolated",
+        idle_timeout_seconds: float = 30.0,
+    ) -> tuple[Any, Path]:
+        """Clone an existing virtual workspace upperdir into a fresh independent workspace_id."""
+        src_id = source_workspace_id.strip()
+        dst_id = target_workspace_id.strip()
+        if not src_id or not dst_id:
+            raise ValueError("Both source_workspace_id and target_workspace_id are required.")
+        store = self.get_oci_store()
+        meta = store.get_image(image_ref)
+        resolved_ref = meta.full_ref if meta is not None else image_ref.strip()
+        cloned_upper = store.clone_workspace_upperdir(
+            resolved_ref,
+            source_session_id=src_id,
+            target_session_id=dst_id,
+            overwrite=True,
+        )
+        runner = self.set_workspace_image(
+            resolved_ref,
+            mount_mode=mount_mode,
+            idle_timeout_seconds=idle_timeout_seconds,
+            allow_network=False,
+            session_id=dst_id,
+            seed_host_workspace=False,
+            reuse_existing_upperdir=True,
+        )
+        return runner, cloned_upper
+
+    def import_workspace_image(
+        self,
+        tar_path: Path,
+        *,
+        image_name: str | None = None,
+        activate: bool = True,
+        session_id: str | None = None,
+        idle_timeout_seconds: float = 30.0,
+        seed_host_workspace: bool = False,
+    ) -> tuple[Any, Any | None]:
+        """Import a user's Docker/OCI .tar/.tar.gz image and optionally activate a virtual workspace."""
+        import secrets as _secrets
+
+        store = self.get_oci_store()
+        meta = store.import_tar(tar_path, image_name=image_name or None)
+        runner = None
+        if activate:
+            ws_sid = (session_id or f"img-{_secrets.token_hex(3)}").strip()
+            runner = self.set_workspace_image(
+                meta.full_ref,
+                mount_mode="isolated",
+                idle_timeout_seconds=idle_timeout_seconds,
+                allow_network=False,
+                session_id=ws_sid,
+                seed_host_workspace=seed_host_workspace,
+                reuse_existing_upperdir=False,
+            )
+        return meta, runner
+
+    def export_virtual_workspace(
+        self,
+        output_tar: Path,
+        *,
+        image_ref: str | None = None,
+        session_id: str | None = None,
+        new_tag: str | None = None,
+    ) -> Any:
+        """Export the active or specified chat's virtual workspace to a docker-load .tar archive."""
+        if image_ref is None and session_id is None:
+            if self._rootfs_runner is None:
+                raise RuntimeError(
+                    "Active chat does not use a virtual workspace. Create or attach one first."
+                )
+            return self._rootfs_runner.snapshot_export(output_tar, new_tag=new_tag)
+
+        store = self.get_oci_store()
+        ref = image_ref or self._workspace_image
+        if not ref:
+            raise RuntimeError("No virtual workspace image specified for export.")
+        upper_path = store.workspace_upperdir_path(ref, session_id=session_id or "default")
+        return store.export_docker_tar(
+            ref,
+            output_tar,
+            upperdir=upper_path if upper_path.is_dir() else None,
+            new_tag=new_tag,
+        )
+
+    def create_named_virtual_workspace(
+        self,
+        *,
+        workspace_id: str,
+        image_ref: str = "ubuntu:24.04",
+        activate: bool = True,
+        mount_mode: str = "isolated",
+        idle_timeout_seconds: float = 30.0,
+        allow_network: bool = False,
+    ) -> tuple[Any | None, Path]:
+        """Create a named virtual workspace from an image (default ubuntu:24.04) and optionally activate it."""
+        import secrets as _secrets
+
+        clean_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", workspace_id.strip()).strip("_")[:48]
+        if not clean_id:
+            clean_id = f"ws-{_secrets.token_hex(3)}"
+        store = self.get_oci_store()
+        target_img = image_ref.strip() or "ubuntu:24.04"
+        meta = store.get_image(target_img)
+        if meta is None:
+            meta, upperdir = store.create_empty_ubuntu_workspace(
+                session_id=clean_id,
+                image_ref=target_img,
+                allow_network=allow_network,
+            )
+        else:
+            upperdir = store.create_workspace_upperdir(
+                meta.full_ref,
+                session_id=clean_id,
+                reuse_existing=False,
+            )
+            ws_rel = (meta.workdir or "/workspace").lstrip("/") or "workspace"
+            (upperdir / ws_rel).mkdir(parents=True, exist_ok=True)
+        runner = None
+        if activate:
+            runner = self.set_workspace_image(
+                meta.full_ref,
+                mount_mode=mount_mode,
+                idle_timeout_seconds=idle_timeout_seconds,
+                allow_network=False,
+                session_id=clean_id,
+                seed_host_workspace=False,
+                reuse_existing_upperdir=True,
+            )
+        return runner, upperdir
+
+    def rename_virtual_workspace(
+        self,
+        image_ref: str,
+        *,
+        old_workspace_id: str,
+        new_workspace_id: str,
+        mount_mode: str = "isolated",
+        idle_timeout_seconds: float = 30.0,
+    ) -> Path:
+        """Rename a persisted virtual workspace and rebind runner if it is currently active."""
+        store = self.get_oci_store()
+        was_active = (
+            self.has_virtual_workspace()
+            and (self._workspace_image or "") == image_ref.strip()
+            and (self._workspace_session_id or "") == old_workspace_id.strip()
+        )
+        if was_active and self._rootfs_runner is not None:
+            self._rootfs_runner.close(delete_upperdir=False)
+            self._rootfs_runner = None
+        new_upper = store.rename_workspace_upperdir(
+            image_ref,
+            old_session_id=old_workspace_id,
+            new_session_id=new_workspace_id,
+        )
+        clean_new = re.sub(r"[^a-zA-Z0-9_-]+", "_", new_workspace_id.strip()).strip("_")[:48]
+        if was_active:
+            self.set_workspace_image(
+                image_ref,
+                mount_mode=mount_mode,
+                idle_timeout_seconds=idle_timeout_seconds,
+                allow_network=False,
+                session_id=clean_new,
+                seed_host_workspace=False,
+                reuse_existing_upperdir=True,
+            )
+        return new_upper
+
+    def delete_virtual_workspace(
+        self,
+        image_ref: str,
+        *,
+        workspace_id: str,
+    ) -> bool:
+        """Delete a virtual workspace from disk (detaching back to host if currently active)."""
+        store = self.get_oci_store()
+        clean_img = image_ref.strip()
+        clean_ws = workspace_id.strip()
+        is_active = (
+            self.has_virtual_workspace()
+            and (self._workspace_image or "") == clean_img
+            and (self._workspace_session_id or "") == clean_ws
+        )
+        if is_active:
+            self.set_workspace_image(None)
+        upper = store.workspace_upperdir_path(clean_img, session_id=clean_ws)
+        return store.delete_workspace_upperdir(upper)
+
+    def get_cta_distiller(self) -> Any:
+        if self._cta_distiller is None:
+            from em_harness.history.trajectory import ContrastiveTrajectoryDistiller
+
+            self._cta_distiller = ContrastiveTrajectoryDistiller(
+                self.harness_home, vault=self.vault
+            )
+        return self._cta_distiller
+
+    def get_eval_gate(self) -> Any:
+        if self._eval_gate is None:
+            from em_harness.runtime.eval_gate import EvalGate
+
+            self._eval_gate = EvalGate(harness_home=self.harness_home, workspace=self.workspace)
+        return self._eval_gate
 
     def _active_uses_fs_toolkit(self, bundle: ModeBundle | None = None) -> bool:
         target = bundle or self.active_mode
-        if target.metadata.name == "agent":
+        if target.metadata.name in ("agent", "documents", "explorer", "manager"):
             return True
         if not target.metadata.enabled_builtin_tools:
             return False
@@ -220,27 +666,123 @@ class ModeManager:
             if name not in disabled
         }
 
+    def _active_uses_doc_toolkit(self, bundle: ModeBundle | None = None) -> bool:
+        target = bundle or self.active_mode
+        if target.metadata.name == "documents":
+            return True
+        if not target.metadata.enabled_builtin_tools:
+            return False
+        doc_names = self._get_doc_toolkit().tool_names
+        disabled = set(target.metadata.disabled_tools)
+        return any((t in doc_names and t not in disabled) for t in target.metadata.enabled_builtin_tools)
+
     def set_workspace(self, new_workspace: Path) -> None:
-        """Update canonical workspace and unload stale sandbox runner."""
+        """Update canonical workspace and unload stale sandbox/OCI/eval runners."""
         self.workspace = new_workspace.resolve()
         self.mcp_manager.workspace = self.workspace
         self._sandbox_runner = None
+        self._eval_gate = None
+        if self._rootfs_runner is not None:
+            active_img = self._workspace_image
+            mount_mode = getattr(self._rootfs_runner, "mount_mode", "isolated")
+            idle_timeout = getattr(self._rootfs_runner, "idle_timeout_seconds", 30.0)
+            allow_net = getattr(self._rootfs_runner, "allow_network", False)
+            try:
+                self._rootfs_runner.close(delete_upperdir=True)
+            except Exception:
+                pass
+            self._rootfs_runner = None
+            if active_img:
+                try:
+                    self.set_workspace_image(
+                        active_img,
+                        mount_mode=mount_mode,
+                        idle_timeout_seconds=idle_timeout,
+                        allow_network=allow_net,
+                    )
+                except Exception:
+                    self._rootfs_runner = None
         if self._fs_toolkit is not None:
             self._fs_toolkit.set_workspace(self.workspace)
+        if self._doc_toolkit is not None:
+            self._doc_toolkit.set_workspace(self.workspace)
 
     def _get_fs_toolkit(self) -> FilesystemToolkit:
+        target_ws = self.effective_workspace()
         if self._fs_toolkit is None:
             self._fs_toolkit = FilesystemToolkit(
-                workspace=self.workspace,
+                workspace=target_ws,
                 policy=self.policy,
                 vault=self.vault,
             )
+        elif self._fs_toolkit.workspace != target_ws:
+            self._fs_toolkit.set_workspace(target_ws)
         return self._fs_toolkit
+
+    def _get_doc_toolkit(self) -> DocumentToolkit:
+        target_ws = self.effective_workspace()
+        if self._doc_toolkit is None:
+            self._doc_toolkit = DocumentToolkit(
+                workspace=target_ws,
+                policy=self.policy,
+                vault=self.vault,
+            )
+        elif self._doc_toolkit.workspace != target_ws:
+            self._doc_toolkit.set_workspace(target_ws)
+        return self._doc_toolkit
+
+    def get_document_tool_names(self) -> list[str]:
+        """Return all built-in Document, Presentation, Spreadsheet, PDF & OCR tool names."""
+        return [td.name for td in self._get_doc_toolkit().get_tool_definitions()]
+
+    def is_default_builtin_tool_for_mode(self, mode_name: str, tool_name: str) -> bool:
+        """Return True when *tool_name* is enabled by default for *mode_name* (controlled via disabled_tools)."""
+        name = mode_name.strip().lower()
+        if name == "agent":
+            return tool_name in {"markitdown", "fetch", "shell"} or tool_name in self._get_fs_toolkit().tool_names
+        if name == "documents":
+            return (
+                tool_name in self._get_doc_toolkit().tool_names
+                or tool_name == "markitdown"
+                or tool_name in _DOCUMENTS_FS_HELPER_TOOLS
+            )
+        if name == "manager":
+            return tool_name in TEAM_TOOL_NAMES or tool_name in SAFE_FILESYSTEM_TOOLS
+        if name == "customization":
+            return tool_name in {td.name for td in self._customization_tool_definitions()}
+        return False
+
+    def delete_conversation_message(self, index: int) -> DeleteMessageResult:
+        """Delete an individual message (and dependent tool entries) from active history."""
+        res = delete_message_at(self.conversation, index)
+        self.conversation = res.messages
+        return res
+
+    def edit_conversation_message(
+        self,
+        index: int,
+        new_text: str,
+        *,
+        selection_start: int | None = None,
+        selection_end: int | None = None,
+        truncate_downstream: bool = True,
+    ) -> EditMessageResult:
+        """Edit a message or a selected span, handling downstream consistency cleanly."""
+        res = edit_message_at(
+            self.conversation,
+            index,
+            new_text,
+            selection_start=selection_start,
+            selection_end=selection_end,
+            truncate_downstream=truncate_downstream,
+        )
+        self.conversation = res.messages
+        return res
 
     def list_modes(self) -> list[ModeMetadata]:
         overrides = self._load_builtin_overrides()
         modes: list[ModeMetadata] = []
-        for builtin_name in ("base", "agent", "customization"):
+        for builtin_name in ("base", "agent", "manager", "documents", "customization"):
             base_meta = _BUILTIN_MODE_MAP[builtin_name].metadata.model_copy(deep=True)
             ov = overrides.get(builtin_name)
             if ov is not None:
@@ -447,6 +989,42 @@ class ModeManager:
             for td in self._get_fs_toolkit().get_tool_definitions():
                 tool_items.append((td.name, "built-in fs", td.name not in disabled_tools))
                 seen_tools.add(td.name)
+            # Optional built-in document/presentation/spreadsheet/PDF/OCR tools toggleable on agent mode
+            for td in self._get_doc_toolkit().get_tool_definitions():
+                if td.name not in seen_tools:
+                    is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
+                    tool_items.append((td.name, "built-in doc", is_on))
+                    seen_tools.add(td.name)
+        elif name == "documents":
+            for td in self._get_doc_toolkit().get_tool_definitions():
+                tool_items.append((td.name, "built-in doc", td.name not in disabled_tools))
+                seen_tools.add(td.name)
+            tool_items.append(("markitdown", "built-in", "markitdown" not in disabled_tools))
+            seen_tools.add("markitdown")
+            fs_defs = {td.name: td for td in self._get_fs_toolkit().get_tool_definitions()}
+            for tname in _DOCUMENTS_FS_HELPER_TOOLS:
+                if tname in fs_defs and tname not in seen_tools:
+                    tool_items.append((tname, "built-in fs", tname not in disabled_tools))
+                    seen_tools.add(tname)
+            # Optional built-in tools (fetch, shell, extra fs) toggleable on documents mode
+            for tname in ("fetch", "shell"):
+                if tname not in seen_tools:
+                    is_on = (tname in enabled_builtins) and (tname not in disabled_tools)
+                    tool_items.append((tname, "built-in", is_on))
+                    seen_tools.add(tname)
+            for td in self._get_fs_toolkit().get_tool_definitions():
+                if td.name not in seen_tools:
+                    is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
+                    tool_items.append((td.name, "built-in fs", is_on))
+                    seen_tools.add(td.name)
+        elif name == "manager":
+            for td in TEAM_TOOL_DEFINITIONS:
+                tool_items.append((td.name, "built-in team", td.name not in disabled_tools))
+                seen_tools.add(td.name)
+            for td in self._get_fs_toolkit().get_tool_definitions():
+                if td.name in SAFE_FILESYSTEM_TOOLS and td.name not in seen_tools:
+                    tool_items.append((td.name, "built-in fs", td.name not in disabled_tools))
+                    seen_tools.add(td.name)
         elif name == "customization":
             for td in self._customization_tool_definitions():
                 tool_items.append((td.name, "meta-builder", td.name not in disabled_tools))
@@ -456,7 +1034,7 @@ class ModeManager:
             for tname in sorted(bundle.tools.keys()):
                 tool_items.append((tname, "custom tool", tname not in disabled_tools))
                 seen_tools.add(tname)
-            # Optional built-in tools (markitdown, fetch, shell, filesystem) toggleable without MCP!
+            # Optional built-in tools (markitdown, fetch, shell, filesystem, documents) toggleable without MCP!
             for tname in ("markitdown", "fetch", "shell"):
                 if tname not in seen_tools:
                     is_on = (tname in enabled_builtins) and (tname not in disabled_tools)
@@ -466,6 +1044,11 @@ class ModeManager:
                 if td.name not in seen_tools:
                     is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
                     tool_items.append((td.name, "built-in fs", is_on))
+                    seen_tools.add(td.name)
+            for td in self._get_doc_toolkit().get_tool_definitions():
+                if td.name not in seen_tools:
+                    is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
+                    tool_items.append((td.name, "built-in doc", is_on))
                     seen_tools.add(td.name)
 
         # Active MCP server tools (when inspecting the currently active mode)
@@ -533,10 +1116,15 @@ class ModeManager:
             or f"You are EM Harness running in custom mode '{safe_name}'."
         )
         builtins = sorted(set(enabled_builtin_tools or []))
-        caps = list(allowed_capabilities) if allowed_capabilities is not None else [
-            "fs:read_workspace",
-            "fs:list_workspace",
-        ]
+        if allowed_capabilities is not None:
+            caps = list(allowed_capabilities)
+        else:
+            caps = [
+                "fs:read_workspace",
+                "fs:list_workspace",
+            ]
+            if any(t in self._get_doc_toolkit().tool_names for t in builtins):
+                caps.extend(["doc:inspect", "doc:author"])
 
         mode_dir.mkdir(parents=True, exist_ok=False)
         metadata = ModeMetadata(
@@ -869,27 +1457,30 @@ class ModeManager:
 
     async def reload_active_mode(self) -> ModeBundle:
         """Reload the currently active mode and sync running MCP servers to enabled toggles."""
-        current_name = self.active_mode.metadata.name
-        try:
-            reloaded = self.load_mode(current_name)
-        except FileNotFoundError:
-            reloaded = self.load_mode("base")
-        await self.mcp_manager.shutdown_all()
-        self.active_mode = reloaded
-        if not reloaded.tools:
-            self._sandbox_runner = None
-        if not self._active_uses_fs_toolkit(reloaded):
-            self._fs_toolkit = None
-        enabled_mcps = (
-            {} if reloaded.metadata.name == "customization" else self._enabled_mcp_servers(reloaded)
-        )
-        if enabled_mcps:
-            await self.mcp_manager.start_servers(enabled_mcps)
-        gc.collect()
-        return reloaded
+        async with self._get_mode_lifecycle_lock():
+            current_name = self.active_mode.metadata.name
+            try:
+                reloaded = self.load_mode(current_name)
+            except FileNotFoundError:
+                reloaded = self.load_mode("base")
+            await self.mcp_manager.shutdown_all()
+            self.active_mode = reloaded
+            if not reloaded.tools:
+                self._sandbox_runner = None
+            if not self._active_uses_fs_toolkit(reloaded):
+                self._fs_toolkit = None
+            if not self._active_uses_doc_toolkit(reloaded):
+                self._doc_toolkit = None
+            enabled_mcps = (
+                {} if reloaded.metadata.name == "customization" else self._enabled_mcp_servers(reloaded)
+            )
+            if enabled_mcps:
+                await self.mcp_manager.start_servers(enabled_mcps)
+            gc.collect()
+            return reloaded
 
-    def unload_idle_resources(self) -> list[str]:
-        """Release lazy runtime objects not needed by the currently active mode."""
+    def unload_idle_resources(self, *, force_idle_shutdown: bool = False) -> list[str]:
+        """Release lazy runtime objects, caches, and idle OCI runtimes not needed right now."""
         unloaded: list[str] = []
         if self._sandbox_runner is not None and not self.active_mode.tools:
             self._sandbox_runner = None
@@ -897,9 +1488,34 @@ class ModeManager:
         if self._fs_toolkit is not None and not self._active_uses_fs_toolkit():
             self._fs_toolkit = None
             unloaded.append("agent_filesystem_toolkit")
-        if self.active_mode.metadata.name != "customization" and not self.staging.build_review().is_empty:
-            self.staging.clear()
-            unloaded.append("stale_staging_buffer")
+        if self._doc_toolkit is not None and not self._active_uses_doc_toolkit():
+            self._doc_toolkit = None
+            unloaded.append("documents_toolkit")
+        if self._rootfs_runner is not None:
+            if force_idle_shutdown:
+                if self._rootfs_runner.close(delete_upperdir=False):
+                    unloaded.append("oci_rootfs_runner")
+            elif self._rootfs_runner.shutdown_if_idle():
+                unloaded.append("oci_rootfs_runner")
+        if self._oci_store is not None and self._oci_store.clear_caches():
+            unloaded.append("oci_image_cache")
+        if self._team_orchestrator is not None:
+            if self._team_orchestrator.unload_idle():
+                unloaded.append("team_orchestrator_idle")
+            if force_idle_shutdown and self._team_orchestrator.active_count == 0 and self._team_orchestrator.total_count == 0:
+                self._team_orchestrator = None
+                unloaded.append("team_orchestrator")
+        if self.active_mode.metadata.name != "customization":
+            if self._cta_distiller is not None:
+                self._cta_distiller.clear_caches()
+                self._cta_distiller = None
+                unloaded.append("cta_trajectory_distiller")
+            if self._eval_gate is not None:
+                self._eval_gate = None
+                unloaded.append("rsi_eval_gate")
+            if not self.staging.build_review().is_empty:
+                self.staging.clear()
+                unloaded.append("stale_staging_buffer")
         return unloaded
 
     async def switch_mode(self, target_mode_name: str, *, user_approved: bool) -> ModeBundle:
@@ -913,35 +1529,39 @@ class ModeManager:
         if not user_approved:
             raise PermissionError("Mode switch requires explicit user approval in the confirmation modal.")
 
-        next_bundle = self.load_mode(target_mode_name)
+        async with self._get_mode_lifecycle_lock():
+            next_bundle = self.load_mode(target_mode_name)
 
-        # Cleanly shut down outgoing mode's MCP servers
-        await self.mcp_manager.shutdown_all()
+            # Cleanly shut down outgoing mode's MCP servers
+            await self.mcp_manager.shutdown_all()
 
-        # Mandatory Security Rule #1: Hard Context Isolation on entering customization mode
-        if next_bundle.metadata.name == "customization":
-            self.conversation.clear()
-            self.staging.clear()
-            self.context_wipe_count += 1
-        elif self.active_mode.metadata.name == "customization":
-            self.staging.clear()
+            # Mandatory Security Rule #1: Hard Context Isolation on entering customization mode
+            if next_bundle.metadata.name == "customization":
+                self.conversation.clear()
+                self.staging.clear()
+                self.context_wipe_count += 1
+            elif self.active_mode.metadata.name == "customization":
+                self.staging.clear()
 
-        # Swap active bundle so outgoing skills/prompts/tools are eligible for GC immediately
-        self.active_mode = next_bundle
-        if not next_bundle.tools:
-            self._sandbox_runner = None
-        if not self._active_uses_fs_toolkit(next_bundle):
-            self._fs_toolkit = None
+            # Swap active bundle so outgoing skills/prompts/tools are eligible for GC immediately
+            self.active_mode = next_bundle
+            if not next_bundle.tools:
+                self._sandbox_runner = None
+            if not self._active_uses_fs_toolkit(next_bundle):
+                self._fs_toolkit = None
+            if not self._active_uses_doc_toolkit(next_bundle):
+                self._doc_toolkit = None
+            self.unload_idle_resources(force_idle_shutdown=True)
 
-        # Start only enabled MCP servers for the incoming mode
-        enabled_mcps = (
-            {} if next_bundle.metadata.name == "customization" else self._enabled_mcp_servers(next_bundle)
-        )
-        if enabled_mcps:
-            await self.mcp_manager.start_servers(enabled_mcps)
+            # Start only enabled MCP servers for the incoming mode
+            enabled_mcps = (
+                {} if next_bundle.metadata.name == "customization" else self._enabled_mcp_servers(next_bundle)
+            )
+            if enabled_mcps:
+                await self.mcp_manager.start_servers(enabled_mcps)
 
-        gc.collect()
-        return next_bundle
+            gc.collect()
+            return next_bundle
 
     def _enabled_skill_specs(self) -> list[tuple[str, Any]]:
         disabled_skills = set(self.active_mode.metadata.disabled_skills)
@@ -1078,7 +1698,7 @@ class ModeManager:
         if active_name == "customization":
             for td in self._customization_tool_definitions():
                 _append_if_enabled(td)
-            return tools
+            return canonicalize_tool_definitions(tools)
 
         if active_name == "agent":
             for td in self._get_fs_toolkit().get_tool_definitions():
@@ -1086,6 +1706,41 @@ class ModeManager:
             _append_if_enabled(SHELL_TOOL_DEFINITION)
             _append_if_enabled(FETCH_TOOL_DEFINITION)
             _append_if_enabled(MARKITDOWN_TOOL_DEFINITION)
+            if self.nesting_depth < self.active_mode.metadata.max_nesting_depth:
+                _append_if_enabled(SPAWN_SUBAGENT_TOOL_DEFINITION)
+            if enabled_builtins:
+                builtin_defs = self._all_builtin_tool_definitions()
+                for tname in sorted(enabled_builtins):
+                    if tname in builtin_defs:
+                        _append_if_enabled(builtin_defs[tname])
+        elif active_name == "explorer":
+            for td in self._get_fs_toolkit().get_tool_definitions():
+                if td.name in SAFE_FILESYSTEM_TOOLS:
+                    _append_if_enabled(td)
+        elif active_name == "manager":
+            for td in TEAM_TOOL_DEFINITIONS:
+                _append_if_enabled(td)
+            for td in self._get_fs_toolkit().get_tool_definitions():
+                if td.name in SAFE_FILESYSTEM_TOOLS:
+                    _append_if_enabled(td)
+            if enabled_builtins:
+                builtin_defs = self._all_builtin_tool_definitions()
+                for tname in sorted(enabled_builtins):
+                    if tname in builtin_defs:
+                        _append_if_enabled(builtin_defs[tname])
+        elif active_name == "documents":
+            for td in self._get_doc_toolkit().get_tool_definitions():
+                _append_if_enabled(td)
+            _append_if_enabled(MARKITDOWN_TOOL_DEFINITION)
+            fs_defs = {td.name: td for td in self._get_fs_toolkit().get_tool_definitions()}
+            for tname in _DOCUMENTS_FS_HELPER_TOOLS:
+                if tname in fs_defs:
+                    _append_if_enabled(fs_defs[tname])
+            if enabled_builtins:
+                builtin_defs = self._all_builtin_tool_definitions()
+                for tname in sorted(enabled_builtins):
+                    if tname in builtin_defs:
+                        _append_if_enabled(builtin_defs[tname])
         else:
             # Custom mode sandboxed Python tools
             for manifest, _script in self.active_mode.tools.values():
@@ -1198,8 +1853,30 @@ class ModeManager:
     def _is_builtin_tool_allowed_in_active_mode(self, tool_name: str) -> bool:
         if tool_name in self.active_mode.metadata.disabled_tools:
             return False
-        if self.active_mode.metadata.name == "agent":
+        active_name = self.active_mode.metadata.name
+        if active_name == "explorer":
+            return tool_name in SAFE_FILESYSTEM_TOOLS
+        if active_name == "manager":
+            return (
+                tool_name in TEAM_TOOL_NAMES
+                or tool_name in SAFE_FILESYSTEM_TOOLS
+                or tool_name in self.active_mode.metadata.enabled_builtin_tools
+            )
+        if active_name == "agent":
+            if tool_name == "spawn_subagent":
+                return self.nesting_depth < self.active_mode.metadata.max_nesting_depth
+            if tool_name in self._get_doc_toolkit().tool_names:
+                return tool_name in self.active_mode.metadata.enabled_builtin_tools
             return True
+        if active_name == "documents":
+            return (
+                tool_name in self._get_doc_toolkit().tool_names
+                or tool_name == "markitdown"
+                or tool_name in _DOCUMENTS_FS_HELPER_TOOLS
+                or tool_name in self.active_mode.metadata.enabled_builtin_tools
+            )
+        if tool_name == "spawn_subagent" and self.nesting_depth >= self.active_mode.metadata.max_nesting_depth:
+            return False
         return tool_name in self.active_mode.metadata.enabled_builtin_tools
 
     def execute_tool_call(
@@ -1237,6 +1914,9 @@ class ModeManager:
         if self._is_builtin_tool_allowed_in_active_mode(name):
             if name in {"shell", "fetch", "markitdown"}:
                 raise RuntimeError(f"Tool {name!r} requires async execution via execute_tool_call_async().")
+            docs = self._get_doc_toolkit()
+            if name in docs.tool_names:
+                return docs.execute(name, args)
             fs = self._get_fs_toolkit()
             if name in fs.tool_names:
                 return fs.execute(name, args)
@@ -1246,8 +1926,8 @@ class ModeManager:
                 f"MCP tool {name!r} requires async execution via execute_tool_call_async()."
             )
 
-        if active_name == "agent":
-            raise KeyError(f"Unknown tool {name!r} in active mode 'agent'.")
+        if active_name in ("agent", "documents", "explorer"):
+            raise KeyError(f"Unknown tool {name!r} in active mode {active_name!r}.")
 
         # Customization mode meta-builder tools
         if active_name == "customization":
@@ -1296,10 +1976,51 @@ class ModeManager:
                 staged = self.staging.list_staged()
                 if not staged:
                     return {"status": "empty", "message": "No files are staged yet."}
+                critic = self.staging.run_critic()
                 return {
                     "status": "review_modal_requested",
                     "staged_count": len(staged),
+                    "critic_passed": critic.passed,
+                    "critic_warnings": critic.warnings,
                     "__ui_action__": "open_diff_review",
+                }
+
+            if name == "get_cta_digest":
+                distiller = self.get_cta_distiller()
+                max_s = int(args.get("max_sessions") or 50)
+                mfilter = str(args.get("mode_filter") or "").strip() or None
+                digest = distiller.distill(max_sessions=max_s, mode_filter=mfilter)
+                return {
+                    "sessions_scanned": digest.sessions_scanned,
+                    "lines_scanned": digest.lines_scanned,
+                    "byte_length": digest.byte_length,
+                    "digest_markdown": digest.rendered_markdown,
+                }
+
+            if name == "find_dead_mode_assets":
+                from em_harness.security.staging import find_dead_mode_assets
+
+                target_mode = self.policy.validate_target_mode_name(str(args.get("mode_name", "")))
+                min_uses = max(1, int(args.get("min_uses") or 1))
+                tool_counts, skill_counts = self.get_cta_distiller().collect_usage_counts()
+                dead = find_dead_mode_assets(
+                    self.policy.modes_dir / target_mode,
+                    tool_usage_counts=tool_counts,
+                    skill_usage_counts=skill_counts,
+                    min_uses=min_uses,
+                )
+                return {"mode_name": target_mode, "dead_assets": dead}
+
+            if name == "run_mode_eval":
+                target_mode = str(args.get("mode_name") or "").strip().lower()
+                report = self.get_eval_gate().evaluate_mode(target_mode)
+                return {
+                    "mode_name": report.mode_name,
+                    "passed": report.passed,
+                    "checks": [
+                        {"name": c.name, "passed": c.passed, "detail": c.detail}
+                        for c in report.checks
+                    ],
                 }
 
             raise PermissionError(f"Tool {name!r} is not available in customization mode.")
@@ -1336,7 +2057,7 @@ class ModeManager:
         *,
         tool_timeout_seconds: float = 5.0,
         tool_max_memory_mb: int = 64,
-        shell_timeout_seconds: float = 30.0,
+        shell_timeout_seconds: float | None = None,
         fetch_transport: Any | None = None,
     ) -> dict[str, Any]:
         """Execute any tool call asynchronously without blocking the Textual event loop."""
@@ -1359,7 +2080,7 @@ class ModeManager:
                     arguments=args,
                     vault=self.vault,
                     policy=self.policy,
-                    default_timeout=shell_timeout_seconds,
+                    rootfs_runner=self._rootfs_runner,
                 )
             if call.name == "fetch":
                 return await run_fetch_tool(
@@ -1375,15 +2096,27 @@ class ModeManager:
                     policy=self.policy,
                     transport=fetch_transport,
                 )
+            docs = self._get_doc_toolkit()
+            if call.name in docs.tool_names:
+                return await asyncio.to_thread(docs.execute, call.name, args)
             fs = self._get_fs_toolkit()
             if call.name in fs.tool_names:
+                lock_table = self._shared_workspace_locks
+                write_path = args.get("path") or args.get("destination") or args.get("source")
+                if (
+                    lock_table is not None
+                    and call.name not in SAFE_FILESYSTEM_TOOLS
+                    and isinstance(write_path, str)
+                ):
+                    async with lock_table.lock_for(write_path):
+                        return await asyncio.to_thread(fs.execute, call.name, args)
                 return await asyncio.to_thread(fs.execute, call.name, args)
 
         if active_name != "customization" and self.mcp_manager.has_tool(call.name):
             return await self.mcp_manager.call_tool(
                 call.name,
                 args,
-                timeout=max(shell_timeout_seconds, 30.0),
+                timeout=max(shell_timeout_seconds, 30.0) if shell_timeout_seconds is not None else 30.0,
             )
 
         return await asyncio.to_thread(
@@ -1399,7 +2132,7 @@ class ModeManager:
         provider: LLMProvider,
         tool_timeout_seconds: float = 5.0,
         tool_max_memory_mb: int = 64,
-        shell_timeout_seconds: float = 30.0,
+        shell_timeout_seconds: float | None = None,
         max_rounds: int = MAX_AGENT_TOOL_ROUNDS,
         stream: bool = False,
         approval_policy: ApprovalPolicy | Callable[[], ApprovalPolicy] = "auto_safe",
@@ -1413,11 +2146,16 @@ class ModeManager:
         on_tool_start: Callable[[ToolCall], None] | None = None,
         on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_message_appended: Callable[[Message], None] | None = None,
+        drain_user_messages: Callable[[], list[Message]] | None = None,
     ) -> AgentTurnResult:
         """Run a full multi-step LLM + tool-calling loop until completion, stop, or HITL pause."""
         result = AgentTurnResult(final_text="")
+        loop_policy = self.active_mode.metadata.loop_policy
+        obs_policy = self.active_mode.metadata.observation_policy
+        effective_max_rounds = min(max(1, max_rounds), max(1, loop_policy.max_rounds))
+        consecutive_tool_errors = 0
 
-        for round_idx in range(max(1, max_rounds)):
+        for round_idx in range(effective_max_rounds):
             if on_round_start:
                 on_round_start(round_idx)
 
@@ -1507,6 +2245,7 @@ class ModeManager:
                     thinking=clean_thinking,
                     tool_calls=list(response.tool_calls),
                     stats=round_stats,
+                    id=new_message_id(),
                 )
                 self.conversation.append(assistant_msg)
                 if on_message_appended:
@@ -1516,6 +2255,14 @@ class ModeManager:
                 result.final_text = clean_content
 
             if not response.tool_calls:
+                if drain_user_messages is not None:
+                    queued = drain_user_messages()
+                    if queued:
+                        for q_msg in queued:
+                            self.conversation.append(q_msg)
+                            if on_message_appended:
+                                on_message_appended(q_msg)
+                        continue
                 break
 
             pause_for_hitl = False
@@ -1548,6 +2295,7 @@ class ModeManager:
                                     ),
                                     tool_call_id=remaining_call.id,
                                     tool_name=remaining_call.name,
+                                    id=new_message_id(),
                                 )
                                 self.conversation.append(cancel_msg)
                                 if on_message_appended:
@@ -1573,6 +2321,7 @@ class ModeManager:
                             content=json.dumps(outcome, ensure_ascii=False),
                             tool_call_id=call.id,
                             tool_name=call.name,
+                            id=new_message_id(),
                         )
                         self.conversation.append(tool_msg)
                         if on_message_appended:
@@ -1583,13 +2332,37 @@ class ModeManager:
                     on_tool_start(call)
 
                 try:
-                    outcome = await self.execute_tool_call_async(
-                        call,
-                        tool_timeout_seconds=tool_timeout_seconds,
-                        tool_max_memory_mb=tool_max_memory_mb,
-                        shell_timeout_seconds=shell_timeout_seconds,
-                        fetch_transport=fetch_transport,
-                    )
+                    if call.name in TEAM_TOOL_NAMES and self._is_builtin_tool_allowed_in_active_mode(call.name):
+                        outcome = await run_team_tool(
+                            parent_manager=self,
+                            tool_name=call.name,
+                            arguments=call.arguments or {},
+                            provider=provider,
+                            approval_policy=approval_policy,
+                            approval_callback=approval_callback,
+                            fetch_transport=fetch_transport,
+                            tool_timeout_seconds=tool_timeout_seconds,
+                            tool_max_memory_mb=tool_max_memory_mb,
+                        )
+                    elif call.name == "spawn_subagent" and self._is_builtin_tool_allowed_in_active_mode("spawn_subagent"):
+                        outcome = await run_spawn_subagent_tool(
+                            parent_manager=self,
+                            arguments=call.arguments or {},
+                            provider=provider,
+                            approval_policy=approval_policy,
+                            approval_callback=approval_callback,
+                            fetch_transport=fetch_transport,
+                            tool_timeout_seconds=tool_timeout_seconds,
+                            tool_max_memory_mb=tool_max_memory_mb,
+                        )
+                    else:
+                        outcome = await self.execute_tool_call_async(
+                            call,
+                            tool_timeout_seconds=tool_timeout_seconds,
+                            tool_max_memory_mb=tool_max_memory_mb,
+                            shell_timeout_seconds=shell_timeout_seconds,
+                            fetch_transport=fetch_transport,
+                        )
                 except asyncio.CancelledError:
                     # Emit synthetic cancelled tool responses for this and any remaining calls
                     # so conversation history never retains dangling assistant tool_calls (HTTP 400).
@@ -1627,18 +2400,43 @@ class ModeManager:
                 if on_tool_event:
                     on_tool_event(call.name, outcome)
 
+                serialized_outcome = json.dumps(outcome, ensure_ascii=False)
+                if len(serialized_outcome) > obs_policy.max_tool_output_chars:
+                    serialized_outcome = (
+                        serialized_outcome[: obs_policy.max_tool_output_chars]
+                        + "... [truncated by observation_policy]"
+                    )
+                if isinstance(outcome, dict) and outcome.get("error"):
+                    consecutive_tool_errors += 1
+                else:
+                    consecutive_tool_errors = 0
+
                 tool_msg = Message(
                     role="tool",
-                    content=json.dumps(outcome, ensure_ascii=False),
+                    content=serialized_outcome,
                     tool_call_id=call.id,
                     tool_name=call.name,
+                    id=new_message_id(),
                 )
                 self.conversation.append(tool_msg)
                 if on_message_appended:
                     on_message_appended(tool_msg)
 
+            if (
+                loop_policy.stop_on_repeated_error
+                and consecutive_tool_errors >= loop_policy.max_consecutive_tool_errors
+            ):
+                break
+
             if pause_for_hitl:
                 break
+
+            if drain_user_messages is not None:
+                queued = drain_user_messages()
+                for q_msg in queued:
+                    self.conversation.append(q_msg)
+                    if on_message_appended:
+                        on_message_appended(q_msg)
 
         # If customization mode staged files in this turn, prompt review automatically
         if (
@@ -1648,4 +2446,6 @@ class ModeManager:
         ):
             result.should_open_diff_review = True
 
+        # Automatically release idle/unneeded subsystems at the end of every agent turn
+        self.unload_idle_resources(force_idle_shutdown=False)
         return result

@@ -8,8 +8,8 @@ from typing import Any
 
 import httpx
 
+from em_harness.attachments import format_attachment_text_block
 from em_harness.llm.base import (
-    InlineThinkTagStreamParser,
     LLMProvider,
     LLMResponse,
     Message,
@@ -22,8 +22,14 @@ from em_harness.llm.base import (
     enrich_protocol_error,
     extract_api_error_detail,
     extract_inline_think_tags,
+    InlineThinkTagStreamParser,
     parse_json_object_response,
     raise_for_status_with_detail,
+)
+from em_harness.llm.caching import (
+    canonicalize_tool_definitions,
+    normalize_system_prompt,
+    serialize_tool_arguments,
 )
 
 
@@ -31,6 +37,73 @@ def _supports_openai_reasoning_effort(model: str) -> bool:
     norm = model.strip().lower()
     prefixes = ("o1", "o3", "o4", "gpt-5", "deepseek-r1", "deepseek-reasoner", "qwq")
     return norm.startswith(prefixes) or "reasoner" in norm or "thinking" in norm
+
+
+def _parse_openai_usage(raw_usage: dict[str, Any]) -> dict[str, int]:
+    """Parse OpenAI / OpenAI-compatible usage including real cache telemetry if exposed."""
+    usage: dict[str, int] = {}
+    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        if isinstance(raw_usage.get(k), int):
+            usage[k] = raw_usage[k]
+
+    comp_details = raw_usage.get("completion_tokens_details") or {}
+    if isinstance(comp_details, dict) and isinstance(comp_details.get("reasoning_tokens"), int):
+        usage["reasoning_tokens"] = comp_details["reasoning_tokens"]
+
+    # OpenAI native prompt caching: usage.prompt_tokens_details.cached_tokens
+    prompt_details = raw_usage.get("prompt_tokens_details") or {}
+    cached_tokens: int | None = None
+    if isinstance(prompt_details, dict) and isinstance(prompt_details.get("cached_tokens"), int):
+        cached_tokens = prompt_details["cached_tokens"]
+    elif isinstance(raw_usage.get("prompt_cache_hit_tokens"), int):
+        # DeepSeek / compatible servers exposing explicit hit/miss counts
+        cached_tokens = raw_usage["prompt_cache_hit_tokens"]
+
+    if cached_tokens is not None:
+        usage["cache_read_tokens"] = max(0, cached_tokens)
+        if isinstance(raw_usage.get("prompt_cache_miss_tokens"), int):
+            usage["uncached_input_tokens"] = max(0, raw_usage["prompt_cache_miss_tokens"])
+        elif "prompt_tokens" in usage:
+            usage["uncached_input_tokens"] = max(0, usage["prompt_tokens"] - usage["cache_read_tokens"])
+
+    if isinstance(raw_usage.get("cache_creation_input_tokens"), int):
+        usage["cache_creation_tokens"] = max(0, raw_usage["cache_creation_input_tokens"])
+
+    return usage
+
+
+def _serialize_openai_user_content(msg: Message) -> str | list[dict[str, Any]]:
+    """Serialize a user message with optional multimodal image & document attachments."""
+    if not msg.attachments:
+        return msg.content
+
+    text_blocks: list[str] = []
+    if msg.content:
+        text_blocks.append(msg.content)
+
+    image_parts: list[dict[str, Any]] = []
+    for att in msg.attachments:
+        if att.category == "image" and att.inline_b64:
+            image_parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{att.media_type};base64,{att.inline_b64}",
+                    },
+                }
+            )
+        else:
+            text_blocks.append(format_attachment_text_block(att))
+
+    combined_text = "\n\n".join(part for part in text_blocks if part)
+    if not image_parts:
+        return combined_text
+
+    parts: list[dict[str, Any]] = []
+    if combined_text:
+        parts.append({"type": "text", "text": combined_text})
+    parts.extend(image_parts)
+    return parts
 
 
 class _OpenAIStreamAccumulator:
@@ -74,25 +147,17 @@ class _OpenAIStreamAccumulator:
             return
         if not isinstance(data, dict):
             return
-
         if "error" in data and data["error"]:
             detail = extract_api_error_detail(json.dumps(data))
             raise ProviderAPIError(
                 f"API stream error: {detail or str(data['error'])}",
                 raw_detail=detail,
             )
-
         if data.get("model"):
             self._model = str(data["model"])
-
         raw_usage = data.get("usage")
         if isinstance(raw_usage, dict):
-            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                if isinstance(raw_usage.get(k), int):
-                    self._usage[k] = raw_usage[k]
-            details = raw_usage.get("completion_tokens_details") or {}
-            if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
-                self._usage["reasoning_tokens"] = details["reasoning_tokens"]
+            self._usage.update(_parse_openai_usage(raw_usage))
 
         choices = data.get("choices") or []
         if not choices:
@@ -100,7 +165,6 @@ class _OpenAIStreamAccumulator:
         choice = choices[0]
         if choice.get("finish_reason") is not None:
             self._stop_reason = str(choice["finish_reason"])
-
         delta = choice.get("delta") or {}
         if not isinstance(delta, dict):
             return
@@ -152,7 +216,6 @@ class _OpenAIStreamAccumulator:
     def finalize(self) -> LLMResponse:
         for chunk in self._think_parser.flush():
             self._emit(chunk)
-
         thinking_sections: list[str] = []
         native_thought = "".join(self._native_thinking).strip()
         inline_thought = "".join(self._inline_thinking).strip()
@@ -178,7 +241,6 @@ class _OpenAIStreamAccumulator:
                     arguments=args,
                 )
             )
-
         return LLMResponse(
             content="".join(self._content_parts).strip(),
             thinking="\n\n".join(thinking_sections),
@@ -205,10 +267,12 @@ class OpenAICompatibleProvider(LLMProvider):
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
-        wire_messages: list[dict[str, Any]] = []
-        if system_prompt:
-            wire_messages.append({"role": "system", "content": system_prompt})
+        norm_system = normalize_system_prompt(system_prompt)
+        canon_tools = canonicalize_tool_definitions(tools)
 
+        wire_messages: list[dict[str, Any]] = []
+        if norm_system:
+            wire_messages.append({"role": "system", "content": norm_system})
         for msg in messages:
             if msg.role == "tool":
                 wire_messages.append(
@@ -229,11 +293,18 @@ class OpenAICompatibleProvider(LLMProvider):
                                 "type": "function",
                                 "function": {
                                     "name": tc.name,
-                                    "arguments": json.dumps(tc.arguments),
+                                    "arguments": serialize_tool_arguments(tc.arguments),
                                 },
                             }
                             for tc in msg.tool_calls
                         ],
+                    }
+                )
+            elif msg.role == "user" and msg.attachments:
+                wire_messages.append(
+                    {
+                        "role": "user",
+                        "content": _serialize_openai_user_content(msg),
                     }
                 )
             else:
@@ -255,7 +326,7 @@ class OpenAICompatibleProvider(LLMProvider):
         ):
             payload["reasoning_effort"] = self.reasoning_effort
 
-        if tools:
+        if canon_tools:
             payload["tools"] = [
                 {
                     "type": "function",
@@ -265,9 +336,8 @@ class OpenAICompatibleProvider(LLMProvider):
                         "parameters": tool.input_schema,
                     },
                 }
-                for tool in tools
+                for tool in canon_tools
             ]
-
         return url, headers, payload
 
     def parse_response(self, data: dict[str, Any]) -> LLMResponse:
@@ -280,19 +350,16 @@ class OpenAICompatibleProvider(LLMProvider):
         choices = data.get("choices") or []
         if not choices:
             return LLMResponse(content="", model=str(data.get("model", self.model)))
-
         choice = choices[0]
         msg = choice.get("message") or {}
         raw_content = str(msg.get("content") or "")
 
-        # Extract native reasoning_content/reasoning fields + inline <think>...</think> tags
         thinking_parts: list[str] = []
         for key in ("reasoning_content", "reasoning"):
             val = msg.get(key)
             if isinstance(val, str) and val.strip():
                 thinking_parts.append(val.strip())
                 break
-
         inline_thought, clean_content = extract_inline_think_tags(raw_content)
         if inline_thought:
             thinking_parts.append(inline_thought)
@@ -326,13 +393,7 @@ class OpenAICompatibleProvider(LLMProvider):
             )
 
         raw_usage = data.get("usage") or {}
-        usage: dict[str, int] = {}
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            if isinstance(raw_usage.get(k), int):
-                usage[k] = raw_usage[k]
-        details = raw_usage.get("completion_tokens_details") or {}
-        if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
-            usage["reasoning_tokens"] = details["reasoning_tokens"]
+        usage = _parse_openai_usage(raw_usage) if isinstance(raw_usage, dict) else {}
 
         return LLMResponse(
             content=clean_content,
@@ -384,27 +445,34 @@ class OpenAICompatibleProvider(LLMProvider):
         system_prompt: str,
         messages: list[Message],
         tools: list[ToolDefinition] | None = None,
+        _skip_pacer: bool = False,
     ) -> LLMResponse:
-        url, headers, payload = self.build_request(
-            system_prompt=system_prompt, messages=messages, tools=tools, stream=False
-        )
-        candidates = self._complete_fallback_payloads(payload)
-        for idx, candidate in enumerate(candidates):
-            has_next = idx + 1 < len(candidates)
-            try:
-                async with create_http_client(
-                    url, self.timeout_seconds, transport=self._http_transport
-                ) as client:
-                    response = await client.post(url, headers=headers, json=candidate)
-                    if response.status_code in (400, 422) and has_next:
+        if not _skip_pacer:
+            await self._pace_api_send()
+        try:
+            url, headers, payload = self.build_request(
+                system_prompt=system_prompt, messages=messages, tools=tools, stream=False
+            )
+            candidates = self._complete_fallback_payloads(payload)
+            for idx, candidate in enumerate(candidates):
+                has_next = idx + 1 < len(candidates)
+                try:
+                    async with create_http_client(
+                        url, self.timeout_seconds, transport=self._http_transport
+                    ) as client:
+                        response = await client.post(url, headers=headers, json=candidate)
+                        if response.status_code in (400, 422) and has_next:
+                            continue
+                        raise_for_status_with_detail(response)
+                        return self.parse_response(parse_json_object_response(response))
+                except httpx.RemoteProtocolError as exc:
+                    if has_next:
                         continue
-                    raise_for_status_with_detail(response)
-                    return self.parse_response(parse_json_object_response(response))
-            except httpx.RemoteProtocolError as exc:
-                if has_next:
-                    continue
-                raise enrich_protocol_error(exc, url) from exc
-        raise RuntimeError("No request candidates available.")  # pragma: no cover
+                    raise enrich_protocol_error(exc, url) from exc
+            raise RuntimeError("No request candidates available.")  # pragma: no cover
+        finally:
+            if not _skip_pacer:
+                self._mark_api_send_finished()
 
     async def stream_complete(
         self,
@@ -414,62 +482,66 @@ class OpenAICompatibleProvider(LLMProvider):
         tools: list[ToolDefinition] | None = None,
         on_chunk: Callable[[StreamChunk], None] | None = None,
     ) -> LLMResponse:
-        url, headers, payload = self.build_request(
-            system_prompt=system_prompt, messages=messages, tools=tools, stream=True
-        )
-        candidates = self._stream_fallback_payloads(payload)
-        last_protocol_error: httpx.RemoteProtocolError | None = None
-
-        for idx, candidate in enumerate(candidates):
-            has_next = idx + 1 < len(candidates)
-            emitted_any = False
-
-            def _wrapped_on_chunk(chunk: StreamChunk) -> None:
-                nonlocal emitted_any
-                emitted_any = True
-                if on_chunk is not None:
-                    on_chunk(chunk)
-
-            acc = _OpenAIStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
-            retry_next = False
-            try:
-                async with create_http_client(
-                    url, self.timeout_seconds, transport=self._http_transport
-                ) as client:
-                    async with client.stream("POST", url, headers=headers, json=candidate) as response:
-                        if response.status_code in (400, 422) and has_next:
-                            await response.aread()
-                            retry_next = True
-                        elif response.status_code >= 400:
-                            body = (await response.aread()).decode("utf-8", errors="replace")
-                            raise_for_status_with_detail(response, body_text=body)
-                        else:
-                            async for line in response.aiter_lines():
-                                acc.feed_line(line)
-                            return acc.finalize()
-            except httpx.RemoteProtocolError as exc:
-                if emitted_any:
-                    raise enrich_protocol_error(exc, url) from exc
-                last_protocol_error = exc
-                retry_next = True
-
-            if retry_next and has_next:
-                continue
-            if last_protocol_error is not None:
-                break
-
-        # Final resilience fallback: if SSE streaming disconnected before any data arrived,
-        # retry via standard non-streaming completion so servers with broken SSE still work.
-        if last_protocol_error is not None:
-            fallback_resp = await self.complete(
-                system_prompt=system_prompt,
-                messages=messages,
-                tools=tools,
+        await self._pace_api_send()
+        try:
+            url, headers, payload = self.build_request(
+                system_prompt=system_prompt, messages=messages, tools=tools, stream=True
             )
-            emit_response_chunks(fallback_resp, on_chunk)
-            return fallback_resp
+            candidates = self._stream_fallback_payloads(payload)
+            last_protocol_error: httpx.RemoteProtocolError | None = None
 
-        raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
+            for idx, candidate in enumerate(candidates):
+                has_next = idx + 1 < len(candidates)
+                emitted_any = False
+
+                def _wrapped_on_chunk(chunk: StreamChunk) -> None:
+                    nonlocal emitted_any
+                    emitted_any = True
+                    if on_chunk is not None:
+                        on_chunk(chunk)
+
+                acc = _OpenAIStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
+                retry_next = False
+                try:
+                    async with create_http_client(
+                        url, self.timeout_seconds, transport=self._http_transport
+                    ) as client:
+                        async with client.stream(
+                            "POST", url, headers=headers, json=candidate
+                        ) as response:
+                            if response.status_code in (400, 422) and has_next:
+                                await response.aread()
+                                retry_next = True
+                            elif response.status_code >= 400:
+                                body = (await response.aread()).decode("utf-8", errors="replace")
+                                raise_for_status_with_detail(response, body_text=body)
+                            else:
+                                async for line in response.aiter_lines():
+                                    acc.feed_line(line)
+                                return acc.finalize()
+                except httpx.RemoteProtocolError as exc:
+                    if emitted_any:
+                        raise enrich_protocol_error(exc, url) from exc
+                    last_protocol_error = exc
+                    retry_next = True
+
+                if retry_next and has_next:
+                    continue
+                if last_protocol_error is not None:
+                    break
+
+            if last_protocol_error is not None:
+                fallback_resp = await self.complete(
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    tools=tools,
+                    _skip_pacer=True,
+                )
+                emit_response_chunks(fallback_resp, on_chunk)
+                return fallback_resp
+            raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
+        finally:
+            self._mark_api_send_finished()
 
     async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
         return await self._request_title_via_complete(

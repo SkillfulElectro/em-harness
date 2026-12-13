@@ -103,6 +103,18 @@ class DulwichConfigStore:
             finally:
                 repo.close()
 
+    def head_sha(self) -> str | None:
+        """Return the current HEAD commit SHA as an ASCII hex string, or None if unborn."""
+        with self._lock:
+            repo = Repo(str(self.repo_path))
+            try:
+                head = repo.head()
+                return head.decode("ascii") if isinstance(head, bytes) else str(head)
+            except KeyError:
+                return None
+            finally:
+                repo.close()
+
     def history(self, limit: int = 20) -> list[CommitRecord]:
         with self._lock:
             repo = Repo(str(self.repo_path))

@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
 
 
 def test_v0111_version_metadata() -> None:
-    assert __version__ == "0.1.11"
+    assert __version__ == "0.3.7"
     repo_root = Path(__file__).resolve().parent.parent
-    assert 'version = "0.1.11"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     assert "### v0.1.11 Highlights" in readme
     assert "v0.1.11" in readme

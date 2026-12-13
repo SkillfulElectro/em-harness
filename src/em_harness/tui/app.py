@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import time
 from typing import Any
@@ -16,7 +17,23 @@ from textual.widgets import Button, Static, TextArea
 from em_harness import __version__
 from em_harness.config import get_harness_home, load_settings, save_settings
 from em_harness.history.store import ChatHistoryStore
-from em_harness.llm.base import Message, StreamChunk, ToolCall, format_api_error
+from em_harness.attachments import (
+    format_attachment_chip_label,
+    prepare_attachment,
+)
+from em_harness.llm.base import (
+    FileAttachment,
+    Message,
+    StreamChunk,
+    ToolCall,
+    format_api_error,
+)
+from em_harness.llm.caching import extract_cache_telemetry, format_cache_telemetry
+from em_harness.llm.conversation import (
+    ensure_message_ids,
+    find_dependent_delete_indices,
+    new_message_id,
+)
 from em_harness.llm.titling import (
     clean_generated_title,
     derive_fallback_title,
@@ -46,14 +63,19 @@ from em_harness.security.sanitizer import sanitize_terminal_text
 from em_harness.security.secrets import SecretVault
 from em_harness.tui.widgets import (
     AssistantResponseBox,
+    AttachmentChip,
     ChatScroll,
+    CompactActionButton,
     CompactionActivityBox,
+    MarkdownMessageBox,
     NoticeLevel,
     PromptTextArea,
     SPINNER_FRAMES,
     SystemNoticeBox,
+    TeamAgentActivityBox,
     ThinkingMessageBox,
     ToolActivityBox,
+    ToolExecutionBox,
     UserMessageBox,
 )
 from em_harness.versioning.git_store import DulwichConfigStore
@@ -76,32 +98,35 @@ class EMHarnessApp(App[None]):
         Binding("pagedown", "scroll_chat_down", "Scroll Down", show=False),
         Binding("ctrl+t", "toggle_thinking", "Thinking"),
         Binding("ctrl+g", "open_git_history", "Git"),
+        Binding("ctrl+o", "attach_file", "Attach File"),
         Binding("ctrl+u", "unload_memory", "Unload RAM"),
     ]
 
     CSS = """
     Screen {
-        background: #090e1a;
+        background: #090d16;
         color: #e2e8f0;
     }
     #status-bar {
         height: 1;
-        background: #0f172a;
-        color: #f8fafc;
+        background: #0d1321;
+        color: #f1f5f9;
         padding: 0 2;
         text-style: bold;
     }
     #action-bar {
         height: 4;
-        background: #0c1424;
+        background: #0b111e;
         border-bottom: solid #1e293b;
         padding: 0 1;
         align-vertical: middle;
+        overflow-x: auto;
+        scrollbar-size-horizontal: 0;
     }
     #model-context-bar {
         height: auto;
         min-height: 2;
-        background: #131d33;
+        background: #0f1729;
         color: #7dd3fc;
         border-bottom: solid #1e293b;
         padding: 0 2;
@@ -117,14 +142,15 @@ class EMHarnessApp(App[None]):
     }
     #action-bar Button {
         margin-right: 1;
-        min-width: 8;
+        min-width: 6;
+        padding: 0 1;
     }
     #thinking-banner {
         height: auto;
-        background: #172554;
+        background: #13203b;
         color: #93c5fd;
         padding: 0 2;
-        border-bottom: solid #1d4ed8;
+        border-bottom: solid #2563eb;
         display: none;
     }
     #thinking-banner.visible {
@@ -133,13 +159,83 @@ class EMHarnessApp(App[None]):
     #chat-scroll {
         height: 1fr;
         padding: 1 2;
-        background: #090e1a;
+        background: #090d16;
     }
-    #composer-bar {
+    #composer-dock {
         dock: bottom;
         height: auto;
-        background: #0c1424;
+        background: #0b111e;
         border-top: solid #1e293b;
+        padding: 0;
+        margin: 0;
+    }
+    #composer-meta-bar {
+        height: 1;
+        width: 100%;
+        background: #0d1525;
+        color: #94a3b8;
+        padding: 0 2;
+        align-vertical: middle;
+    }
+    #composer-meta-text {
+        width: 1fr;
+        height: 1;
+        color: #94a3b8;
+    }
+    #btn-attach {
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 11;
+        padding: 0 1;
+        margin-left: 1;
+        border: none;
+        border-top: none;
+        border-bottom: none;
+        background: #17253d;
+        color: #7dd3fc;
+    }
+    #btn-attach:hover {
+        background: #1d3557;
+        color: #e0f2fe;
+    }
+    #btn-send-queued {
+        height: 1;
+        min-height: 1;
+        max-height: 1;
+        width: auto;
+        min-width: 10;
+        padding: 0 1;
+        margin-left: 1;
+        border: none;
+        background: #1e3a8a;
+        color: #e0f2fe;
+        display: none;
+    }
+    #btn-send-queued.visible {
+        display: block;
+    }
+    #btn-send-queued:hover {
+        background: #2563eb;
+        color: #ffffff;
+    }
+    #composer-attachments {
+        height: auto;
+        width: 100%;
+        padding: 0 2;
+        margin-top: 1;
+        background: #0b111e;
+        overflow-x: auto;
+        scrollbar-size-horizontal: 0;
+        display: none;
+    }
+    #composer-attachments.has-attachments {
+        display: block;
+    }
+    #composer-bar {
+        height: auto;
+        background: #0b111e;
         padding: 1 1 0 1;
         margin: 0 0 1 0;
         align-vertical: bottom;
@@ -149,7 +245,7 @@ class EMHarnessApp(App[None]):
         height: 3;
         min-height: 3;
         max-height: 12;
-        border: round #334155;
+        border: round #2b3b55;
         background: #0f172a;
         color: #f8fafc;
     }
@@ -173,14 +269,18 @@ class EMHarnessApp(App[None]):
     CompactActionButton.-style-default,
     CompactActionButton.-style-flat,
     MarkdownMessageBox .msg-select-btn,
+    MarkdownMessageBox .msg-edit-btn,
     MarkdownMessageBox .msg-copy-btn,
+    MarkdownMessageBox .msg-delete-btn,
     SystemNoticeBox .notice-copy-btn,
-    ToolActivityBox .activity-copy-btn {
+    ToolActivityBox .activity-copy-btn,
+    ToolActivityBox .activity-inspect-btn,
+    ToolExecutionBox .tool-inspect-btn {
         height: 1;
         min-height: 1;
         max-height: 1;
         width: auto;
-        min-width: 10;
+        min-width: 8;
         padding: 0 1;
         margin-left: 1;
         border: none;
@@ -188,20 +288,33 @@ class EMHarnessApp(App[None]):
         border-bottom: none;
         border-left: none;
         border-right: none;
-        background: #1e293b;
+        background: #182234;
         color: #e2e8f0;
         text-style: none;
     }
     CompactActionButton:hover,
     MarkdownMessageBox .msg-select-btn:hover,
+    MarkdownMessageBox .msg-edit-btn:hover,
     MarkdownMessageBox .msg-copy-btn:hover,
     SystemNoticeBox .notice-copy-btn:hover,
-    ToolActivityBox .activity-copy-btn:hover {
-        background: #334155;
+    ToolActivityBox .activity-copy-btn:hover,
+    ToolActivityBox .activity-inspect-btn:hover,
+    ToolExecutionBox .tool-inspect-btn:hover {
+        background: #28354d;
         color: #f8fafc;
         border: none;
         border-top: none;
         border-bottom: none;
+    }
+    MarkdownMessageBox .msg-delete-btn,
+    TeamAgentActivityBox .team-card-stop-btn {
+        background: #231622;
+        color: #fda4af;
+    }
+    MarkdownMessageBox .msg-delete-btn:hover,
+    TeamAgentActivityBox .team-card-stop-btn:hover {
+        background: #7f1d1d;
+        color: #fff1f2;
     }
     CompactActionButton.copied,
     MarkdownMessageBox .msg-copy-btn.copied,
@@ -219,6 +332,8 @@ class EMHarnessApp(App[None]):
         harness_home: Path | None = None,
         initial_session_id: str | None = None,
         initial_mode: str | None = None,
+        initial_workspace_image: str | None = None,
+        initial_workspace_mount_mode: str = "isolated",
     ) -> None:
         super().__init__()
         self.workspace = workspace.resolve()
@@ -228,7 +343,8 @@ class EMHarnessApp(App[None]):
         self.git_store = DulwichConfigStore(self.harness_home)
         self.history_store = ChatHistoryStore(self.harness_home)
         self.memory_manager = MemoryManager(
-            keep_recent_thinking_turns=self.settings.max_in_memory_thinking_turns
+            keep_recent_thinking_turns=self.settings.max_in_memory_thinking_turns,
+            idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
         )
         self.mode_manager = ModeManager(
             harness_home=self.harness_home,
@@ -236,6 +352,23 @@ class EMHarnessApp(App[None]):
             vault=self.vault,
             git_store=self.git_store,
         )
+        self._auto_reclaim_timer: Any | None = None
+        self._workspace_image_init_error: str | None = None
+        chosen_img = initial_workspace_image
+        if chosen_img is None and self.settings.workspace_backend == "oci":
+            chosen_img = self.settings.workspace_image
+        if chosen_img:
+            try:
+                self.mode_manager.set_workspace_image(
+                    chosen_img,
+                    mount_mode=initial_workspace_mount_mode or self.settings.workspace_mount_mode,
+                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                    allow_network=False,
+                )
+            except Exception as exc:
+                self._workspace_image_init_error = sanitize_terminal_text(
+                    self.vault.redact(f"{chosen_img}: {exc}")
+                )
         if initial_mode:
             target = initial_mode.strip().lower()
             if target != self.mode_manager.active_mode.metadata.name:
@@ -250,7 +383,9 @@ class EMHarnessApp(App[None]):
         self._busy = False
         self._compacting = False
         self._mcp_startup_task: asyncio.Task[None] | None = None
+        self._mode_sync_task: asyncio.Task[None] | None = None
         self._active_turn_task: asyncio.Task[None] | None = None
+        self._compaction_task: asyncio.Task[None] | None = None
         self._title_task: asyncio.Task[None] | None = None
         self._pending_approval_future: asyncio.Future[bool] | None = None
         self._pending_approval_call: ToolCall | None = None
@@ -260,6 +395,14 @@ class EMHarnessApp(App[None]):
         self._banner_phase: str = ""
         self._banner_frame_idx: int = 0
         self._active_tool_exec_box: ToolActivityBox | None = None
+        self._pending_attachments: list[FileAttachment] = []
+        self._last_cache_telemetry: dict[str, Any] | None = None
+        self._last_round_response_box: AssistantResponseBox | None = None
+        self._last_round_thinking_box: ThinkingMessageBox | None = None
+        self._mid_loop_user_messages: list[Message] = []
+        self._rendered_msg_ids: set[str] = set()
+        self._team_agent_boxes: dict[str, TeamAgentActivityBox] = {}
+        self.mode_manager.set_team_status_callback(self._on_team_agent_status_change)
 
     def _stream_button_label(self) -> str:
         return "F7 Stream: ON" if self.settings.llm.stream_enabled else "F7 Stream: OFF"
@@ -276,6 +419,65 @@ class EMHarnessApp(App[None]):
             return "warning"
         return "primary"
 
+    def _workspace_mode_info(self) -> dict[str, Any]:
+        is_virtual = bool(self.mode_manager.has_virtual_workspace())
+        image = sanitize_terminal_text(str(getattr(self.mode_manager, "_workspace_image", "") or "")).strip()
+        ws_id = sanitize_terminal_text(str(getattr(self.mode_manager, "_workspace_session_id", "") or "")).strip()
+        host_path = str(self.workspace)
+        try:
+            effective_path = str(self.mode_manager.effective_workspace())
+        except Exception:
+            effective_path = host_path
+        host_name = sanitize_terminal_text(self.workspace.name or host_path)
+        return {
+            "is_virtual": is_virtual,
+            "mode": "VIRTUAL" if is_virtual else "ACTUAL",
+            "image": image,
+            "workspace_id": ws_id,
+            "host_path": host_path,
+            "effective_path": effective_path,
+            "short_target": image if (is_virtual and image) else host_name,
+        }
+
+    def _workspace_button_label(self) -> str:
+        info = self._workspace_mode_info()
+        return "WS: Virtual" if info["is_virtual"] else "WS: Actual"
+
+    def _workspace_button_variant(self) -> str:
+        return "warning" if self._workspace_mode_info()["is_virtual"] else "default"
+
+    def _workspace_button_tooltip(self) -> str:
+        info = self._workspace_mode_info()
+        if info["is_virtual"]:
+            return (
+                f"Active workspace: VIRTUAL OCI ({info['image']}, id={info['workspace_id'] or 'default'}, "
+                f"isolated={info['effective_path']}) — click to switch Actual / Virtual"
+            )
+        return f"Active workspace: ACTUAL host directory ({info['host_path']}) — click to switch Actual / Virtual"
+
+    def _team_button_state(self) -> tuple[str, str, str]:
+        orch = getattr(self.mode_manager, "_team_orchestrator", None)
+        if orch is None or orch.total_count <= 0:
+            return (
+                "Team",
+                "default",
+                "Boss / Manager: run & inspect multiple agents on the shared workspace",
+            )
+        active = orch.active_count
+        total = orch.total_count
+        has_errors = any(a.status == "error" for a in orch.list_agents())
+        if active > 0:
+            return (
+                f"Team ({active} run)",
+                "primary",
+                f"{active} running / {total} total team agent(s) on shared workspace — click to monitor & inspect",
+            )
+        return (
+            f"Team ({total})",
+            "warning" if has_errors else "success",
+            f"{total} team agent(s) on shared workspace — click to inspect outputs & logs",
+        )
+
     def _max_chat_widgets(self) -> int:
         # Derive a bounded widget ceiling from max_scrollback_lines to preserve lean RAM
         return max(40, self.settings.max_scrollback_lines // 4)
@@ -284,42 +486,75 @@ class EMHarnessApp(App[None]):
         with Vertical():
             yield Static(self._format_status_bar(), id="status-bar", markup=False)
             with Horizontal(id="action-bar"):
-                yield Button("F2 Settings", id="btn-settings")
-                yield Button("F3 Secrets", id="btn-secrets")
-                yield Button("F4 Modes", id="btn-modes")
-                yield Button("F5 Chats", id="btn-chats")
-                yield Button("F6 Review", id="btn-review")
+                yield Button("F2 Settings", id="btn-settings", tooltip="Providers, models, workspace & limits [F2]")
+                yield Button(
+                    self._workspace_button_label(),
+                    id="btn-workspace",
+                    variant=self._workspace_button_variant(),  # type: ignore[arg-type]
+                    tooltip=self._workspace_button_tooltip(),
+                )
+                yield Button("F3 Secrets", id="btn-secrets", tooltip="Manage vaulted API keys & secrets [F3]")
+                yield Button("F4 Modes", id="btn-modes", tooltip="Switch or configure modes, tools, skills & MCPs [F4]")
+                yield Button(
+                    self._team_button_state()[0],
+                    id="btn-team",
+                    variant=self._team_button_state()[1],  # type: ignore[arg-type]
+                    tooltip=self._team_button_state()[2],
+                )
+                yield Button("F5 Chats", id="btn-chats", tooltip="Browse, open, or start chat sessions [F5]")
+                yield Button("F6 Review", id="btn-review", tooltip="Review & commit staged customization diffs [F6]")
                 yield Button(
                     self._stream_button_label(),
                     id="btn-stream",
                     variant="success" if self.settings.llm.stream_enabled else "default",
+                    tooltip="Toggle live response streaming [F7]",
                 )
                 yield Button(
                     self._approval_button_label(),
                     id="btn-approval",
                     variant=self._approval_button_variant(),  # type: ignore[arg-type]
-                )
-                yield Button("Think", id="btn-thinking")
-                yield Button("Git", id="btn-git")
-                yield Button("Unload", id="btn-unload")
-            yield Static(self._format_model_context_bar(), id="model-context-bar", markup=False)
-            yield Static("", id="thinking-banner")
-            yield ChatScroll(id="chat-scroll")
-            with Horizontal(id="composer-bar"):
-                yield PromptTextArea(
-                    placeholder=(
-                        "Message or paste code (Enter send, Shift+Enter / Ctrl+J newline) or /help"
-                    ),
-                    id="prompt-input",
+                    tooltip="Change tool approval policy [F8]",
                 )
                 yield Button(
-                    "Send",
-                    id="btn-stop",
-                    variant="default",
-                    disabled=True,
-                    classes="send-inactive",
+                    "Think",
+                    id="btn-thinking",
+                    variant="success" if self.settings.llm.show_thinking else "default",
+                    tooltip="Toggle reasoning block visibility [Ctrl+T]",
                 )
-                yield Button("Compact", id="btn-compact", variant="default")
+                yield Button("Git", id="btn-git", tooltip="View & rollback Dulwich config history [Ctrl+G]")
+                yield Button("Unload", id="btn-unload", tooltip="Release idle runtimes & trim RAM [Ctrl+U]")
+            yield Static(self._format_model_context_bar(), id="model-context-bar", markup=False)
+            yield Static("", id="thinking-banner", markup=False)
+            yield ChatScroll(id="chat-scroll")
+            with Vertical(id="composer-dock"):
+                with Horizontal(id="composer-meta-bar"):
+                    yield Static(self._format_composer_meta(), id="composer-meta-text", markup=False)
+                    yield CompactActionButton(
+                        "Attach File",
+                        id="btn-attach",
+                        tooltip="Attach workspace files (images, PDF, DOCX, PPTX, XLSX, code) [Ctrl+O]",
+                    )
+                    yield CompactActionButton(
+                        "Send Msg",
+                        id="btn-send-queued",
+                        tooltip="Send typed message into the running agentic loop",
+                    )
+                yield Horizontal(id="composer-attachments")
+                with Horizontal(id="composer-bar"):
+                    yield PromptTextArea(
+                        placeholder=(
+                            "Message or paste code (Enter send, Shift+Enter / Ctrl+J newline, Ctrl+O attach) or /help"
+                        ),
+                        id="prompt-input",
+                    )
+                    yield Button(
+                        "Send",
+                        id="btn-stop",
+                        variant="default",
+                        disabled=True,
+                        classes="send-inactive",
+                    )
+                    yield Button("Compact", id="btn-compact", variant="default")
 
     def _chat_scroll(self) -> ChatScroll:
         return self.query_one("#chat-scroll", ChatScroll)
@@ -345,10 +580,162 @@ class EMHarnessApp(App[None]):
         self._scroll_chat_to_end(chat, force=force_scroll)
 
     def _append_notice(self, message: str, *, level: NoticeLevel = "info") -> None:
-        self._append_chat_widget(SystemNoticeBox(message, level=level), force_scroll=False)
+        self._append_chat_widget(
+            SystemNoticeBox(
+                message,
+                level=level,
+                text_direction=self.settings.text_direction,
+                rtl_shaping=self.settings.rtl_shaping_enabled,
+            ),
+            force_scroll=False,
+        )
 
-    def _append_user_box(self, text: str, *, stats: str = "") -> UserMessageBox:
-        box = UserMessageBox(text, stats=stats)
+    def _append_tool_notice(
+        self,
+        message: str,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        outcome: dict[str, Any] | None = None,
+        status: str = "completed",
+        level: NoticeLevel = "tool",
+    ) -> None:
+        self._append_chat_widget(
+            ToolExecutionBox(
+                message,
+                tool_name=tool_name,
+                arguments=arguments,
+                outcome=outcome,
+                status=status,
+                level=level,
+                text_direction=self.settings.text_direction,
+                rtl_shaping=self.settings.rtl_shaping_enabled,
+            ),
+            force_scroll=False,
+        )
+
+    @staticmethod
+    def _format_attachments_banner(attachments: list[FileAttachment]) -> str:
+        if not attachments:
+            return ""
+        labels = [format_attachment_chip_label(att) for att in attachments]
+        return "Attachments: " + "  ·  ".join(labels)
+
+    def _format_composer_meta(self) -> str:
+        mode = sanitize_terminal_text(self.mode_manager.active_mode.metadata.name)
+        model_id = sanitize_terminal_text(self.settings.llm.model)
+        ws_info = self._workspace_mode_info()
+        ws_label = (
+            f"WS: VIRTUAL ({ws_info['short_target']})"
+            if ws_info["is_virtual"]
+            else f"WS: ACTUAL ({ws_info['short_target']})"
+        )
+        att_part = (
+            f" · {len(self._pending_attachments)} file(s) attached"
+            if self._pending_attachments
+            else ""
+        )
+        return (
+            f"Mode: {mode} · {ws_label} · Model: {model_id}{att_part}  "
+            f"| Enter: send · Shift+Enter: newline · Ctrl+O: attach"
+        )
+
+    def _refresh_composer_meta(self) -> None:
+        if not self.is_running:
+            return
+        try:
+            self.query_one("#composer-meta-text", Static).update(self._format_composer_meta())
+        except NoMatches:
+            pass
+
+    def _refresh_attachment_tray(self) -> None:
+        if not self.is_running:
+            return
+        try:
+            tray = self.query_one("#composer-attachments", Horizontal)
+        except NoMatches:
+            return
+        tray.remove_children()
+        if self._pending_attachments:
+            tray.add_class("has-attachments")
+            for att in self._pending_attachments:
+                tray.mount(AttachmentChip(att.id, format_attachment_chip_label(att)))
+        else:
+            tray.remove_class("has-attachments")
+        self._refresh_composer_meta()
+        self._sync_action_buttons()
+
+    def attach_file(self, path_str: str) -> FileAttachment | None:
+        """Validate and stage a workspace file attachment for the next message."""
+        try:
+            att = prepare_attachment(
+                self.workspace,
+                path_str,
+                policy=self.mode_manager.policy,
+                vault=self.vault,
+            )
+        except Exception as exc:
+            self._append_notice(f"[attach] {sanitize_terminal_text(str(exc))}", level="error")
+            return None
+        if any(existing.path == att.path for existing in self._pending_attachments):
+            self._append_notice(
+                f"[attach] '{sanitize_terminal_text(att.name)}' is already attached.",
+                level="warning",
+            )
+            return None
+        self._pending_attachments.append(att)
+        self._refresh_attachment_tray()
+        return att
+
+    def remove_pending_attachment(self, attachment_id: str) -> bool:
+        before = len(self._pending_attachments)
+        self._pending_attachments = [
+            a for a in self._pending_attachments if a.id != attachment_id
+        ]
+        if len(self._pending_attachments) != before:
+            self._refresh_attachment_tray()
+            return True
+        return False
+
+    def clear_pending_attachments(self) -> None:
+        if self._pending_attachments:
+            self._pending_attachments.clear()
+        self._refresh_attachment_tray()
+
+    def action_attach_file(self) -> None:
+        from em_harness.tui.modals import AttachFileModal
+
+        def _after_pick(chosen_path: str | None) -> None:
+            if chosen_path:
+                self.attach_file(chosen_path)
+            self._restore_composer_focus()
+
+        self.push_screen(AttachFileModal(self.workspace), callback=_after_pick)
+
+    def on_attachment_chip_removed(self, event: AttachmentChip.Removed) -> None:
+        event.stop()
+        self.remove_pending_attachment(event.attachment_id)
+
+    def _append_user_box(
+        self,
+        text: str,
+        *,
+        stats: str = "",
+        message_id: str = "",
+        message_index: int | None = None,
+        edited: bool = False,
+        attachments: list[FileAttachment] | None = None,
+    ) -> UserMessageBox:
+        box = UserMessageBox(
+            text,
+            stats=stats,
+            message_id=message_id,
+            message_index=message_index,
+            edited=edited,
+            attachments_text=self._format_attachments_banner(attachments or []),
+            text_direction=self.settings.text_direction,
+            rtl_shaping=self.settings.rtl_shaping_enabled,
+        )
         self._append_chat_widget(box, force_scroll=True)
         return box
 
@@ -359,8 +746,19 @@ class EMHarnessApp(App[None]):
         streaming: bool = False,
         subtitle: str = " reasoning ",
         stats: str = "",
+        message_id: str = "",
+        message_index: int | None = None,
     ) -> ThinkingMessageBox:
-        box = ThinkingMessageBox(text, streaming=streaming, subtitle=subtitle, stats=stats)
+        box = ThinkingMessageBox(
+            text,
+            streaming=streaming,
+            subtitle=subtitle,
+            stats=stats,
+            message_id=message_id,
+            message_index=message_index,
+            text_direction=self.settings.text_direction,
+            rtl_shaping=self.settings.rtl_shaping_enabled,
+        )
         box.display = self.settings.llm.show_thinking
         self._append_chat_widget(box, force_scroll=False)
         return box
@@ -372,6 +770,9 @@ class EMHarnessApp(App[None]):
         streaming: bool = False,
         subtitle: str = "",
         stats: str = "",
+        message_id: str = "",
+        message_index: int | None = None,
+        edited: bool = False,
     ) -> AssistantResponseBox:
         mode_name = self.mode_manager.active_mode.metadata.name
         box = AssistantResponseBox(
@@ -380,6 +781,11 @@ class EMHarnessApp(App[None]):
             streaming=streaming,
             subtitle=subtitle,
             stats=stats,
+            message_id=message_id,
+            message_index=message_index,
+            edited=edited,
+            text_direction=self.settings.text_direction,
+            rtl_shaping=self.settings.rtl_shaping_enabled,
         )
         self._append_chat_widget(box, force_scroll=False)
         return box
@@ -387,6 +793,9 @@ class EMHarnessApp(App[None]):
     def _clear_chat_view(self) -> None:
         chat = self._chat_scroll()
         chat.remove_children()
+        self._team_agent_boxes.clear()
+        self._rendered_msg_ids.clear()
+        self._mid_loop_user_messages.clear()
         chat.enable_auto_follow(scroll_now=False)
 
     def _sync_thinking_box_visibility(self) -> None:
@@ -403,12 +812,49 @@ class EMHarnessApp(App[None]):
         approval_btn.label = self._approval_button_label()
         approval_btn.variant = self._approval_button_variant()  # type: ignore[assignment]
 
+        try:
+            ws_btn = self.query_one("#btn-workspace", Button)
+            ws_btn.label = self._workspace_button_label()
+            ws_btn.variant = self._workspace_button_variant()  # type: ignore[assignment]
+            ws_btn.tooltip = self._workspace_button_tooltip()
+        except NoMatches:
+            pass
+
+        try:
+            team_btn = self.query_one("#btn-team", Button)
+            t_lbl, t_var, t_tip = self._team_button_state()
+            team_btn.label = t_lbl
+            team_btn.variant = t_var  # type: ignore[assignment]
+            team_btn.tooltip = t_tip
+        except NoMatches:
+            pass
+
+        try:
+            think_btn = self.query_one("#btn-thinking", Button)
+            think_btn.variant = "success" if self.settings.llm.show_thinking else "default"
+        except NoMatches:
+            pass
+
         stop_btn = self.query_one("#btn-stop", Button)
         has_input = False
         try:
-            has_input = bool(self.query_one("#prompt-input", PromptTextArea).value.strip())
+            has_input = bool(
+                self.query_one("#prompt-input", PromptTextArea).value.strip()
+                or self._pending_attachments
+            )
         except NoMatches:
-            has_input = False
+            has_input = bool(self._pending_attachments)
+
+        try:
+            send_q_btn = self.query_one("#btn-send-queued", Button)
+            if self._busy:
+                send_q_btn.add_class("visible")
+                send_q_btn.disabled = not has_input
+            else:
+                send_q_btn.remove_class("visible")
+                send_q_btn.disabled = True
+        except NoMatches:
+            pass
 
         if self._busy:
             stop_btn.label = "Stop"
@@ -432,13 +878,17 @@ class EMHarnessApp(App[None]):
 
         try:
             compact_btn = self.query_one("#btn-compact", Button)
-            compact_btn.disabled = self._busy or self._compacting
             if self._compacting:
-                compact_btn.label = "Compacting..."
-                compact_btn.variant = "warning"
+                compact_btn.label = "Stop Compact"
+                compact_btn.variant = "error"
+                compact_btn.disabled = False
+                # Clear Textual's 200ms `-active` press-effect class from the starting Compact
+                # click so an immediate Stop Compact click is never swallowed.
+                compact_btn.remove_class("-active")
             else:
                 compact_btn.label = "Compact"
                 compact_btn.variant = "default"
+                compact_btn.disabled = self._busy
         except NoMatches:
             pass
 
@@ -453,8 +903,20 @@ class EMHarnessApp(App[None]):
         if self.mode_manager.active_mode.metadata.name == "customization":
             return None
         if not self.active_session_id:
+            is_oci = self.mode_manager.has_virtual_workspace()
             meta = self.history_store.create_session(
-                mode=self.mode_manager.active_mode.metadata.name
+                mode=self.mode_manager.active_mode.metadata.name,
+                workspace_backend="oci" if is_oci else "host",
+                workspace_image=str(getattr(self.mode_manager, "_workspace_image", "") or ""),
+                workspace_id=str(getattr(self.mode_manager, "_workspace_session_id", "") or ""),
+                workspace_path=str(self.workspace),
+                provider_profile_id=str(getattr(self.settings, "active_provider_id", "") or ""),
+                provider=str(self.settings.llm.provider),
+                model=str(self.settings.llm.model),
+                approval_policy=str(self.settings.approval_policy),
+                thinking_enabled=bool(self.settings.llm.thinking_enabled),
+                reasoning_effort=str(self.settings.llm.reasoning_effort),
+                streaming=bool(self.settings.llm.stream_enabled),
             )
             self.active_session_id = meta.session_id
         return self.active_session_id
@@ -469,6 +931,16 @@ class EMHarnessApp(App[None]):
             )
 
     def _on_turn_message_appended(self, msg: Message) -> None:
+        if not msg.id:
+            msg.id = new_message_id()
+        msg_idx = len(self.mode_manager.conversation) - 1
+        if msg.role == "assistant":
+            if self._last_round_response_box is not None and not self._last_round_response_box.message_id:
+                self._last_round_response_box.message_id = msg.id
+                self._last_round_response_box.message_index = msg_idx
+            if self._last_round_thinking_box is not None and not self._last_round_thinking_box.message_id:
+                self._last_round_thinking_box.message_id = msg.id
+                self._last_round_thinking_box.message_index = msg_idx
         self._persist_message_if_allowed(msg)
         self._refresh_context_bar()
 
@@ -579,26 +1051,90 @@ class EMHarnessApp(App[None]):
                 level="error",
             )
 
+    def _auto_reclaim_idle_memory(self) -> None:
+        """Background timer hook that automatically unloads idle subsystems and trims unused RAM."""
+        if self._busy or self._compacting:
+            self.memory_manager.touch_activity()
+            return
+        report = self.memory_manager.reclaim_if_idle(
+            mode_manager=self.mode_manager,
+            messages=self.mode_manager.conversation,
+        )
+        if report is not None and (report.unloaded_subsystems or report.thinking_turns_trimmed):
+            self._refresh_status_bar()
+
+    def _restore_composer_focus(self) -> None:
+        if not self.is_running:
+            return
+        try:
+            self.query_one("#prompt-input", PromptTextArea).focus()
+        except NoMatches:
+            pass
+
     def on_mount(self) -> None:
         self._refresh_status_bar()
+        if self._workspace_image_init_error:
+            self._append_notice(
+                f"[oci] Could not initialize workspace image ({self._workspace_image_init_error}). Using host workspace.",
+                level="warning",
+            )
+            self._workspace_image_init_error = None
         if self.active_session_id:
             self._load_chat_session(self.active_session_id)
         if self.mode_manager._enabled_mcp_servers(self.mode_manager.active_mode):
             self._mcp_startup_task = asyncio.create_task(self._startup_active_mode_mcp())
         if self._current_context_window() is None:
             self._prompt_unknown_context_window()
+        if self.settings.auto_memory_reclaim_enabled:
+            self._auto_reclaim_timer = self.set_interval(
+                max(5.0, float(self.settings.auto_memory_reclaim_interval_seconds)),
+                self._auto_reclaim_idle_memory,
+            )
         self._sync_action_buttons()
         self.query_one("#prompt-input", PromptTextArea).focus()
 
     async def on_unmount(self) -> None:
+        if self._thinking_timer is not None:
+            try:
+                self._thinking_timer.stop()
+            except Exception:
+                pass
+            self._thinking_timer = None
+        if self._pending_approval_future is not None and not self._pending_approval_future.done():
+            self._pending_approval_future.set_result(False)
+        if self._auto_reclaim_timer is not None:
+            try:
+                self._auto_reclaim_timer.stop()
+            except Exception:
+                pass
+            self._auto_reclaim_timer = None
         if self._active_turn_task is not None and not self._active_turn_task.done():
             self._active_turn_task.cancel()
+        if self._compaction_task is not None and not self._compaction_task.done():
+            self._compaction_task.cancel()
+        orch = getattr(self.mode_manager, "_team_orchestrator", None)
+        if orch is not None:
+            try:
+                orch.stop_all()
+                orch.purge_finished()
+            except Exception:
+                pass
         if self._mcp_startup_task is not None and not self._mcp_startup_task.done():
             self._mcp_startup_task.cancel()
+        if self._mode_sync_task is not None and not self._mode_sync_task.done():
+            self._mode_sync_task.cancel()
         if self._title_task is not None and not self._title_task.done():
             self._title_task.cancel()
         try:
             await self.mode_manager.mcp_manager.shutdown_all()
+        except Exception:
+            pass
+        try:
+            self.memory_manager.unload_unused(
+                mode_manager=self.mode_manager,
+                messages=self.mode_manager.conversation,
+                force_idle_shutdown=True,
+            )
         except Exception:
             pass
 
@@ -621,10 +1157,17 @@ class EMHarnessApp(App[None]):
         filled = int(round(ratio * width))
         return ("█" * filled) + ("░" * (width - filled))
 
-    def _format_model_context_bar(self, *, extra_output_tokens: int = 0) -> str:
+    def _format_model_context_bar(
+        self,
+        *,
+        extra_output_tokens: int = 0,
+        chat_context: tuple[int, int | None, bool] | None = None,
+    ) -> str:
         """Format the chat header directly below the options buttons (provider/model/mode + tokens/context % filled)."""
-        used, window, is_estimated = self._current_chat_context(
-            extra_output_tokens=extra_output_tokens
+        used, window, is_estimated = (
+            chat_context
+            if chat_context is not None
+            else self._current_chat_context(extra_output_tokens=extra_output_tokens)
         )
         prefix = "~" if is_estimated else ""
         if window is not None and window > 0:
@@ -644,19 +1187,40 @@ class EMHarnessApp(App[None]):
             if self._active_chat_title
             else ""
         )
+        cache_str = (
+            format_cache_telemetry(self._last_cache_telemetry)
+            if self._last_cache_telemetry
+            else ""
+        )
+        cache_part = f"  ·  {cache_str}" if cache_str else ""
         return (
             f"{provider_name}: {model_id} [{self.settings.llm.provider}] · Mode: {mode_name} "
             f"· Stream: {stream_label} · Approval: {approval_short}\n"
-            f"Context Window Used: {usage_str}  [{meter}]{chat_part}"
+            f"Context Window Used: {usage_str}  [{meter}]{cache_part}{chat_part}"
         )
 
-    def _refresh_context_bar(self, *, extra_output_tokens: int = 0) -> None:
+    def _refresh_context_bar(
+        self,
+        *,
+        extra_output_tokens: int = 0,
+        chat_context: tuple[int, int | None, bool] | None = None,
+    ) -> None:
         if not self.is_running:
             return
         try:
             bar = self.query_one("#model-context-bar", Static)
-            used, window, _ = self._current_chat_context(extra_output_tokens=extra_output_tokens)
-            bar.update(self._format_model_context_bar(extra_output_tokens=extra_output_tokens))
+            ctx = (
+                chat_context
+                if chat_context is not None
+                else self._current_chat_context(extra_output_tokens=extra_output_tokens)
+            )
+            used, window, _ = ctx
+            bar.update(
+                self._format_model_context_bar(
+                    extra_output_tokens=extra_output_tokens,
+                    chat_context=ctx,
+                )
+            )
             bar.remove_class("ctx-warn", "ctx-critical")
             if window is not None and window > 0:
                 ratio = used / window
@@ -664,11 +1228,17 @@ class EMHarnessApp(App[None]):
                     bar.add_class("ctx-critical")
                 elif ratio >= 0.70:
                     bar.add_class("ctx-warn")
-            self.query_one("#status-bar", Static).update(self._format_status_bar())
+            self.query_one("#status-bar", Static).update(
+                self._format_status_bar(chat_context=ctx)
+            )
         except NoMatches:
             pass
 
-    def _format_status_bar(self) -> str:
+    def _format_status_bar(
+        self,
+        *,
+        chat_context: tuple[int, int | None, bool] | None = None,
+    ) -> str:
         mode = sanitize_terminal_text(self.mode_manager.active_mode.metadata.name)
         mcp_count = self.mode_manager.mcp_manager.active_count
         disabled_tools = set(self.mode_manager.active_mode.metadata.disabled_tools)
@@ -687,7 +1257,9 @@ class EMHarnessApp(App[None]):
             mcp_label = f"MCP: {mcp_count} ({total_mcp_tools}t)"
         else:
             mcp_label = f"MCP: {mcp_count} ({enabled_mcp_tools}/{total_mcp_tools}t)"
-        used, window, is_est = self._current_chat_context()
+        used, window, is_est = (
+            chat_context if chat_context is not None else self._current_chat_context()
+        )
         ctx_short = format_chat_context_usage(used, window, estimated=is_est)
         active_prof = self.settings.get_active_provider()
         provider = (
@@ -703,17 +1275,30 @@ class EMHarnessApp(App[None]):
         )
         rss_mb = get_process_rss_mb()
         rss_label = f"RAM: {rss_mb:.1f}MB" if rss_mb > 0 else "RAM: lean"
+        ws_info = self._workspace_mode_info()
+        ws_part = (
+            f" | WS: VIRTUAL (oci:{ws_info['image']})"
+            if ws_info["is_virtual"]
+            else f" | WS: ACTUAL ({ws_info['short_target']})"
+        )
+        orch = getattr(self.mode_manager, "_team_orchestrator", None)
+        team_part = (
+            f" | TEAM: {orch.active_count}/{orch.total_count}"
+            if orch is not None and orch.total_count > 0
+            else ""
+        )
         return (
-            f"EM Harness v{__version__} | MODE: {mode} | CTX: {ctx_short} | APPROVAL: {approval_short} | "
+            f"EM Harness v{__version__} | MODE: {mode}{ws_part}{team_part} | CTX: {ctx_short} | APPROVAL: {approval_short} | "
             f"STREAM: {stream_state} | THINK: {think_state} | {mcp_label} | {rss_label} | {provider}"
         )
 
     def _refresh_status_bar(self) -> None:
         if not self.is_running:
             return
+        self._refresh_composer_meta()
         try:
-            self.query_one("#status-bar", Static).update(self._format_status_bar())
-            self._refresh_context_bar()
+            ctx = self._current_chat_context()
+            self._refresh_context_bar(chat_context=ctx)
             self._sync_action_buttons()
         except NoMatches:
             pass
@@ -792,10 +1377,14 @@ class EMHarnessApp(App[None]):
         bid = event.button.id
         if bid == "btn-settings":
             self.action_open_settings()
+        elif bid == "btn-workspace":
+            self.action_open_workspace()
         elif bid == "btn-secrets":
             self.action_open_secrets()
         elif bid == "btn-modes":
             self.action_open_modes()
+        elif bid == "btn-team":
+            self.action_open_team_manager()
         elif bid == "btn-chats":
             self.action_open_chats()
         elif bid == "btn-review":
@@ -810,11 +1399,18 @@ class EMHarnessApp(App[None]):
             else:
                 await self._submit_composer_input()
         elif bid == "btn-compact":
-            self.action_compact_context()
+            if self._compacting:
+                self.action_stop_compaction()
+            else:
+                self.action_compact_context()
         elif bid == "btn-thinking":
             self.action_toggle_thinking()
         elif bid == "btn-git":
             self.action_open_git_history()
+        elif bid == "btn-attach":
+            self.action_attach_file()
+        elif bid == "btn-send-queued":
+            await self._submit_composer_input()
         elif bid == "btn-unload":
             self.action_unload_memory()
 
@@ -872,21 +1468,37 @@ class EMHarnessApp(App[None]):
             f"[approval] Tool approval policy set to '{label}' ({policy}).",
             level="warning" if policy == "auto_approve" else "success",
         )
+        self._sync_active_session_state()
         self._refresh_status_bar()
         self._apply_live_approval_policy_change()
 
+    def action_stop_compaction(self) -> bool:
+        """Cancel an in-progress conversation compaction cleanly without losing messages."""
+        if not self._compacting:
+            return False
+        task = self._compaction_task
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        self._compacting = False
+        self._set_thinking_banner(False)
+        self._sync_action_buttons()
+        return True
+
     def action_compact_context(self) -> None:
-        """Trigger manual conversation compaction from the Compact button."""
+        """Trigger manual conversation compaction (or stop it if already compacting)."""
+        if self._compacting:
+            self.action_stop_compaction()
+            return
         if self._busy:
             self._append_notice(
                 "[compact] Wait for active generation to finish or click Stop before compacting.",
                 level="warning",
             )
             return
-        if self._compacting:
-            return
         self._compacting = True
-        asyncio.create_task(self._run_manual_compaction_task())
+        self._sync_action_buttons()
+        self._compaction_task = asyncio.create_task(self._run_manual_compaction_task())
 
     async def _run_manual_compaction_task(self) -> None:
         self._compacting = True
@@ -894,11 +1506,18 @@ class EMHarnessApp(App[None]):
         self._set_thinking_banner(True, phase="Compacting conversation")
         try:
             await self._run_compaction(auto=False)
+        except asyncio.CancelledError:
+            pass
         except Exception:
             pass
         finally:
             self._compacting = False
+            self._compaction_task = None
             self._set_thinking_banner(False)
+            self.memory_manager.unload_unused(
+                mode_manager=self.mode_manager,
+                messages=self.mode_manager.conversation,
+            )
             self._refresh_status_bar()
 
     def action_open_approval_policy(self) -> None:
@@ -917,6 +1536,7 @@ class EMHarnessApp(App[None]):
         self.settings.llm.stream_enabled = not self.settings.llm.stream_enabled
         self.settings.sync_from_llm()
         save_settings(self.settings, harness_home=self.harness_home)
+        self._sync_active_session_state()
         state = "enabled" if self.settings.llm.stream_enabled else "disabled"
         self._append_notice(
             f"[stream] Real-time response streaming is now {state}.",
@@ -938,6 +1558,7 @@ class EMHarnessApp(App[None]):
             self.compactor.threshold_ratio = self.settings.llm.compaction_threshold
             self.memory_manager.keep_recent_thinking_turns = self.settings.max_in_memory_thinking_turns
             save_settings(self.settings, harness_home=self.harness_home)
+            self._sync_active_session_state()
             self.git_store.commit_all(
                 f"config: updated TUI settings ({self.settings.llm.provider}:{self.settings.llm.model})"
             )
@@ -953,6 +1574,7 @@ class EMHarnessApp(App[None]):
                 level="success",
             )
             self._sync_thinking_box_visibility()
+            self._sync_rtl_boxes()
             self._refresh_status_bar()
             self._apply_live_approval_policy_change()
             if self._current_context_window() is None:
@@ -960,10 +1582,836 @@ class EMHarnessApp(App[None]):
 
         self.push_screen(SettingsModal(self.settings, self.workspace, vault=self.vault), callback=_after_save)
 
+    def _apply_workspace(self, new_ws: Path, *, switch_to_host: bool = True) -> None:
+        canon = new_ws.resolve()
+        was_virtual = self.mode_manager.has_virtual_workspace()
+        prev_img = str(getattr(self.mode_manager, "_workspace_image", "") or "")
+        if switch_to_host and was_virtual:
+            self.mode_manager.set_workspace_image(None)
+            self.settings.workspace_backend = "host"
+            save_settings(self.settings, harness_home=self.harness_home)
+
+        path_changed = canon != self.workspace
+        if not path_changed and not (switch_to_host and was_virtual):
+            self._append_notice(
+                f"[workspace] Already using ACTUAL (Host) workspace: {sanitize_terminal_text(str(canon))}",
+                level="info",
+            )
+            self._refresh_status_bar()
+            return
+
+        if path_changed:
+            self.workspace = canon
+            self.mode_manager.set_workspace(canon)
+            if self._pending_attachments:
+                self._pending_attachments.clear()
+                self._refresh_attachment_tray()
+
+        self._sync_active_session_workspace()
+        if switch_to_host and was_virtual:
+            self._append_notice(
+                f"[workspace] Switched from VIRTUAL ({sanitize_terminal_text(prev_img)}) to "
+                f"ACTUAL (Host) workspace: {sanitize_terminal_text(str(canon))}",
+                level="success",
+            )
+        else:
+            self._append_notice(
+                f"[workspace] Active workspace: ACTUAL (Host) -> {sanitize_terminal_text(str(canon))}",
+                level="success",
+            )
+        self._refresh_status_bar()
+
+    def _sync_rtl_boxes(self) -> None:
+        """Apply updated RTL/BiDi direction & shaping settings to all mounted chat message boxes."""
+        from em_harness.tui.widgets import MarkdownMessageBox
+
+        for box in self.query(MarkdownMessageBox):
+            box.set_rtl_options(
+                text_direction=self.settings.text_direction,
+                rtl_shaping=self.settings.rtl_shaping_enabled,
+            )
+
+    def _sync_active_session_state(self, *, create_if_missing: bool = False) -> None:
+        """Persist active chat's mode, workspace, provider/model, approval, thinking, and streaming."""
+        mode_name = self.mode_manager.active_mode.metadata.name
+        if mode_name == "customization":
+            return
+        sid = self._ensure_regular_session() if create_if_missing else self.active_session_id
+        if not sid:
+            return
+        is_oci = self.mode_manager.has_virtual_workspace()
+        try:
+            self.history_store.update_session_state(
+                sid,
+                mode=mode_name,
+                workspace_backend="oci" if is_oci else "host",
+                workspace_image=str(getattr(self.mode_manager, "_workspace_image", "") or ""),
+                workspace_id=str(getattr(self.mode_manager, "_workspace_session_id", "") or ""),
+                workspace_path=str(self.workspace),
+                provider_profile_id=str(getattr(self.settings, "active_provider_id", "") or ""),
+                provider=str(self.settings.llm.provider),
+                model=str(self.settings.llm.model),
+                approval_policy=str(self.settings.approval_policy),
+                thinking_enabled=bool(self.settings.llm.thinking_enabled),
+                reasoning_effort=str(self.settings.llm.reasoning_effort),
+                streaming=bool(self.settings.llm.stream_enabled),
+            )
+        except Exception:
+            pass
+
+    def _sync_active_session_workspace(self) -> None:
+        """Persist current host/virtual workspace binding onto the active chat session metadata."""
+        self._sync_active_session_state(create_if_missing=True)
+
+    def _create_empty_ubuntu_workspace(self, *, allow_network: bool = False) -> None:
+        """Create and attach a fresh empty Ubuntu Docker/OCI virtual workspace to the current chat."""
+        sid = self._ensure_regular_session() if self.mode_manager.active_mode.metadata.name != "customization" else None
+        ws_id = sid or f"ubuntu-{int(time.time())}"
+        try:
+            runner, upperdir = self.mode_manager.create_empty_ubuntu_workspace(
+                session_id=ws_id,
+                idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                allow_network=allow_network,
+            )
+            self.settings.workspace_backend = "oci"
+            self.settings.workspace_image = runner.image_ref
+            save_settings(self.settings, harness_home=self.harness_home)
+            self._sync_active_session_workspace()
+            self.memory_manager.unload_unused(
+                mode_manager=self.mode_manager,
+                messages=self.mode_manager.conversation,
+            )
+            self._append_notice(
+                f"[oci] Created empty Ubuntu virtual workspace ({sanitize_terminal_text(runner.image_ref)}) "
+                f"at {sanitize_terminal_text(str(upperdir))}. Export anytime via Workspace -> Export or /workspace export.",
+                level="success",
+            )
+            self._refresh_status_bar()
+        except Exception as exc:
+            self._append_notice(
+                f"[oci] Failed to create empty Ubuntu workspace: {sanitize_terminal_text(str(exc))}",
+                level="error",
+            )
+
+    def _import_workspace_image(
+        self, tar_path_str: str, *, image_name: str = "", activate: bool = True
+    ) -> None:
+        """Import a user's Docker/OCI .tar/.tar.gz image and optionally activate a virtual workspace."""
+        sid = self._ensure_regular_session() if (activate and self.mode_manager.active_mode.metadata.name != "customization") else None
+        ws_id = sid or f"img-{int(time.time())}"
+        try:
+            meta, runner = self.mode_manager.import_workspace_image(
+                Path(tar_path_str).expanduser().resolve(),
+                image_name=image_name.strip() or None,
+                activate=activate,
+                session_id=ws_id,
+                idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                seed_host_workspace=False,
+            )
+            if not activate:
+                store = self.mode_manager.get_oci_store()
+                store.create_workspace_upperdir(meta.full_ref, session_id=ws_id, reuse_existing=True)
+                self._append_notice(
+                    f"[oci] Imported image '{sanitize_terminal_text(meta.full_ref)}' as virtual workspace '{sanitize_terminal_text(ws_id)}'.",
+                    level="success",
+                )
+                self._refresh_status_bar()
+                return
+            self.settings.workspace_backend = "oci"
+            self.settings.workspace_image = meta.full_ref
+            save_settings(self.settings, harness_home=self.harness_home)
+            self._sync_active_session_workspace()
+            self.memory_manager.unload_unused(
+                mode_manager=self.mode_manager,
+                messages=self.mode_manager.conversation,
+            )
+            self._append_notice(
+                f"[oci] Imported image '{sanitize_terminal_text(meta.full_ref)}' and activated virtual workspace "
+                f"(id={sanitize_terminal_text(ws_id)}).",
+                level="success",
+            )
+            self._refresh_status_bar()
+        except Exception as exc:
+            self._append_notice(
+                f"[oci] Failed to import image: {sanitize_terminal_text(str(exc))}",
+                level="error",
+            )
+
+    def _collect_all_virtual_workspaces(self) -> list[dict[str, Any]]:
+        """Collect all persisted virtual workspaces on disk with active status & file counts."""
+        store = self.mode_manager.get_oci_store()
+        active_img = str(getattr(self.mode_manager, "_workspace_image", "") or "").strip()
+        active_ws_id = str(getattr(self.mode_manager, "_workspace_session_id", "") or "").strip()
+        is_active_virtual = self.mode_manager.has_virtual_workspace()
+        items: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for rec in store.list_virtual_workspace_records():
+            img = rec.image_ref or "ubuntu:24.04"
+            pair = (img, rec.workspace_id)
+            seen_keys.add(pair)
+            is_act = is_active_virtual and img == active_img and rec.workspace_id == active_ws_id
+            items.append(
+                {
+                    "workspace_id": rec.workspace_id,
+                    "image_ref": img,
+                    "dir_name": rec.dir_name,
+                    "upperdir_path": str(rec.upperdir_path),
+                    "file_count": int(getattr(rec, "file_count", 0) or 0),
+                    "is_active": is_act,
+                }
+            )
+        if is_active_virtual and active_img and active_ws_id and (active_img, active_ws_id) not in seen_keys:
+            items.insert(
+                0,
+                {
+                    "workspace_id": active_ws_id,
+                    "image_ref": active_img,
+                    "dir_name": f"{active_img}_{active_ws_id}",
+                    "upperdir_path": str(self.mode_manager.effective_workspace()),
+                    "file_count": 0,
+                    "is_active": True,
+                },
+            )
+        return items
+
+    def _collect_reusable_virtual_workspaces(self) -> list[dict[str, str]]:
+        """List virtual workspaces from other chats (and unassigned on-disk upperdirs) for reuse."""
+        items: list[dict[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        active_img = str(getattr(self.mode_manager, "_workspace_image", "") or "").strip()
+        active_ws_id = str(getattr(self.mode_manager, "_workspace_session_id", "") or "").strip()
+        is_active_virtual = self.mode_manager.has_virtual_workspace()
+        store = self.mode_manager.get_oci_store()
+
+        for meta in self.history_store.list_virtual_workspace_sessions(limit=200):
+            ws_id = (meta.workspace_id or meta.session_id).strip()
+            img_ref = meta.workspace_image.strip()
+            if not ws_id or not img_ref:
+                continue
+            if meta.session_id == self.active_session_id:
+                continue
+            is_same_as_active = is_active_virtual and img_ref == active_img and ws_id == active_ws_id
+            on_disk = store.has_workspace_upperdir(img_ref, session_id=ws_id)
+            if not on_disk and store.get_image(img_ref) is None:
+                continue
+            seen_pairs.add((img_ref, ws_id))
+            title_clean = sanitize_terminal_text(meta.title).strip() or meta.session_id
+            active_tag = " [currently attached]" if is_same_as_active else ""
+            state_tag = "" if on_disk else " [lazy/new]"
+            label = f"{title_clean} ({meta.session_id}) · {img_ref} · ws={ws_id}{active_tag}{state_tag}"
+            items.append(
+                {
+                    "key": f"chat:{meta.session_id}",
+                    "label": label,
+                    "source_session_id": meta.session_id,
+                    "image_ref": img_ref,
+                    "workspace_id": ws_id,
+                    "title": title_clean,
+                }
+            )
+
+        for rec in store.list_virtual_workspace_records():
+            if not rec.image_ref:
+                continue
+            pair = (rec.image_ref, rec.workspace_id)
+            if pair in seen_pairs:
+                continue
+            if is_active_virtual and rec.image_ref == active_img and rec.workspace_id == active_ws_id:
+                continue
+            seen_pairs.add(pair)
+            items.append(
+                {
+                    "key": f"disk:{rec.dir_name}",
+                    "label": f"[on disk] {rec.image_ref} · ws={rec.workspace_id}",
+                    "source_session_id": "",
+                    "image_ref": rec.image_ref,
+                    "workspace_id": rec.workspace_id,
+                    "title": rec.dir_name,
+                }
+            )
+        return items
+
+    def _resolve_virtual_workspace_target(self, identifier: str) -> dict[str, str] | None:
+        """Resolve a chat session_id, workspace_id, title, or disk dir name into virtual workspace info."""
+        needle = identifier.strip()
+        if not needle:
+            return None
+        meta = self.history_store.find_virtual_workspace_session(needle)
+        if meta is not None:
+            return {
+                "source_session_id": meta.session_id,
+                "image_ref": meta.workspace_image,
+                "workspace_id": meta.workspace_id or meta.session_id,
+                "title": meta.title,
+            }
+        for item in self._collect_reusable_virtual_workspaces():
+            if needle in {item["workspace_id"], item["source_session_id"], item["key"], item["title"]}:
+                return item
+        return None
+
+    def _use_virtual_workspace_from_chat(
+        self,
+        *,
+        source_session_id: str | None = None,
+        image_ref: str = "",
+        workspace_id: str = "",
+        clone: bool = False,
+    ) -> bool:
+        """Attach (or clone) another chat's virtual workspace onto the currently active chat."""
+        source_label = ""
+        resolved_image = image_ref.strip()
+        resolved_ws_id = workspace_id.strip()
+        if source_session_id:
+            meta = self.history_store.get_session_meta(source_session_id)
+            if meta is None or not meta.has_virtual_workspace:
+                self._append_notice(
+                    f"[oci] Chat '{sanitize_terminal_text(source_session_id)}' does not have a virtual workspace.",
+                    level="warning",
+                )
+                return False
+            resolved_image = meta.workspace_image.strip()
+            resolved_ws_id = (meta.workspace_id or meta.session_id).strip()
+            source_label = f"chat '{sanitize_terminal_text(meta.title)}' ({meta.session_id})"
+        if not resolved_image or not resolved_ws_id:
+            self._append_notice("[oci] Missing virtual workspace image or workspace ID.", level="error")
+            return False
+
+        cur_sid = (
+            self._ensure_regular_session()
+            if self.mode_manager.active_mode.metadata.name != "customization"
+            else None
+        )
+        try:
+            if clone:
+                import secrets as _secrets
+
+                target_ws_id = (
+                    cur_sid
+                    if (cur_sid and cur_sid != resolved_ws_id)
+                    else f"ws-{_secrets.token_hex(3)}"
+                )
+                runner, cloned_upper = self.mode_manager.clone_virtual_workspace(
+                    resolved_image,
+                    source_workspace_id=resolved_ws_id,
+                    target_workspace_id=target_ws_id,
+                    mount_mode=self.settings.workspace_mount_mode,
+                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                )
+                action_msg = (
+                    f"[oci] Cloned virtual workspace from {source_label or resolved_ws_id} "
+                    f"({sanitize_terminal_text(runner.image_ref)}) into new workspace id="
+                    f"{sanitize_terminal_text(target_ws_id)} at {sanitize_terminal_text(str(cloned_upper))}."
+                )
+            else:
+                runner = self.mode_manager.attach_virtual_workspace(
+                    resolved_image,
+                    workspace_id=resolved_ws_id,
+                    mount_mode=self.settings.workspace_mount_mode,
+                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                    allow_network=False,
+                )
+                action_msg = (
+                    f"[oci] Using virtual workspace from {source_label or resolved_ws_id}: "
+                    f"{sanitize_terminal_text(runner.image_ref)} (ws={sanitize_terminal_text(resolved_ws_id)})."
+                )
+            self.settings.workspace_backend = "oci" if runner is not None else "host"
+            if runner is not None:
+                self.settings.workspace_image = runner.image_ref
+            save_settings(self.settings, harness_home=self.harness_home)
+            self._sync_active_session_workspace()
+            self.memory_manager.unload_unused(
+                mode_manager=self.mode_manager,
+                messages=self.mode_manager.conversation,
+            )
+            self._append_notice(action_msg, level="success")
+            self._refresh_status_bar()
+            self._refresh_context_bar()
+            return True
+        except Exception as exc:
+            self._append_notice(
+                f"[oci] Failed to attach virtual workspace: {sanitize_terminal_text(str(exc))}",
+                level="error",
+            )
+            return False
+
+    def _attach_virtual_workspace_image(self, image_ref: str) -> None:
+        """Attach an existing local OCI image as this chat's virtual workspace."""
+        sid = self._ensure_regular_session() if self.mode_manager.active_mode.metadata.name != "customization" else None
+        ws_id = sid or "default"
+        try:
+            runner = self.mode_manager.set_workspace_image(
+                image_ref,
+                mount_mode=self.settings.workspace_mount_mode,
+                idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                allow_network=False,
+                session_id=ws_id,
+                seed_host_workspace=False,
+                reuse_existing_upperdir=True,
+            )
+            self.settings.workspace_backend = "oci" if runner is not None else "host"
+            if runner is not None:
+                self.settings.workspace_image = runner.image_ref
+            save_settings(self.settings, harness_home=self.harness_home)
+            self._sync_active_session_workspace()
+            self._append_notice(
+                f"[oci] Virtual workspace active: {sanitize_terminal_text(runner.image_ref if runner else 'host')}",
+                level="success",
+            )
+            self._refresh_status_bar()
+        except Exception as exc:
+            self._append_notice(
+                f"[oci] Failed to attach virtual workspace image: {sanitize_terminal_text(str(exc))}",
+                level="error",
+            )
+
+    def _export_virtual_workspace(
+        self,
+        *,
+        output_path: str | Path | None = None,
+        session_id: str | None = None,
+        image_ref: str | None = None,
+    ) -> Any | None:
+        """Export the active or specified chat's virtual workspace to a docker-load .tar archive."""
+        target_image: str | None = None
+        target_ws_id: str | None = None
+        if session_id is not None and image_ref is not None:
+            target_image = image_ref
+            target_ws_id = session_id
+            default_name = f"em-workspace-{session_id}.tar"
+        elif session_id is not None:
+            meta = self.history_store.get_session_meta(session_id)
+            if meta is None or not meta.has_virtual_workspace:
+                self._append_notice(
+                    f"[oci] Chat session '{sanitize_terminal_text(session_id)}' does not have a virtual workspace to export.",
+                    level="warning",
+                )
+                return None
+            target_image = meta.workspace_image
+            target_ws_id = meta.workspace_id or meta.session_id
+            default_name = f"em-workspace-{meta.session_id}.tar"
+        else:
+            if not self.mode_manager.has_virtual_workspace():
+                self._append_notice(
+                    "[oci] Current chat does not have an active virtual workspace to export.",
+                    level="warning",
+                )
+                return None
+            default_name = f"em-workspace-{self.active_session_id or 'active'}.tar"
+
+        dest = Path(output_path).expanduser() if output_path else (self.workspace / default_name)
+        if not dest.is_absolute():
+            dest = (self.workspace / dest).resolve()
+        try:
+            res = self.mode_manager.export_virtual_workspace(
+                dest,
+                image_ref=target_image,
+                session_id=target_ws_id,
+            )
+            self.memory_manager.unload_unused(
+                mode_manager=self.mode_manager,
+                messages=self.mode_manager.conversation,
+            )
+            exported_label = target_image or getattr(self.mode_manager, "_workspace_image", None) or "oci"
+            self._append_notice(
+                f"[oci] Exported virtual workspace ({sanitize_terminal_text(str(exported_label))}) to "
+                f"{sanitize_terminal_text(str(res.tar_path))} "
+                f"(+{len(res.added_files)} ~{len(res.modified_files)} -{len(res.deleted_files)}, "
+                f"{res.bytes_written:,} bytes, sha256={res.tar_sha256[:12]}...).",
+                level="success",
+            )
+            return res
+        except Exception as exc:
+            self._append_notice(
+                f"[oci] Export failed: {sanitize_terminal_text(str(exc))}",
+                level="error",
+            )
+            return None
+
+    def action_open_workspace(self) -> None:
+        from em_harness.tui.modals import WorkspacePickerModal
+
+        active_img = getattr(self.mode_manager, "_workspace_image", None)
+        try:
+            available_imgs = [m.full_ref for m in self.mode_manager.get_oci_store().list_images()]
+        except Exception:
+            available_imgs = []
+        default_export = str(
+            self.workspace / f"em-workspace-{self.active_session_id or 'active'}.tar"
+        )
+
+        def _after_pick(picked: Path | dict[str, Any] | None) -> None:
+            if picked is None:
+                if not self.mode_manager.has_virtual_workspace() and self.settings.workspace_backend == "oci":
+                    self.settings.workspace_backend = "host"
+                    save_settings(self.settings, harness_home=self.harness_home)
+                self._sync_active_session_workspace()
+                self._refresh_status_bar()
+                self._restore_composer_focus()
+                return
+            if isinstance(picked, Path):
+                self._apply_workspace(picked)
+            elif isinstance(picked, dict):
+                act = picked.get("action")
+                if act == "create_ubuntu":
+                    self._create_empty_ubuntu_workspace(allow_network=False)
+                elif act == "create_virtual":
+                    ws_name = str(picked.get("workspace_id") or "").strip()
+                    img_ref = str(picked.get("image_ref") or "ubuntu:24.04").strip()
+                    sid = self._ensure_regular_session() if self.mode_manager.active_mode.metadata.name != "customization" else None
+                    target_id = ws_name or sid or f"ws-{int(time.time())}"
+                    try:
+                        runner, upperdir = self.mode_manager.create_named_virtual_workspace(
+                            workspace_id=target_id,
+                            image_ref=img_ref,
+                            activate=True,
+                            mount_mode=self.settings.workspace_mount_mode,
+                            idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                            allow_network=False,
+                        )
+                        self.settings.workspace_backend = "oci"
+                        if runner is not None:
+                            self.settings.workspace_image = runner.image_ref
+                        save_settings(self.settings, harness_home=self.harness_home)
+                        self._sync_active_session_workspace()
+                        self._append_notice(
+                            f"[oci] Created & attached virtual workspace '{sanitize_terminal_text(target_id)}' "
+                            f"({sanitize_terminal_text(runner.image_ref if runner else img_ref)}) at {sanitize_terminal_text(str(upperdir))}.",
+                            level="success",
+                        )
+                        self._refresh_status_bar()
+                    except Exception as exc:
+                        self._append_notice(
+                            f"[oci] Failed to create virtual workspace: {sanitize_terminal_text(str(exc))}",
+                            level="error",
+                        )
+                elif act == "attach_virtual":
+                    self._use_virtual_workspace_from_chat(
+                        image_ref=str(picked.get("image_ref") or ""),
+                        workspace_id=str(picked.get("workspace_id") or ""),
+                        clone=False,
+                    )
+                elif act == "export_virtual_target":
+                    self._export_virtual_workspace(
+                        output_path=str(picked.get("output_path") or ""),
+                        session_id=str(picked.get("workspace_id") or ""),
+                        image_ref=str(picked.get("image_ref") or ""),
+                    )
+                elif act == "delete_virtual":
+                    ok = self.mode_manager.delete_virtual_workspace(
+                        str(picked.get("image_ref") or ""),
+                        workspace_id=str(picked.get("workspace_id") or ""),
+                    )
+                    if ok:
+                        if not self.mode_manager.has_virtual_workspace():
+                            self.settings.workspace_backend = "host"
+                            save_settings(self.settings, harness_home=self.harness_home)
+                            self._sync_active_session_workspace()
+                        self._append_notice(
+                            f"[oci] Removed virtual workspace '{sanitize_terminal_text(str(picked.get('workspace_id') or ''))}'.",
+                            level="warning",
+                        )
+                        self._refresh_status_bar()
+                elif act == "import_image":
+                    self._import_workspace_image(
+                        str(picked.get("tar_path") or ""),
+                        image_name=str(picked.get("image_name") or ""),
+                        activate=bool(picked.get("activate", True)),
+                    )
+                elif act == "attach_chat_workspace":
+                    self._use_virtual_workspace_from_chat(
+                        source_session_id=str(picked.get("source_session_id") or "") or None,
+                        image_ref=str(picked.get("image_ref") or ""),
+                        workspace_id=str(picked.get("workspace_id") or ""),
+                        clone=False,
+                    )
+                elif act == "clone_chat_workspace":
+                    self._use_virtual_workspace_from_chat(
+                        source_session_id=str(picked.get("source_session_id") or "") or None,
+                        image_ref=str(picked.get("image_ref") or ""),
+                        workspace_id=str(picked.get("workspace_id") or ""),
+                        clone=True,
+                    )
+                elif act == "use_image":
+                    self._attach_virtual_workspace_image(str(picked.get("image_ref") or ""))
+                elif act == "export_workspace":
+                    self._export_virtual_workspace(output_path=str(picked.get("output_path") or ""))
+                elif act == "use_host":
+                    self.mode_manager.set_workspace_image(None)
+                    self.settings.workspace_backend = "host"
+                    save_settings(self.settings, harness_home=self.harness_home)
+                    self._sync_active_session_workspace()
+                    ws_raw = str(picked.get("workspace") or "")
+                    if ws_raw:
+                        try:
+                            from em_harness.security.paths import canonicalize_workspace
+
+                            canon = canonicalize_workspace(ws_raw)
+                            if canon != self.workspace:
+                                self._apply_workspace(canon)
+                        except Exception:
+                            pass
+                    self._append_notice("[oci] Switched back to host directory workspace.", level="info")
+                    self._refresh_status_bar()
+            self._restore_composer_focus()
+
+        ws_info = self._workspace_mode_info()
+        chat_workspaces = self._collect_reusable_virtual_workspaces()
+        all_vws = self._collect_all_virtual_workspaces()
+        self.push_screen(
+            WorkspacePickerModal(
+                self.workspace,
+                active_oci_image=active_img,
+                available_oci_images=available_imgs,
+                available_chat_workspaces=chat_workspaces,
+                virtual_workspaces=all_vws,
+                oci_store=self.mode_manager.get_oci_store(),
+                mode_manager=self.mode_manager,
+                can_export_virtual=self.mode_manager.has_virtual_workspace(),
+                default_export_path=default_export,
+                effective_workspace=Path(ws_info["effective_path"]),
+                workspace_session_id=str(ws_info["workspace_id"]),
+            ),
+            callback=_after_pick,
+        )
+
+    def _on_team_agent_status_change(self, record: Any) -> None:
+        """Live callback fired whenever any spawned team agent starts, runs a tool, updates, or finishes."""
+        if not self.is_running:
+            return
+        try:
+            data = record.to_dict()
+        except Exception:
+            return
+        aid = str(data.get("agent_id") or "")
+        if not aid:
+            return
+        try:
+            box = self._team_agent_boxes.get(aid)
+            if box is not None and (box.is_mounted or box.parent is not None):
+                box.update_from_record(data)
+            else:
+                new_box = TeamAgentActivityBox(
+                    data,
+                    text_direction=self.settings.text_direction,
+                    rtl_shaping=self.settings.rtl_shaping_enabled,
+                )
+                self._team_agent_boxes[aid] = new_box
+                self._append_chat_widget(new_box, force_scroll=False)
+        except Exception:
+            pass
+        self._refresh_status_bar()
+        # Push live updates into TeamManagerModal if it is currently open
+        try:
+            from em_harness.tui.modals import TeamManagerModal
+
+            if isinstance(self.screen, TeamManagerModal):
+                orch = getattr(self.mode_manager, "_team_orchestrator", None)
+                if orch is not None:
+                    self.screen.refresh_agents([a.to_dict() for a in orch.list_agents()])
+        except Exception:
+            pass
+
+    def on_team_agent_activity_box_stop_requested(
+        self, event: TeamAgentActivityBox.StopRequested
+    ) -> None:
+        event.stop()
+        orch = self.mode_manager.get_team_orchestrator()
+        ok = orch.stop_agent(event.agent_id)
+        self._append_notice(
+            f"[team] {'Stopped' if ok else 'Could not stop'} agent '{sanitize_terminal_text(event.agent_id)}'.",
+            level="warning" if ok else "info",
+        )
+        self._refresh_status_bar()
+
+    def _format_team_agent_inspection(self, record: Any, trace_events: list[dict[str, Any]]) -> str:
+        data = record.to_dict() if hasattr(record, "to_dict") else dict(record)
+        name = sanitize_terminal_text(str(data.get("name") or data.get("agent_id") or ""))
+        aid = sanitize_terminal_text(str(data.get("agent_id") or ""))
+        status = sanitize_terminal_text(str(data.get("status") or "idle")).upper()
+        role = sanitize_terminal_text(str(data.get("role") or ""))
+        mode = sanitize_terminal_text(str(data.get("mode") or "agent"))
+        rounds = int(data.get("rounds_used") or 0)
+        tools = int(data.get("tool_calls_count") or 0)
+        tokens = int(data.get("tokens_used") or 0)
+        cur_act = sanitize_terminal_text(str(data.get("current_action") or "-"))
+        touched = list(data.get("touched_files") or [])
+        conflicts = list(data.get("conflict_warnings") or [])
+        events = list(data.get("activity_log") or [])
+        summary = sanitize_terminal_text(str(data.get("summary") or "")).strip()
+        err = sanitize_terminal_text(str(data.get("error") or "")).strip()
+        lines = [
+            f"[team:inspect] {name} ({aid}) [{status}] | mode={mode} | role={role} | rounds={rounds} | tools={tools} | tokens={tokens}",
+            f"  Task: {sanitize_terminal_text(str(data.get('task') or ''))}",
+            f"  Now:  {cur_act}",
+            f"  Files ({len(touched)}): {', '.join(sanitize_terminal_text(str(p)) for p in touched) if touched else '(none)'}",
+        ]
+        if conflicts:
+            lines.append(f"  Conflicts: {' | '.join(sanitize_terminal_text(str(c)) for c in conflicts)}")
+        if events:
+            lines.append(f"  Activity Log ({len(events)} event(s)):")
+            for ev in events[-25:]:
+                lines.append(
+                    f"    [{sanitize_terminal_text(str(ev.get('ts', '')))}] "
+                    f"({sanitize_terminal_text(str(ev.get('kind', '')))}) "
+                    f"{sanitize_terminal_text(str(ev.get('message', '')))}"
+                )
+        elif trace_events:
+            lines.append(f"  Trace Events ({len(trace_events)}):")
+            for tev in trace_events[-25:]:
+                lines.append(
+                    f"    [{sanitize_terminal_text(str(tev.get('ts', '')))}] "
+                    f"{sanitize_terminal_text(str(tev.get('event', '')))}: "
+                    f"{sanitize_terminal_text(str(tev.get('summary') or tev.get('tool') or tev.get('message') or ''))}"
+                )
+        if err:
+            lines.append(f"  Error: {err}")
+        if summary:
+            lines.append(f"  Output:\n{summary}")
+        trace_path = sanitize_terminal_text(str(data.get("trace_path") or ""))
+        if trace_path:
+            lines.append(f"  Trace file: {trace_path}")
+        return "\n".join(lines)
+
+    def action_open_team_manager(self) -> None:
+        """Open the Boss / Manager modal for orchestrating multiple agents on the same workspace."""
+        from em_harness.tui.modals import TeamManagerModal
+
+        orch = self.mode_manager.get_team_orchestrator()
+        ws_info = self._workspace_mode_info()
+        ws_label = (
+            f"VIRTUAL (oci:{ws_info['image']})"
+            if ws_info["is_virtual"]
+            else f"ACTUAL ({ws_info['host_path']})"
+        )
+        agents_snapshot = [a.to_dict() for a in orch.list_agents()]
+
+        async def _after_team_action(res: dict[str, Any] | None) -> None:
+            if not res:
+                self._restore_composer_focus()
+                return
+            act = res.get("action")
+            if act == "switch_manager_mode":
+                await self.mode_manager.switch_mode("manager", user_approved=True)
+                self._sync_active_session_state()
+                self._append_notice(
+                    "[manager] Switched to Boss / Manager mode. Spawn and coordinate multiple agents on the same workspace.",
+                    level="success",
+                )
+            elif act == "spawn_agent":
+                try:
+                    provider = self._create_llm_provider()
+                except Exception:
+                    provider = None
+                try:
+                    rec = await orch.spawn_agent(
+                        name=str(res.get("name") or "Worker"),
+                        role=str(res.get("role") or "Workspace Worker"),
+                        task=str(res.get("task") or ""),
+                        mode=str(res.get("mode") or "agent"),
+                        provider=provider,
+                        approval_policy=lambda: self.settings.approval_policy,
+                        approval_callback=self._request_tool_approval,
+                        tool_timeout_seconds=self.settings.tool_timeout_seconds,
+                        tool_max_memory_mb=self.settings.tool_max_memory_mb,
+                        wait=False,
+                    )
+                    self._append_notice(
+                        f"[team] Spawned agent '{sanitize_terminal_text(rec.name)}' ({rec.agent_id}, mode={rec.mode}) "
+                        f"on shared workspace ({sanitize_terminal_text(ws_label)}).",
+                        level="success",
+                    )
+                except Exception as exc:
+                    self._append_notice(
+                        f"[team] Could not spawn agent: {sanitize_terminal_text(str(exc))}",
+                        level="error",
+                    )
+            elif act == "assign_task":
+                try:
+                    provider = self._create_llm_provider()
+                except Exception:
+                    provider = None
+                try:
+                    rec = await orch.assign_task(
+                        str(res.get("agent_id") or ""),
+                        str(res.get("task") or ""),
+                        provider=provider,
+                        approval_policy=lambda: self.settings.approval_policy,
+                        approval_callback=self._request_tool_approval,
+                        tool_timeout_seconds=self.settings.tool_timeout_seconds,
+                        tool_max_memory_mb=self.settings.tool_max_memory_mb,
+                        wait=False,
+                    )
+                    self._append_notice(
+                        f"[team] Assigned directive to '{sanitize_terminal_text(rec.name)}' ({rec.agent_id}).",
+                        level="info",
+                    )
+                except Exception as exc:
+                    self._append_notice(
+                        f"[team] Directive failed: {sanitize_terminal_text(str(exc))}",
+                        level="error",
+                    )
+            elif act == "broadcast":
+                try:
+                    ids = orch.broadcast_directive(str(res.get("message") or ""))
+                    self._append_notice(
+                        f"[team] Broadcast Boss directive to {len(ids)} agent(s).",
+                        level="info",
+                    )
+                except Exception as exc:
+                    self._append_notice(
+                        f"[team] Broadcast failed: {sanitize_terminal_text(str(exc))}",
+                        level="error",
+                    )
+            elif act == "stop_agent":
+                aid = str(res.get("agent_id") or "")
+                ok = orch.stop_agent(aid)
+                self._append_notice(
+                    f"[team] {'Stopped' if ok else 'Could not stop'} agent '{sanitize_terminal_text(aid)}'.",
+                    level="warning" if ok else "info",
+                )
+            elif act == "stop_all":
+                cnt = orch.stop_all()
+                self._append_notice(f"[team] Stopped {cnt} running agent(s).", level="warning")
+            elif act == "dismiss_agent":
+                aid = str(res.get("agent_id") or "")
+                ok = orch.dismiss_agent(aid)
+                report = self.memory_manager.unload_unused(
+                    mode_manager=self.mode_manager, messages=self.mode_manager.conversation
+                )
+                self._append_notice(
+                    f"[team] {'Dismissed' if ok else 'Unknown'} agent '{sanitize_terminal_text(aid)}' (RAM {report.rss_mb:.1f}MB).",
+                    level="info",
+                )
+            elif act == "purge_finished":
+                cnt = orch.purge_finished()
+                report = self.memory_manager.unload_unused(
+                    mode_manager=self.mode_manager, messages=self.mode_manager.conversation
+                )
+                self._append_notice(
+                    f"[team] Purged {cnt} finished agent(s) and freed RAM ({report.rss_mb:.1f}MB).",
+                    level="success",
+                )
+            self._refresh_status_bar()
+            self._restore_composer_focus()
+
+        self.push_screen(
+            TeamManagerModal(
+                workspace_label=ws_label,
+                agents=agents_snapshot,
+                active_mode=self.mode_manager.active_mode.metadata.name,
+                agents_provider=lambda: [a.to_dict() for a in orch.list_agents()],
+                trace_provider=lambda aid: orch.read_agent_trace(aid, limit=60),
+            ),
+            callback=lambda res: asyncio.create_task(_after_team_action(res)),
+        )
+
     def action_open_secrets(self) -> None:
         from em_harness.tui.modals import SecretsModal
 
-        self.push_screen(SecretsModal(self.vault))
+        self.push_screen(
+            SecretsModal(self.vault),
+            callback=lambda _res: self._restore_composer_focus(),
+        )
 
     async def _sync_after_mode_changes(self, result: dict[str, Any]) -> None:
         if result.get("active_modified") or result.get("deleted_active"):
@@ -1007,7 +2455,7 @@ class EMHarnessApp(App[None]):
                 return
             action = result.get("action")
             if result.get("changed") or action == "changed":
-                asyncio.create_task(self._sync_after_mode_changes(result))
+                self._mode_sync_task = asyncio.create_task(self._sync_after_mode_changes(result))
             if action == "switch" and result.get("target_mode"):
                 self._prompt_mode_switch(str(result["target_mode"]), "Selected from TUI Modes menu")
             else:
@@ -1022,34 +2470,57 @@ class EMHarnessApp(App[None]):
             callback=_after_pick,
         )
 
-    def _load_chat_session(self, session_id: str) -> None:
-        if self.mode_manager.active_mode.metadata.name == "customization":
-            self._append_notice(
-                "[isolated] Chat history cannot be loaded inside customization mode. Switch to base or agent mode first.",
-                level="warning",
-            )
-            return
-        try:
-            msgs = self.history_store.load_messages(session_id)
-        except Exception as exc:
-            self._append_notice(self._format_error_notice(exc), level="error")
-            return
+    def _open_tool_inspector(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        outcome: dict[str, Any] | None = None,
+        status: str = "completed",
+    ) -> None:
+        from em_harness.tui.modals import ToolInspectionModal
 
-        self.active_session_id = session_id
-        meta = self.history_store.get_session_meta(session_id)
-        self._active_chat_title = meta.title if meta is not None else ""
-        self._pending_title_session_id = None
-        self._pending_title_user_text = ""
-        self.mode_manager.conversation = msgs
-        self._clear_chat_view()
-        self._append_notice(
-            f"[history] Loaded chat session '{session_id}' ({len(msgs)} message(s)).",
-            level="info",
+        self.push_screen(
+            ToolInspectionModal(
+                tool_name=tool_name,
+                arguments=arguments,
+                outcome=outcome,
+                status=status,
+            )
         )
+
+    def on_tool_activity_box_inspect_requested(
+        self, event: ToolActivityBox.InspectRequested
+    ) -> None:
+        event.stop()
+        self._open_tool_inspector(
+            tool_name=event.tool_name,
+            arguments=event.arguments,
+            outcome=event.outcome,
+            status=event.status,
+        )
+
+    def on_tool_execution_box_inspect_requested(
+        self, event: ToolExecutionBox.InspectRequested
+    ) -> None:
+        event.stop()
+        self._open_tool_inspector(
+            tool_name=event.tool_name,
+            arguments=event.arguments,
+            outcome=event.outcome,
+            status=event.status,
+        )
+
+    def _rebuild_chat_timeline(self, *, notice: str | None = None, notice_level: NoticeLevel = "info") -> None:
+        """Re-render chat widgets cleanly from self.mode_manager.conversation."""
+        msgs = ensure_message_ids(self.mode_manager.conversation)
+        self._clear_chat_view()
+        if notice:
+            self._append_notice(notice, level=notice_level)
         sys_prompt = self.mode_manager.compose_system_prompt()
         ctx_window = self._current_context_window()
         running_msgs: list[Message] = []
-        for msg in msgs:
+        for idx, msg in enumerate(msgs):
             running_msgs.append(msg)
             msg_stats = msg.stats
             if not msg_stats and msg.role in ("user", "assistant"):
@@ -1063,14 +2534,403 @@ class EMHarnessApp(App[None]):
                 )
             stats_line = format_message_stats(msg_stats) if msg_stats else ""
             if msg.role == "user":
-                self._append_user_box(msg.content, stats=stats_line)
+                self._append_user_box(
+                    msg.content,
+                    stats=stats_line,
+                    message_id=msg.id,
+                    message_index=idx,
+                    edited=msg.edited,
+                    attachments=msg.attachments,
+                )
             elif msg.role == "assistant":
                 if msg.thinking and not msg.content:
-                    self._append_thinking_box(msg.thinking, streaming=False, stats=stats_line)
+                    self._append_thinking_box(
+                        msg.thinking,
+                        streaming=False,
+                        stats=stats_line,
+                        message_id=msg.id,
+                        message_index=idx,
+                    )
                 elif msg.thinking:
-                    self._append_thinking_box(msg.thinking, streaming=False)
+                    self._append_thinking_box(
+                        msg.thinking,
+                        streaming=False,
+                        message_id=msg.id,
+                        message_index=idx,
+                    )
                 if msg.content:
-                    self._append_assistant_box(msg.content, streaming=False, stats=stats_line)
+                    self._append_assistant_box(
+                        msg.content,
+                        streaming=False,
+                        stats=stats_line,
+                        message_id=msg.id,
+                        message_index=idx,
+                        edited=msg.edited,
+                    )
+            elif msg.role == "tool":
+                tname = sanitize_terminal_text(msg.tool_name or "tool")
+                preview = sanitize_terminal_text(msg.content[:140])
+                matched_args: dict[str, Any] = {}
+                if msg.tool_call_id:
+                    for prev_msg in reversed(running_msgs[:-1]):
+                        if prev_msg.role == "assistant" and prev_msg.tool_calls:
+                            for tc in prev_msg.tool_calls:
+                                if getattr(tc, "id", "") == msg.tool_call_id:
+                                    matched_args = dict(getattr(tc, "arguments", {}) or {})
+                                    break
+                            if matched_args:
+                                break
+                try:
+                    parsed_out = json.loads(msg.content)
+                    if not isinstance(parsed_out, dict):
+                        parsed_out = {"result": parsed_out}
+                except Exception:
+                    parsed_out = {"raw_output": msg.content}
+                self._append_tool_notice(
+                    f"[tool:{tname}] {preview}",
+                    tool_name=tname,
+                    arguments=matched_args,
+                    outcome=parsed_out,
+                    status="error" if "error" in parsed_out else "completed",
+                    level="error" if "error" in parsed_out else "tool",
+                )
+        self._refresh_context_bar()
+        self._refresh_status_bar()
+
+    def _resolve_conversation_index(
+        self,
+        *,
+        message_id: str = "",
+        message_index: int | None = None,
+    ) -> int | None:
+        conv = self.mode_manager.conversation
+        if message_id:
+            for idx, msg in enumerate(conv):
+                if msg.id == message_id:
+                    return idx
+        if message_index is not None and 0 <= message_index < len(conv):
+            return message_index
+        return None
+
+    def _persist_rewritten_conversation(self) -> None:
+        if self.active_session_id and self.mode_manager.active_mode.metadata.name != "customization":
+            self.history_store.rewrite_session(
+                self.active_session_id,
+                self.mode_manager.conversation,
+                mode=self.mode_manager.active_mode.metadata.name,
+            )
+
+    def delete_message_at_index(self, index: int) -> bool:
+        """Delete message at index (plus linked tool dependencies), persist, and refresh timeline."""
+        if self._busy or self._compacting:
+            self._append_notice(
+                "[context] Wait for generation/compaction to finish before deleting messages.",
+                level="warning",
+            )
+            return False
+        try:
+            res = self.mode_manager.delete_conversation_message(index)
+        except Exception as exc:
+            self._append_notice(f"[delete] {sanitize_terminal_text(str(exc))}", level="error")
+            return False
+        self._persist_rewritten_conversation()
+        removed_total = res.deleted_count
+        extra = (
+            f" (including {removed_total - 1} linked tool entry/entries)"
+            if removed_total > 1
+            else ""
+        )
+        self._rebuild_chat_timeline(
+            notice=f"[context] Deleted {removed_total} message(s){extra}. Future model context updated.",
+            notice_level="warning",
+        )
+        return True
+
+    def edit_message_at_index(
+        self,
+        index: int,
+        new_text: str,
+        *,
+        selection_start: int | None = None,
+        selection_end: int | None = None,
+        truncate_downstream: bool = True,
+    ) -> bool:
+        """Edit full message or selected substring, persist, truncate stale downstream turns, and refresh."""
+        if self._busy or self._compacting:
+            self._append_notice(
+                "[context] Wait for generation/compaction to finish before editing messages.",
+                level="warning",
+            )
+            return False
+        try:
+            res = self.mode_manager.edit_conversation_message(
+                index,
+                sanitize_terminal_text(new_text),
+                selection_start=selection_start,
+                selection_end=selection_end,
+                truncate_downstream=truncate_downstream,
+            )
+        except Exception as exc:
+            self._append_notice(f"[edit] {sanitize_terminal_text(str(exc))}", level="error")
+            return False
+        self._persist_rewritten_conversation()
+        trunc_note = (
+            f" Truncated {res.truncated_downstream_count} stale downstream message(s)."
+            if res.truncated_downstream_count > 0
+            else ""
+        )
+        kind = "selection" if selection_start is not None and selection_end is not None else "message"
+        self._rebuild_chat_timeline(
+            notice=f"[context] Updated {kind} in conversation history.{trunc_note}",
+            notice_level="success",
+        )
+        return True
+
+    def on_markdown_message_box_delete_requested(
+        self, event: MarkdownMessageBox.DeleteRequested
+    ) -> None:
+        event.stop()
+        if self._busy or self._compacting:
+            self._append_notice(
+                "[context] Wait for generation/compaction to finish before deleting messages.",
+                level="warning",
+            )
+            return
+        idx = self._resolve_conversation_index(
+            message_id=event.message_id,
+            message_index=event.message_index,
+        )
+        if idx is None:
+            self._append_notice("[delete] Message is no longer in active conversation.", level="warning")
+            return
+        from em_harness.tui.modals import ConfirmDeleteMessageModal
+
+        conv = self.mode_manager.conversation
+        target = conv[idx]
+        dep_indices = find_dependent_delete_indices(conv, idx)
+        dependent_count = max(0, len(dep_indices) - 1)
+
+        target_id = target.id
+
+        def _after_confirm(confirmed: bool | None) -> None:
+            if confirmed:
+                resolved = self._resolve_conversation_index(
+                    message_id=target_id, message_index=idx
+                )
+                if resolved is not None:
+                    self.delete_message_at_index(resolved)
+            self._restore_composer_focus()
+
+        self.push_screen(
+            ConfirmDeleteMessageModal(
+                role=target.role,
+                preview=target.content or target.thinking,
+                dependent_count=dependent_count,
+            ),
+            callback=_after_confirm,
+        )
+
+    def on_markdown_message_box_edit_requested(
+        self, event: MarkdownMessageBox.EditRequested
+    ) -> None:
+        event.stop()
+        if self._busy or self._compacting:
+            self._append_notice(
+                "[context] Wait for generation/compaction to finish before editing messages.",
+                level="warning",
+            )
+            return
+        idx = self._resolve_conversation_index(
+            message_id=event.message_id,
+            message_index=event.message_index,
+        )
+        if idx is None:
+            self._append_notice("[edit] Message is no longer in active conversation.", level="warning")
+            return
+        from em_harness.tui.modals import EditMessageModal
+
+        conv = self.mode_manager.conversation
+        target = conv[idx]
+        downstream_count = max(0, len(conv) - idx - 1)
+
+        target_id = target.id
+
+        def _after_edit(result: dict[str, Any] | None) -> None:
+            if result:
+                resolved = self._resolve_conversation_index(
+                    message_id=target_id, message_index=idx
+                )
+                if resolved is not None:
+                    self.edit_message_at_index(
+                        resolved,
+                        str(result.get("text", "")),
+                        selection_start=result.get("selection_start"),
+                        selection_end=result.get("selection_end"),
+                        truncate_downstream=bool(result.get("truncate_downstream", True)),
+                    )
+            self._restore_composer_focus()
+
+        self.push_screen(
+            EditMessageModal(
+                role=target.role,
+                full_text=target.content,
+                selection_start=event.selection_start,
+                selection_end=event.selection_end,
+                downstream_count=downstream_count,
+            ),
+            callback=_after_edit,
+        )
+
+    async def _sync_restored_mode_mcp(self) -> None:
+        try:
+            await self.mode_manager.mcp_manager.shutdown_all()
+            enabled_mcps = self.mode_manager._enabled_mcp_servers(self.mode_manager.active_mode)
+            if enabled_mcps:
+                await self.mode_manager.mcp_manager.start_servers(enabled_mcps)
+        except Exception:
+            pass
+
+    def _restore_session_runtime_state(self, meta: Any) -> list[str]:
+        """Restore remembered mode, workspace, provider/model, and runtime settings for a loaded chat."""
+        restored: list[str] = []
+        if meta is None:
+            return restored
+
+        # 1. Restore mode (never auto-enter customization mode)
+        saved_mode = str(getattr(meta, "mode", "") or "").strip()
+        cur_mode = self.mode_manager.active_mode.metadata.name
+        if saved_mode and saved_mode.lower() != "customization" and saved_mode != cur_mode:
+            try:
+                next_bundle = self.mode_manager.load_mode(saved_mode)
+                self.mode_manager.active_mode = next_bundle
+                if not next_bundle.tools:
+                    self.mode_manager._sandbox_runner = None
+                if not self.mode_manager._active_uses_fs_toolkit(next_bundle):
+                    self.mode_manager._fs_toolkit = None
+                if not self.mode_manager._active_uses_doc_toolkit(next_bundle):
+                    self.mode_manager._doc_toolkit = None
+                try:
+                    loop = asyncio.get_running_loop()
+                    if self._mode_sync_task is not None and not self._mode_sync_task.done():
+                        self._mode_sync_task.cancel()
+                    self._mode_sync_task = loop.create_task(self._sync_restored_mode_mcp())
+                except RuntimeError:
+                    pass
+                restored.append(f"mode: {sanitize_terminal_text(next_bundle.metadata.name)}")
+            except Exception:
+                pass
+
+        # 2. Restore host workspace path (if remembered and still exists on disk)
+        saved_ws_path = str(getattr(meta, "workspace_path", "") or "").strip()
+        if saved_ws_path:
+            try:
+                cand_ws = Path(saved_ws_path).expanduser().resolve()
+                if cand_ws.is_dir() and cand_ws != self.workspace:
+                    self.workspace = cand_ws
+                    self.mode_manager.set_workspace(cand_ws)
+                    if not meta.has_virtual_workspace:
+                        restored.append(f"ws: {sanitize_terminal_text(cand_ws.name or str(cand_ws))}")
+            except Exception:
+                pass
+
+        # 3. Restore virtual OCI workspace vs host mode
+        if meta.has_virtual_workspace:
+            try:
+                self.mode_manager.set_workspace_image(
+                    meta.workspace_image,
+                    mount_mode=self.settings.workspace_mount_mode,
+                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                    allow_network=False,
+                    session_id=meta.workspace_id or meta.session_id,
+                    seed_host_workspace=False,
+                    reuse_existing_upperdir=True,
+                )
+                self.settings.workspace_backend = "oci"
+                self.settings.workspace_image = meta.workspace_image
+                restored.append(f"virtual ws: {sanitize_terminal_text(meta.workspace_image)}")
+            except Exception as exc:
+                restored.append(f"virtual ws unavailable: {sanitize_terminal_text(str(exc))}")
+        else:
+            if self.mode_manager.has_virtual_workspace():
+                # Detach previous chat's virtual workspace to free RAM immediately
+                self.mode_manager.set_workspace_image(None)
+            self.settings.workspace_backend = "host"
+
+        # 4. Restore provider profile & model
+        settings_changed = False
+        saved_prof_id = str(getattr(meta, "provider_profile_id", "") or "").strip()
+        saved_model = str(getattr(meta, "model", "") or "").strip()
+        if saved_prof_id and any(p.id == saved_prof_id for p in self.settings.providers):
+            if self.settings.active_provider_id != saved_prof_id:
+                try:
+                    self.settings.set_active_provider(saved_prof_id, model=saved_model or None)
+                    settings_changed = True
+                except Exception:
+                    pass
+        if saved_model and self.settings.llm.model != saved_model:
+            self.settings.llm.model = saved_model
+            self.settings.sync_from_llm()
+            settings_changed = True
+            restored.append(f"model: {sanitize_terminal_text(saved_model)}")
+
+        # 5. Restore approval policy, thinking, reasoning effort, streaming
+        saved_approval = str(getattr(meta, "approval_policy", "") or "").strip()
+        if saved_approval in APPROVAL_POLICY_LABELS and self.settings.approval_policy != saved_approval:
+            self.settings.approval_policy = saved_approval  # type: ignore[assignment]
+            settings_changed = True
+            restored.append(f"approval: {saved_approval}")
+
+        saved_thinking = getattr(meta, "thinking_enabled", None)
+        if isinstance(saved_thinking, bool) and self.settings.llm.thinking_enabled != saved_thinking:
+            self.settings.llm.thinking_enabled = saved_thinking
+            settings_changed = True
+
+        saved_effort = str(getattr(meta, "reasoning_effort", "") or "").strip()
+        if saved_effort in {"off", "low", "medium", "high"} and self.settings.llm.reasoning_effort != saved_effort:
+            self.settings.llm.reasoning_effort = saved_effort  # type: ignore[assignment]
+            settings_changed = True
+
+        saved_streaming = getattr(meta, "streaming", None)
+        if isinstance(saved_streaming, bool) and self.settings.llm.stream_enabled != saved_streaming:
+            self.settings.llm.stream_enabled = saved_streaming
+            settings_changed = True
+
+        if settings_changed:
+            self.settings.sync_from_llm()
+            try:
+                save_settings(self.settings, harness_home=self.harness_home)
+            except Exception:
+                pass
+        return restored
+
+    def _load_chat_session(self, session_id: str) -> None:
+        if self.mode_manager.active_mode.metadata.name == "customization":
+            self._append_notice(
+                "[isolated] Chat history cannot be loaded inside customization mode. Switch to base or agent mode first.",
+                level="warning",
+            )
+            return
+        try:
+            msgs = self.history_store.load_messages(session_id)
+        except Exception as exc:
+            self._append_notice(self._format_error_notice(exc), level="error")
+            return
+        self.active_session_id = session_id
+        meta = self.history_store.get_session_meta(session_id)
+        self._active_chat_title = meta.title if meta is not None else ""
+        self._pending_title_session_id = None
+        self._pending_title_user_text = ""
+        self._last_cache_telemetry = None
+        restored_notes = self._restore_session_runtime_state(meta)
+        self.mode_manager.conversation = ensure_message_ids(msgs)
+        self.memory_manager.unload_unused(
+            mode_manager=self.mode_manager, messages=self.mode_manager.conversation
+        )
+        suffix = f" [{' · '.join(restored_notes)}]" if restored_notes else ""
+        self._rebuild_chat_timeline(
+            notice=f"[history] Loaded chat session '{session_id}' ({len(msgs)} message(s)).{suffix}",
+            notice_level="info",
+        )
         self._refresh_status_bar()
 
     def action_open_chats(self) -> None:
@@ -1084,6 +2944,13 @@ class EMHarnessApp(App[None]):
                 self._start_new_chat()
             elif action == "open" and result.get("session_id"):
                 self._load_chat_session(result["session_id"])
+            elif action == "use_workspace" and result.get("session_id"):
+                self._use_virtual_workspace_from_chat(
+                    source_session_id=result["session_id"],
+                    clone=False,
+                )
+            elif action == "export_workspace" and result.get("session_id"):
+                self._export_virtual_workspace(session_id=result["session_id"])
             elif action == "delete" and result.get("session_id"):
                 sid = result["session_id"]
                 try:
@@ -1113,13 +2980,24 @@ class EMHarnessApp(App[None]):
         self.active_session_id = None
         self._active_chat_title = ""
         self._pending_title_session_id = None
-        self._pending_title_user_text = "" 
+        self._pending_title_user_text = ""
+        self._last_cache_telemetry = None
+        detached_ws = False
+        if self.mode_manager.has_virtual_workspace():
+            self.mode_manager.set_workspace_image(None)
+            detached_ws = True
+        self.clear_pending_attachments()
         self._clear_chat_view()
         report = self.memory_manager.unload_unused(
             mode_manager=self.mode_manager, messages=self.mode_manager.conversation
         )
+        ws_hint = (
+            " Detached previous virtual workspace (use Workspace or F5 Chats -> Use WS to reuse it)."
+            if detached_ws
+            else ""
+        )
         self._append_notice(
-            f"[new chat] Started a fresh conversation (unloaded memory; RAM {report.rss_mb:.1f}MB).",
+            f"[new chat] Started a fresh conversation (unloaded memory; RAM {report.rss_mb:.1f}MB).{ws_hint}",
             level="info",
         )
         self._append_loaded_mcp_notices()
@@ -1175,7 +3053,7 @@ class EMHarnessApp(App[None]):
         try:
             self.settings = load_settings(self.harness_home)
             self.compactor.threshold_ratio = self.settings.llm.compaction_threshold
-            self.memory_manager.keep_recent_thinking_turns = self.settings.keep_recent_thinking_turns
+            self.memory_manager.keep_recent_thinking_turns = self.settings.max_in_memory_thinking_turns
         except Exception:
             pass
         try:
@@ -1212,6 +3090,7 @@ class EMHarnessApp(App[None]):
         report = self.memory_manager.unload_unused(
             mode_manager=self.mode_manager,
             messages=self.mode_manager.conversation,
+            force_idle_shutdown=True,
         )
         parts = [f"RAM={report.rss_mb:.1f}MB", f"gc={report.gc_collected} objs"]
         if report.thinking_turns_trimmed:
@@ -1282,6 +3161,9 @@ class EMHarnessApp(App[None]):
                 tools=self.mode_manager.get_available_tools(),
                 on_progress=_on_compact_progress,
             )
+        except asyncio.CancelledError:
+            activity_box.mark_failed("[compact] Stopped by user — original conversation preserved.")
+            raise
         except Exception as exc:
             err_msg = sanitize_terminal_text(
                 self.vault.redact(
@@ -1297,7 +3179,11 @@ class EMHarnessApp(App[None]):
             raise
 
         if not result.compacted:
-            if not auto:
+            if result.error:
+                activity_box.mark_failed(
+                    f"[compact] Failed (original conversation preserved): {sanitize_terminal_text(result.error)}"
+                )
+            elif not auto:
                 activity_box.mark_noop("[compact] No conversation messages to compact yet.")
             elif activity_box.is_mounted:
                 try:
@@ -1306,34 +3192,73 @@ class EMHarnessApp(App[None]):
                     pass
             return
 
-        activity_box.set_phase("applying", "Rewriting session history & unloading unused RAM...")
-        self.mode_manager.conversation = new_messages
+        activity_box.set_phase("applying", "Replacing conversation with compacted summary & freeing RAM...")
+        self.mode_manager.conversation = ensure_message_ids(new_messages)
         if self.active_session_id and self.mode_manager.active_mode.metadata.name != "customization":
             self.history_store.rewrite_session(
                 self.active_session_id,
-                new_messages,
+                self.mode_manager.conversation,
                 mode=self.mode_manager.active_mode.metadata.name,
             )
         self.memory_manager.unload_unused(
             mode_manager=self.mode_manager, messages=self.mode_manager.conversation
         )
         kind = "auto-compacted" if auto else "compacted"
-        saved = max(0, result.tokens_before - result.tokens_after)
+        saved = max(0, result.tokens_saved)
         saved_pct = (
             int(round((saved / result.tokens_before) * 100))
             if result.tokens_before > 0 and saved > 0
             else 0
         )
-        saved_part = f"-{saved_pct}% saved, " if saved_pct > 0 else ""
-        activity_box.mark_complete(
-            f"[{kind}] Summarized {result.messages_compacted} earlier turn(s) "
+        saved_part = f"saved {saved:,} tokens / -{saved_pct}%, " if saved > 0 else ""
+        summary_line = (
+            f"[{kind}] Replaced {result.messages_compacted} message(s) with 1 structured summary "
             f"({result.tokens_before:,} -> {result.tokens_after:,} tokens, "
-            f"{saved_part}kept {result.messages_preserved} recent turn(s))."
+            f"{saved_part}0 raw messages retained)."
         )
+        activity_box.mark_complete(summary_line)
+        chat = self._chat_scroll()
+        for child in list(chat.children):
+            if child is not activity_box:
+                child.remove()
+        if self.mode_manager.conversation:
+            summary_msg = self.mode_manager.conversation[0]
+            summary_box = AssistantResponseBox(
+                summary_msg.content,
+                mode_name=self.mode_manager.active_mode.metadata.name,
+                streaming=False,
+                subtitle=" compacted summary ",
+                message_id=summary_msg.id,
+                message_index=0,
+            )
+            if activity_box.is_mounted:
+                chat.mount(summary_box, before=activity_box)
+            else:
+                chat.mount(summary_box)
+        self._scroll_chat_to_end(chat, force=True)
+        self._refresh_context_bar()
         self._refresh_status_bar()
 
     def _create_llm_provider(self) -> Any:
-        return create_provider(self.settings.llm, self.vault)
+        from em_harness.llm.base import get_shared_api_pacer
+
+        def _on_api_wait(seconds: float) -> None:
+            if self._busy:
+                self._set_banner_phase(f"API break ({seconds:.1f}s cooldown before send)")
+
+        pacer = get_shared_api_pacer(
+            self.settings.llm.base_url or "default",
+            min_delay_seconds=self.settings.api_delay_min_seconds,
+            max_delay_seconds=self.settings.api_delay_max_seconds,
+            on_wait=_on_api_wait,
+        )
+        return create_provider(
+            self.settings.llm,
+            self.vault,
+            api_delay_min_seconds=self.settings.api_delay_min_seconds,
+            api_delay_max_seconds=self.settings.api_delay_max_seconds,
+            api_pacer=pacer,
+        )
 
     async def _submit_composer_input(self) -> None:
         try:
@@ -1355,7 +3280,7 @@ class EMHarnessApp(App[None]):
 
     async def _submit_prompt_text(self, raw_text: str) -> bool:
         text = raw_text.strip()
-        if not text:
+        if not text and not self._pending_attachments:
             return True
 
         is_slash_command = (
@@ -1371,12 +3296,16 @@ class EMHarnessApp(App[None]):
         if self._compacting:
             self._append_notice("[compact] Please wait until compaction finishes.", level="warning")
             return False
-        if self._busy:
+        has_active_turn = (
+            self._active_turn_task is not None and not self._active_turn_task.done()
+        )
+        if self._busy and not has_active_turn:
             self._append_notice(
                 "[busy] Model is still generating. Press Esc or click Stop to cancel first.",
                 level="warning",
             )
             return False
+        # Allow user to send messages in the middle of an active agentic loop!
 
         if self._current_context_window() is None:
             self._append_notice(
@@ -1387,9 +3316,45 @@ class EMHarnessApp(App[None]):
             self._prompt_unknown_context_window()
             return False
 
+        attached_files = list(self._pending_attachments)
         safe_user_text = sanitize_terminal_text(text)
-        user_msg = Message(role="user", content=safe_user_text)
+        if not safe_user_text and attached_files:
+            names = ", ".join(a.name for a in attached_files)
+            safe_user_text = f"Attached file(s): {names}"
+        user_msg = Message(
+            id=new_message_id(),
+            role="user",
+            content=safe_user_text,
+            attachments=attached_files,
+        )
+        self.clear_pending_attachments()
+        if self._busy:
+            ctx_used, _, _ = self._current_chat_context()
+            user_stats = build_message_stats(
+                role="user",
+                content=safe_user_text,
+                context_used=ctx_used,
+                context_window=self._current_context_window(),
+            )
+            user_msg.stats = user_stats
+            self._rendered_msg_ids.add(user_msg.id)
+            self._mid_loop_user_messages.append(user_msg)
+            self._append_user_box(
+                safe_user_text,
+                stats=format_message_stats(user_stats),
+                message_id=user_msg.id,
+                message_index=len(self.mode_manager.conversation) + len(self._mid_loop_user_messages) - 1,
+                attachments=attached_files,
+            )
+            self._append_notice(
+                "[queued] Sent message into running agentic loop (will be delivered on next step).",
+                level="info",
+            )
+            self._refresh_context_bar()
+            return True
+
         self.mode_manager.conversation.append(user_msg)
+        user_idx = len(self.mode_manager.conversation) - 1
         ctx_used, _, _ = self._current_chat_context()
         user_stats = build_message_stats(
             role="user",
@@ -1402,7 +3367,13 @@ class EMHarnessApp(App[None]):
             self.active_session_id is None
             and self.mode_manager.active_mode.metadata.name != "customization"
         )
-        self._append_user_box(safe_user_text, stats=format_message_stats(user_stats))
+        self._append_user_box(
+            safe_user_text,
+            stats=format_message_stats(user_stats),
+            message_id=user_msg.id,
+            message_index=user_idx,
+            attachments=attached_files,
+        )
         self._persist_message_if_allowed(user_msg)
         if was_new_session and self.active_session_id:
             initial_title = derive_fallback_title(safe_user_text)
@@ -1419,6 +3390,13 @@ class EMHarnessApp(App[None]):
         self._set_thinking_banner(True)
         self._active_turn_task = asyncio.create_task(self._execute_active_turn())
         return True
+
+    def _drain_mid_loop_user_messages(self) -> list[Message]:
+        if not self._mid_loop_user_messages:
+            return []
+        drained = list(self._mid_loop_user_messages)
+        self._mid_loop_user_messages.clear()
+        return drained
 
     def _clear_active_tool_exec_box(self) -> None:
         if self._active_tool_exec_box is not None:
@@ -1441,6 +3419,8 @@ class EMHarnessApp(App[None]):
         round_stream_content_chars = 0
         round_stream_tool_chars = 0
         round_final_stats_text = ""
+        pending_tool_args_queue: dict[str, list[dict[str, Any]]] = {}
+        active_tool_args_by_name: dict[str, dict[str, Any]] = {}
 
         try:
             if self._mcp_startup_task and not self._mcp_startup_task.done():
@@ -1490,6 +3470,8 @@ class EMHarnessApp(App[None]):
                 round_stream_content_chars = 0
                 round_stream_tool_chars = 0
                 round_final_stats_text = ""
+                pending_tool_args_queue.clear()
+                active_tool_args_by_name.clear()
                 round_base_ctx_tokens, _, _ = self._current_chat_context()
                 self._set_banner_phase("")
 
@@ -1552,6 +3534,22 @@ class EMHarnessApp(App[None]):
                 content = str(info.get("content", "") or "")
                 thinking = str(info.get("thinking", "") or "")
                 tool_calls = info.get("tool_calls") or []
+                for tc in tool_calls:
+                    tc_name = str(getattr(tc, "name", "") or "")
+                    tc_args = dict(getattr(tc, "arguments", {}) or {})
+                    pending_tool_args_queue.setdefault(tc_name, []).append(tc_args)
+                if round_tool_box is not None and tool_calls:
+                    round_tool_box._tool_calls_meta = [
+                        {
+                            "name": str(getattr(tc, "name", "") or ""),
+                            "arguments": dict(getattr(tc, "arguments", {}) or {}),
+                        }
+                        for tc in tool_calls
+                    ]
+                    if len(tool_calls) == 1:
+                        round_tool_box._tool_arguments = dict(
+                            getattr(tool_calls[0], "arguments", {}) or {}
+                        )
                 tool_chars = sum(
                     len(getattr(tc, "name", "")) + len(str(getattr(tc, "arguments", "")))
                     for tc in tool_calls
@@ -1574,6 +3572,8 @@ class EMHarnessApp(App[None]):
                     context_used=ctx_after,
                     context_window=self._current_context_window(),
                 )
+                cache_info = extract_cache_telemetry(info.get("usage") or {})
+                self._last_cache_telemetry = cache_info if cache_info else None
                 round_final_stats_text = format_message_stats(stats, live=False)
                 return stats
 
@@ -1629,13 +3629,20 @@ class EMHarnessApp(App[None]):
                         stats=round_final_stats_text,
                     )
 
+                self._last_round_response_box = round_response_box
+                self._last_round_thinking_box = round_thinking_box
                 self._refresh_context_bar()
                 self._chat_scroll().schedule_follow_scroll()
 
             def _on_tool_start(call: ToolCall) -> None:
                 self._clear_active_tool_exec_box()
                 self._set_banner_phase(f"Running tool: {call.name}")
-                box = ToolActivityBox(phase="running", tool_name=call.name)
+                call_args = dict(getattr(call, "arguments", {}) or {})
+                active_tool_args_by_name[call.name] = call_args
+                q = pending_tool_args_queue.get(call.name)
+                if q:
+                    q.pop(0)
+                box = ToolActivityBox(phase="running", tool_name=call.name, tool_arguments=call_args)
                 self._active_tool_exec_box = box
                 self._append_chat_widget(box, force_scroll=False)
 
@@ -1647,64 +3654,106 @@ class EMHarnessApp(App[None]):
                 self._clear_active_tool_exec_box()
                 self._set_banner_phase("")
                 safe_tool = _safe_text(tool_name)
+                call_args = active_tool_args_by_name.pop(tool_name, None)
+                if call_args is None:
+                    q = pending_tool_args_queue.get(tool_name)
+                    call_args = q.pop(0) if q else {}
                 if outcome.get("status") == "denied_by_user":
-                    self._append_notice(
+                    self._append_tool_notice(
                         f"[tool:{safe_tool} denied] {_safe_text(outcome.get('error', 'Denied by user'))}",
+                        tool_name=safe_tool,
+                        arguments=call_args,
+                        outcome=outcome,
+                        status="denied",
                         level="warning",
                     )
                 elif "error" in outcome:
-                    self._append_notice(
+                    self._append_tool_notice(
                         f"[tool:{safe_tool} blocked/error] {_safe_text(outcome['error'])}",
+                        tool_name=safe_tool,
+                        arguments=call_args,
+                        outcome=outcome,
+                        status="error",
                         level="error",
                     )
                 elif tool_name == "shell":
                     exit_code = outcome.get("exit_code", 0)
                     cmd_preview = _safe_text(outcome.get("command", ""), 80)
                     lvl: NoticeLevel = "tool" if exit_code == 0 and not outcome.get("timed_out") else "warning"
-                    self._append_notice(
+                    self._append_tool_notice(
                         f"[tool:shell] exit={exit_code} | {cmd_preview}",
+                        tool_name=safe_tool,
+                        arguments=call_args,
+                        outcome=outcome,
+                        status=f"exit={exit_code}",
                         level=lvl,
                     )
                 elif tool_name == "fetch":
                     status_code = outcome.get("status_code", 200)
                     conv = _safe_text(outcome.get("converter", "markitdown"))
                     url_preview = _safe_text(outcome.get("url", ""), 80)
-                    self._append_notice(
+                    self._append_tool_notice(
                         f"[tool:fetch] HTTP {status_code} ({conv}) | {url_preview}",
+                        tool_name=safe_tool,
+                        arguments=call_args,
+                        outcome=outcome,
+                        status=f"HTTP {status_code}",
                         level="tool",
                     )
                 elif tool_name == "markitdown":
                     conv = _safe_text(outcome.get("converter", "markitdown"))
                     src_preview = _safe_text(outcome.get("source", ""), 80)
-                    self._append_notice(
+                    self._append_tool_notice(
                         f"[tool:markitdown] ({conv}) | {src_preview}",
+                        tool_name=safe_tool,
+                        arguments=call_args,
+                        outcome=outcome,
+                        status="completed",
                         level="tool",
                     )
                 elif tool_name == "stage_mode_file":
-                    self._append_notice(
+                    self._append_tool_notice(
                         f"[staged] {_safe_text(outcome.get('action', 'write'))}: "
                         f"modes/{_safe_text(outcome.get('mode_name'))}/{_safe_text(outcome.get('relative_path'))}",
+                        tool_name=safe_tool,
+                        arguments=call_args,
+                        outcome=outcome,
+                        status="staged",
                         level="tool",
                     )
                 elif tool_name == "stage_delete_mode_file":
-                    self._append_notice(
+                    self._append_tool_notice(
                         f"[staged delete] modes/{_safe_text(outcome.get('mode_name'))}/{_safe_text(outcome.get('relative_path'))}",
+                        tool_name=safe_tool,
+                        arguments=call_args,
+                        outcome=outcome,
+                        status="staged",
                         level="tool",
                     )
                 elif outcome.get("mcp_server"):
                     srv_label = _safe_text(outcome.get("mcp_server"))
-                    self._append_notice(
+                    self._append_tool_notice(
                         f"[mcp:{srv_label} -> {safe_tool}] completed.",
+                        tool_name=safe_tool,
+                        arguments=call_args,
+                        outcome=outcome,
+                        status="completed",
                         level="tool",
                     )
                 else:
-                    self._append_notice(f"[tool:{safe_tool}] completed.", level="tool")
+                    self._append_tool_notice(
+                        f"[tool:{safe_tool}] completed.",
+                        tool_name=safe_tool,
+                        arguments=call_args,
+                        outcome=outcome,
+                        status="completed",
+                        level="tool",
+                    )
 
             turn = await self.mode_manager.run_agent_turn(
                 provider=provider,
                 tool_timeout_seconds=self.settings.tool_timeout_seconds,
                 tool_max_memory_mb=self.settings.tool_max_memory_mb,
-                shell_timeout_seconds=self.settings.shell_timeout_seconds,
                 stream=stream_mode,
                 approval_policy=lambda: self.settings.approval_policy,
                 approval_callback=self._request_tool_approval,
@@ -1715,6 +3764,7 @@ class EMHarnessApp(App[None]):
                 on_tool_start=_on_tool_start,
                 on_tool_event=_on_tool_event,
                 on_message_appended=self._on_turn_message_appended,
+                drain_user_messages=self._drain_mid_loop_user_messages,
             )
         except asyncio.CancelledError:
             partial_thinking = ""
@@ -1753,9 +3803,20 @@ class EMHarnessApp(App[None]):
                     content=partial_content,
                     thinking=partial_thinking,
                     stats=partial_stats,
+                    id=new_message_id(),
                 )
                 self.mode_manager.conversation.append(partial_msg)
+                partial_idx = len(self.mode_manager.conversation) - 1
+                if round_response_box is not None:
+                    round_response_box.message_id = partial_msg.id
+                    round_response_box.message_index = partial_idx
+                if round_thinking_box is not None:
+                    round_thinking_box.message_id = partial_msg.id
+                    round_thinking_box.message_index = partial_idx
                 self._persist_message_if_allowed(partial_msg)
+            for q_msg in self._drain_mid_loop_user_messages():
+                self.mode_manager.conversation.append(q_msg)
+                self._persist_message_if_allowed(q_msg)
             if self.is_running:
                 try:
                     self._append_notice("[stopped] Generation stopped by user.", level="warning")
@@ -1784,8 +3845,15 @@ class EMHarnessApp(App[None]):
             self._busy = False
             self._active_turn_task = None
             self._set_thinking_banner(False)
-            # Prune verbose thinking traces from older turns in RAM (still saved on disk)
-            self.memory_manager.prune_old_thinking(self.mode_manager.conversation)
+            # Always automatically release unused memory & prune older thinking traces after every turn
+            self.memory_manager.touch_activity()
+            if self.settings.auto_memory_reclaim_enabled:
+                self.memory_manager.auto_reclaim_after_turn(
+                    mode_manager=self.mode_manager,
+                    messages=self.mode_manager.conversation,
+                )
+            else:
+                self.memory_manager.prune_old_thinking(self.mode_manager.conversation)
             self._refresh_status_bar()
 
         if (
@@ -1816,17 +3884,63 @@ class EMHarnessApp(App[None]):
 
         if turn.requested_mode_switch:
             target, reason = turn.requested_mode_switch
-            self._prompt_mode_switch(target, reason)
+            self._prompt_mode_switch(target, reason, from_tool_call=True)
         elif turn.should_open_diff_review:
             self.action_open_review()
+        elif self._mid_loop_user_messages and not self._busy:
+            leftover = self._drain_mid_loop_user_messages()
+            if leftover:
+                for q_msg in leftover:
+                    self.mode_manager.conversation.append(q_msg)
+                    self._persist_message_if_allowed(q_msg)
+                self._busy = True
+                self._sync_action_buttons()
+                self._set_thinking_banner(True)
+                self._active_turn_task = asyncio.create_task(self._execute_active_turn())
 
-    def _prompt_mode_switch(self, target_mode: str, reason: str) -> None:
+    def _update_pending_mode_switch_tool_result(
+        self, *, approved: bool, active_mode: str, target_mode: str
+    ) -> bool:
+        """Update the trailing `request_mode_switch` tool result in conversation after user decision."""
+        for msg in reversed(self.mode_manager.conversation):
+            if msg.role == "tool" and msg.tool_name == "request_mode_switch":
+                if approved:
+                    payload = {
+                        "status": "approved",
+                        "target_mode": target_mode,
+                        "active_mode": active_mode,
+                        "message": (
+                            f"Mode switch to '{active_mode}' approved and now active. "
+                            f"Proceed with your work using '{active_mode}' mode tools."
+                        ),
+                    }
+                else:
+                    payload = {
+                        "status": "denied_by_user",
+                        "target_mode": target_mode,
+                        "active_mode": self.mode_manager.active_mode.metadata.name,
+                        "message": "User rejected the mode switch request. Continue in the current mode.",
+                    }
+                msg.content = json.dumps(payload, ensure_ascii=False)
+                return True
+        return False
+
+    def _prompt_mode_switch(
+        self, target_mode: str, reason: str, *, from_tool_call: bool = False
+    ) -> None:
         from em_harness.tui.modals import ModeSwitchModal
 
         will_wipe = target_mode.strip().lower() == "customization"
 
         async def _after_decision(approved: bool | None) -> None:
             if not approved:
+                if from_tool_call:
+                    self._update_pending_mode_switch_tool_result(
+                        approved=False,
+                        active_mode=self.mode_manager.active_mode.metadata.name,
+                        target_mode=target_mode,
+                    )
+                    self._persist_rewritten_conversation()
                 self._append_notice(
                     f"[denied] Mode switch to '{sanitize_terminal_text(target_mode)}' rejected.",
                     level="warning",
@@ -1838,12 +3952,16 @@ class EMHarnessApp(App[None]):
                     self.active_session_id = None
                     self._active_chat_title = ""
                     self._pending_title_session_id = None
-                    self._pending_title_user_text = "" 
+                    self._pending_title_user_text = ""
+                    if self._pending_attachments:
+                        self.clear_pending_attachments()
                     self._clear_chat_view()
                     self._append_notice(
                         "[isolated] Conversation history wiped upon entering customization mode.",
                         level="warning",
                     )
+                if not will_wipe:
+                    self._sync_active_session_state()
                 self._append_notice(
                     f"[switched] Active mode is now '{bundle.metadata.name}'.",
                     level="success",
@@ -1853,6 +3971,20 @@ class EMHarnessApp(App[None]):
                     mode_manager=self.mode_manager, messages=self.mode_manager.conversation
                 )
                 self._refresh_status_bar()
+                if from_tool_call and not will_wipe and not self._busy:
+                    updated = self._update_pending_mode_switch_tool_result(
+                        approved=True,
+                        active_mode=bundle.metadata.name,
+                        target_mode=target_mode,
+                    )
+                    if updated:
+                        self._persist_rewritten_conversation()
+                    self._busy = True
+                    self._sync_action_buttons()
+                    self._set_thinking_banner(
+                        True, phase=f"Working in {bundle.metadata.name} mode"
+                    )
+                    self._active_turn_task = asyncio.create_task(self._execute_active_turn())
             except Exception as exc:
                 self._append_notice(self._format_error_notice(exc), level="error")
 
@@ -1868,16 +4000,20 @@ class EMHarnessApp(App[None]):
         if cmd == "/help":
             self._append_notice(
                 "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
-                "/settings | /provider [list|use <id> [model]] | /model [model_id] | /secrets | /modes | /mode <base|agent|customization|...> | "
+                "/settings | /workspace [status|list|use <id>|clone <id>|path|create ubuntu|import <tar> [tag]|export [tar]|host] | /workspace-image [image|host] | /rtl [auto|rtl|ltr|shape on|off] | /manager | /agents | /agent [list|inspect <id>|spawn|stop|broadcast|purge] | /provider [list|use <id> [model]] | "
+                "/model [model_id] | /secrets | /modes | /mode <base|agent|documents|explorer|customization|...> | "
+                "/eval [mode] | /attach [path] | /detach [idx|all] | /attachments | /edit <idx> <new text> | /delete <idx> | "
                 "/chats | /new | /rename <title> | /thinking [on|off|show|hide|low|medium|high] | /compact | "
                 "/context <tokens> | /review | /history | /rollback <sha> | /unload | /clear | /quit",
                 level="info",
             )
         elif cmd == "/stop":
-            if self._busy:
+            if self._compacting:
+                self.action_stop_compaction()
+            elif self._busy:
                 self.action_stop_generation()
             else:
-                self._append_notice("[stop] No active generation is running.", level="info")
+                self._append_notice("[stop] No active generation or compaction is running.", level="info")
         elif cmd == "/approval":
             if len(parts) < 2:
                 self.action_open_approval_policy()
@@ -1916,6 +4052,7 @@ class EMHarnessApp(App[None]):
                 return
             self.settings.sync_from_llm()
             save_settings(self.settings, harness_home=self.harness_home)
+            self._sync_active_session_state()
             self._append_notice(
                 f"[stream] Real-time streaming is now {'on' if self.settings.llm.stream_enabled else 'off'}.",
                 level="success" if self.settings.llm.stream_enabled else "info",
@@ -1923,6 +4060,159 @@ class EMHarnessApp(App[None]):
             self._refresh_status_bar()
         elif cmd == "/settings":
             self.action_open_settings()
+        elif cmd == "/workspace":
+            raw_ws = cmd_line[len(parts[0]) :].strip()
+            if not raw_ws:
+                self.action_open_workspace()
+                return
+            sub = parts[1].lower()
+            if sub in {"status", "info", "which"}:
+                ws_info = self._workspace_mode_info()
+                if ws_info["is_virtual"]:
+                    self._append_notice(
+                        f"[workspace] Active Mode: VIRTUAL (Docker / OCI Container)\n"
+                        f"  Image:          {ws_info['image']}\n"
+                        f"  Workspace ID:   {ws_info['workspace_id'] or 'default'}\n"
+                        f"  Isolated Path:  {sanitize_terminal_text(ws_info['effective_path'])}\n"
+                        f"  Host Fallback:  {sanitize_terminal_text(ws_info['host_path'])}",
+                        level="info",
+                    )
+                else:
+                    self._append_notice(
+                        f"[workspace] Active Mode: ACTUAL (Host Directory)\n"
+                        f"  Host Directory: {sanitize_terminal_text(ws_info['host_path'])}\n"
+                        f"  Virtual OCI:    inactive (use Workspace -> Create Empty Ubuntu Workspace or /workspace create ubuntu)",
+                        level="info",
+                    )
+                return
+            if sub in {"list", "chats"}:
+                items = self._collect_reusable_virtual_workspaces()
+                if not items:
+                    self._append_notice(
+                        "[workspace] No other virtual workspaces found across saved chats or on disk.",
+                        level="info",
+                    )
+                else:
+                    lines = ["[workspace] Available virtual workspaces from other chats / disk:"]
+                    for item in items:
+                        lines.append(f"  - {item['label']}")
+                    lines.append("Use `/workspace use <session_or_ws_id>` or `/workspace clone <session_or_ws_id>`.")
+                    self._append_notice("\n".join(lines), level="info")
+                return
+            if sub in {"use", "attach", "clone"}:
+                if len(parts) < 3:
+                    self._append_notice(
+                        f"[error] Usage: /workspace {sub} <session_id_or_workspace_id>",
+                        level="error",
+                    )
+                    return
+                target_id = cmd_line.split(None, 2)[2].strip()
+                resolved = self._resolve_virtual_workspace_target(target_id)
+                if resolved is None:
+                    self._append_notice(
+                        f"[oci] No virtual workspace found matching '{sanitize_terminal_text(target_id)}'. Run `/workspace list` to inspect available IDs.",
+                        level="warning",
+                    )
+                    return
+                self._use_virtual_workspace_from_chat(
+                    source_session_id=resolved.get("source_session_id") or None,
+                    image_ref=resolved.get("image_ref", ""),
+                    workspace_id=resolved.get("workspace_id", ""),
+                    clone=(sub == "clone"),
+                )
+                return
+            if sub == "create":
+                target_kind = parts[2].lower() if len(parts) >= 3 else "ubuntu"
+                if target_kind in {"ubuntu", "empty", "docker"}:
+                    self._create_empty_ubuntu_workspace(allow_network=False)
+                else:
+                    self._attach_virtual_workspace_image(parts[2])
+                return
+            if sub == "import":
+                if len(parts) < 3:
+                    self._append_notice(
+                        "[error] Usage: /workspace import <path-to-image.tar[.gz]> [image:tag]",
+                        level="error",
+                    )
+                    return
+                tar_arg = parts[2]
+                name_arg = parts[3] if len(parts) >= 4 else ""
+                self._import_workspace_image(tar_arg, image_name=name_arg)
+                return
+            if sub == "export":
+                out_arg = cmd_line.split(None, 2)[2].strip() if len(parts) >= 3 else None
+                self._export_virtual_workspace(output_path=out_arg)
+                return
+            if sub == "host":
+                self.mode_manager.set_workspace_image(None)
+                self.settings.workspace_backend = "host"
+                save_settings(self.settings, harness_home=self.harness_home)
+                self._sync_active_session_workspace()
+                if len(parts) >= 3:
+                    try:
+                        from em_harness.security.paths import canonicalize_workspace
+
+                        self._apply_workspace(canonicalize_workspace(cmd_line.split(None, 2)[2].strip()))
+                    except Exception as exc:
+                        self._append_notice(
+                            f"[workspace] Invalid directory: {sanitize_terminal_text(str(exc))}",
+                            level="error",
+                        )
+                else:
+                    self._append_notice("[oci] Switched back to host directory workspace.", level="info")
+                    self._refresh_status_bar()
+                return
+            try:
+                from em_harness.security.paths import canonicalize_workspace
+
+                self._apply_workspace(canonicalize_workspace(raw_ws))
+            except Exception as exc:
+                self._append_notice(
+                    f"[workspace] Invalid directory: {sanitize_terminal_text(str(exc))}",
+                    level="error",
+                )
+        elif cmd == "/workspace-image":
+            raw_img = cmd_line[len(parts[0]) :].strip()
+            if not raw_img:
+                active_img = getattr(self.mode_manager, "_workspace_image", None) or "host"
+                self._append_notice(
+                    f"[oci] Active workspace image: {sanitize_terminal_text(active_img)}. "
+                    "Usage: /workspace-image ubuntu:24.04 | host | <image:tag>",
+                    level="info",
+                )
+                return
+            try:
+                runner = self.mode_manager.set_workspace_image(
+                    None if raw_img.lower() in {"host", "none"} else raw_img,
+                    mount_mode=self.settings.workspace_mount_mode,
+                    idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
+                    allow_network=False,
+                )
+                self.settings.workspace_backend = "oci" if runner is not None else "host"
+                if runner is not None:
+                    self.settings.workspace_image = runner.image_ref
+                save_settings(self.settings, harness_home=self.harness_home)
+                self._append_notice(
+                    f"[oci] Workspace runtime set to: {sanitize_terminal_text(runner.image_ref if runner else 'host directory')}",
+                    level="success",
+                )
+                self._refresh_status_bar()
+            except Exception as exc:
+                self._append_notice(
+                    f"[oci] Failed to set workspace image: {sanitize_terminal_text(str(exc))}",
+                    level="error",
+                )
+        elif cmd == "/eval":
+            target_mode = parts[1].strip().lower() if len(parts) >= 2 else self.mode_manager.active_mode.metadata.name
+            report = self.mode_manager.get_eval_gate().evaluate_mode(target_mode)
+            self._append_notice(
+                sanitize_terminal_text(report.summary_text()),
+                level="success" if report.passed else "error",
+            )
+            self.memory_manager.auto_reclaim_after_turn(
+                mode_manager=self.mode_manager,
+                messages=self.mode_manager.conversation,
+            )
         elif cmd == "/provider":
             if len(parts) < 2:
                 self.action_open_settings()
@@ -2051,6 +4341,7 @@ class EMHarnessApp(App[None]):
                 return
             self.settings.sync_from_llm()
             save_settings(self.settings, harness_home=self.harness_home)
+            self._sync_active_session_state()
             self._sync_thinking_box_visibility()
             self._append_notice(
                 f"[thinking] enabled={self.settings.llm.thinking_enabled}, "
@@ -2069,8 +4360,212 @@ class EMHarnessApp(App[None]):
                 self._active_turn_task.cancel()
             await self.mode_manager.mcp_manager.shutdown_all()
             self.exit()
+        elif cmd == "/attach":
+            arg = cmd_line[len(parts[0]) :].strip()
+            if not arg:
+                self.action_attach_file()
+            else:
+                att = self.attach_file(arg)
+                if att is not None:
+                    self._append_notice(
+                        f"[attach] Staged {format_attachment_chip_label(att)}.",
+                        level="success",
+                    )
+        elif cmd == "/detach":
+            if not self._pending_attachments:
+                self._append_notice("[attach] No pending attachments.", level="info")
+                return
+            arg = parts[1].lower() if len(parts) >= 2 else "all"
+            if arg == "all":
+                self.clear_pending_attachments()
+                self._append_notice("[attach] Cleared all pending attachments.", level="info")
+            else:
+                try:
+                    pos = int(arg) - 1
+                    if 0 <= pos < len(self._pending_attachments):
+                        removed = self._pending_attachments[pos]
+                        self.remove_pending_attachment(removed.id)
+                        self._append_notice(
+                            f"[attach] Removed '{sanitize_terminal_text(removed.name)}'.",
+                            level="info",
+                        )
+                    else:
+                        raise ValueError("index out of range")
+                except ValueError:
+                    self._append_notice("[error] Usage: /detach [all|<1-based index>]", level="error")
+        elif cmd == "/attachments":
+            if not self._pending_attachments:
+                self._append_notice("[attach] No pending attachments.", level="info")
+            else:
+                listing = ", ".join(
+                    f"#{i + 1} {format_attachment_chip_label(a)}"
+                    for i, a in enumerate(self._pending_attachments)
+                )
+                self._append_notice(f"[attach] Pending: {listing}", level="info")
+        elif cmd == "/delete":
+            if len(parts) < 2:
+                self._append_notice("[error] Usage: /delete <1-based message index>", level="error")
+                return
+            try:
+                idx = int(parts[1]) - 1
+            except ValueError:
+                self._append_notice("[error] Usage: /delete <1-based message index>", level="error")
+                return
+            self.delete_message_at_index(idx)
+        elif cmd == "/edit":
+            if len(parts) < 3:
+                self._append_notice(
+                    "[error] Usage: /edit <1-based message index> <replacement text>",
+                    level="error",
+                )
+                return
+            try:
+                idx = int(parts[1]) - 1
+            except ValueError:
+                self._append_notice(
+                    "[error] Usage: /edit <1-based message index> <replacement text>",
+                    level="error",
+                )
+                return
+            new_text = cmd_line.split(None, 2)[2]
+            self.edit_message_at_index(idx, new_text, truncate_downstream=True)
         elif cmd == "/compact":
             self.action_compact_context()
+        elif cmd == "/rtl":
+            if len(parts) < 2:
+                self._append_notice(
+                    f"[rtl] Direction: {self.settings.text_direction} | Shaping: {'on' if self.settings.rtl_shaping_enabled else 'off'}. "
+                    "Usage: /rtl [auto|rtl|ltr|shape on|shape off]",
+                    level="info",
+                )
+                return
+            sub = parts[1].lower()
+            if sub in {"auto", "rtl", "ltr"}:
+                self.settings.text_direction = sub  # type: ignore[assignment]
+            elif sub == "shape" and len(parts) >= 3 and parts[2].lower() in {"on", "off"}:
+                self.settings.rtl_shaping_enabled = parts[2].lower() == "on"
+            else:
+                self._append_notice("[error] Usage: /rtl [auto|rtl|ltr|shape on|shape off]", level="error")
+                return
+            save_settings(self.settings, harness_home=self.harness_home)
+            self._sync_rtl_boxes()
+            self._append_notice(
+                f"[rtl] Updated TUI text direction={self.settings.text_direction}, "
+                f"shaping={'on' if self.settings.rtl_shaping_enabled else 'off'}.",
+                level="success",
+            )
+        elif cmd in {"/manager", "/agents", "/team"}:
+            if cmd == "/manager" and len(parts) >= 2 and parts[1].lower() == "mode":
+                self._prompt_mode_switch("manager", "User switched to Boss / Manager mode")
+            else:
+                self.action_open_team_manager()
+        elif cmd == "/agent":
+            orch = self.mode_manager.get_team_orchestrator()
+            if len(parts) < 2:
+                self.action_open_team_manager()
+                return
+            sub = parts[1].lower()
+            if sub == "list":
+                agents = orch.list_agents()
+                if not agents:
+                    self._append_notice("[team] No worker agents on this workspace yet.", level="info")
+                else:
+                    ws_info = self._workspace_mode_info()
+                    ws_tag = f"VIRTUAL ({ws_info['image']})" if ws_info["is_virtual"] else f"ACTUAL ({ws_info['short_target']})"
+                    lines = [f"Managed Agents on {ws_tag} workspace ({len(agents)}):"]
+                    for a in agents:
+                        now_part = f" | now={a.current_action}" if a.current_action else ""
+                        lines.append(
+                            f"  - {a.agent_id} | {a.name} ({a.role}) [{a.status}] "
+                            f"mode={a.mode} rounds={a.rounds_used} tools={a.tool_calls_count} "
+                            f"files={len(a.touched_files)}{now_part}"
+                        )
+                    lines.append("Tip: run '/agent inspect <agent_id|name>' or open Team to inspect full logs and output.")
+                    self._append_notice("\n".join(lines), level="info")
+            elif sub in {"inspect", "log", "logs", "show"}:
+                if len(parts) < 3:
+                    self._append_notice(
+                        "[error] Usage: /agent inspect <agent_id|name>",
+                        level="error",
+                    )
+                    return
+                target = cmd_line.split(None, 2)[2].strip()
+                rec = orch.get_agent(target)
+                if rec is None:
+                    self._append_notice(
+                        f"[team] Unknown agent '{sanitize_terminal_text(target)}'. Run '/agent list' to see IDs.",
+                        level="error",
+                    )
+                    return
+                trace_events = orch.read_agent_trace(rec.agent_id, limit=60)
+                self._append_notice(
+                    self._format_team_agent_inspection(rec, trace_events),
+                    level="success" if rec.status == "completed" else ("error" if rec.status == "error" else "info"),
+                )
+            elif sub == "spawn":
+                rest = cmd_line.split(None, 2)[2] if len(parts) >= 3 else ""
+                segs = [s.strip() for s in rest.split("|")]
+                if len(segs) < 2:
+                    self._append_notice(
+                        "[error] Usage: /agent spawn <name> | <role> | <task> (or <name> | <task>)",
+                        level="error",
+                    )
+                    return
+                name_s = segs[0]
+                role_s = segs[1] if len(segs) >= 3 else "Workspace Worker"
+                task_s = segs[2] if len(segs) >= 3 else segs[1]
+                try:
+                    provider = self._create_llm_provider()
+                except Exception:
+                    provider = None
+                try:
+                    rec = await orch.spawn_agent(
+                        name=name_s,
+                        role=role_s,
+                        task=task_s,
+                        provider=provider,
+                        approval_policy=lambda: self.settings.approval_policy,
+                        approval_callback=self._request_tool_approval,
+                        wait=False,
+                    )
+                    self._append_notice(
+                        f"[team] Spawned '{sanitize_terminal_text(rec.name)}' ({rec.agent_id}) on shared workspace.",
+                        level="success",
+                    )
+                    self._refresh_status_bar()
+                except Exception as exc:
+                    self._append_notice(f"[team] Failed to spawn agent: {sanitize_terminal_text(str(exc))}", level="error")
+            elif sub == "stop":
+                target = parts[2] if len(parts) >= 3 else "all"
+                if target.lower() == "all":
+                    cnt = orch.stop_all()
+                    self._append_notice(f"[team] Stopped {cnt} running agent(s).", level="warning")
+                else:
+                    ok = orch.stop_agent(target)
+                    self._append_notice(
+                        f"[team] {'Stopped' if ok else 'Could not stop'} agent '{sanitize_terminal_text(target)}'.",
+                        level="warning" if ok else "info",
+                    )
+                self._refresh_status_bar()
+            elif sub == "purge":
+                cnt = orch.purge_finished()
+                rep = self.memory_manager.unload_unused(
+                    mode_manager=self.mode_manager, messages=self.mode_manager.conversation
+                )
+                self._append_notice(
+                    f"[team] Purged {cnt} finished agent(s) (RAM {rep.rss_mb:.1f}MB).",
+                    level="success",
+                )
+                self._refresh_status_bar()
+            elif sub == "broadcast" and len(parts) >= 3:
+                msg = cmd_line.split(None, 2)[2].strip()
+                ids = orch.broadcast_directive(msg)
+                self._append_notice(f"[team] Broadcast directive to {len(ids)} agent(s).", level="info")
+            else:
+                self._append_notice(
+                    "[error] Usage: /agent [list | inspect <id|name> | spawn <name> | <role> | <task> | stop <id|all> | broadcast <msg> | purge]",
+                    level="error",
+                )
         elif cmd == "/context":
             if len(parts) < 2:
                 self._prompt_unknown_context_window()

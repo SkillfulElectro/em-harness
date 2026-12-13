@@ -22,8 +22,8 @@ SHELL_TOOL_DEFINITION = ToolDefinition(
     name="shell",
     description=(
         "Execute a shell command inside the canonical workspace directory so the agent can run tests, "
-        "linters, compilers, git checks, and inspect bugs. Supports optional 'cwd' (within workspace) "
-        "and 'timeout_seconds' (1-300)."
+        "linters, compilers, git checks, and inspect bugs. Supports optional 'cwd' (within workspace). "
+        "Runs without a timeout and can be cancelled anytime via Stop."
     ),
     input_schema={
         "type": "object",
@@ -32,12 +32,6 @@ SHELL_TOOL_DEFINITION = ToolDefinition(
             "cwd": {
                 "type": "string",
                 "description": "Optional working directory relative to workspace (defaults to workspace root)",
-            },
-            "timeout_seconds": {
-                "type": "number",
-                "minimum": 1,
-                "maximum": 300,
-                "description": "Command timeout in seconds (default 30)",
             },
         },
         "required": ["command"],
@@ -113,25 +107,35 @@ async def run_shell_tool(
     arguments: dict[str, Any],
     vault: SecretVault,
     policy: SecurityPolicy | None = None,
-    default_timeout: float = 30.0,
+    default_timeout: float | None = None,
+    rootfs_runner: Any | None = None,
 ) -> dict[str, Any]:
-    """Run a shell command asynchronously inside `${workspace}` with clean Stop cancellation."""
+    """Run a shell command asynchronously inside `${workspace}` or active daemonless OCI rootfs."""
+    del default_timeout  # Shell commands run without timeouts; kept only for signature compatibility.
     command = str(arguments.get("command", "")).strip()
     if not command:
         raise ValueError("'command' cannot be empty.")
 
     raw_cwd = str(arguments.get("cwd") or ".")
+
+    if rootfs_runner is not None:
+        res = await rootfs_runner.execute(command, cwd=raw_cwd)
+        return {
+            "command": sanitize_terminal_text(vault.redact(str(res.command))),
+            "cwd": sanitize_terminal_text(str(res.cwd)),
+            "exit_code": res.exit_code,
+            "timed_out": False,
+            "truncated": res.truncated,
+            "stdout": sanitize_terminal_text(vault.redact(str(res.stdout))),
+            "stderr": sanitize_terminal_text(vault.redact(str(res.stderr))),
+            "workspace_image": res.image_name,
+            "runtime_backend": res.backend,
+        }
     target_cwd = resolve_within_workspace(workspace, raw_cwd)
     if policy is not None:
         policy.assert_path_not_protected(target_cwd)
     if not target_cwd.is_dir():
         raise NotADirectoryError(f"Working directory does not exist: {raw_cwd}")
-
-    raw_timeout = arguments.get("timeout_seconds", default_timeout)
-    try:
-        timeout = max(1.0, min(300.0, float(raw_timeout)))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("'timeout_seconds' must be a number between 1 and 300.") from exc
 
     spawn_kwargs: dict[str, Any] = {
         "cwd": str(target_cwd),
@@ -162,15 +166,8 @@ async def run_shell_tool(
                     await asyncio.gather(out_task, err_task, return_exceptions=True)
                 raise
 
-        (stdout_bytes, out_overflow), (stderr_bytes, err_overflow), _rc = await asyncio.wait_for(
-            _collect(), timeout=timeout
-        )
-    except TimeoutError:
-        timed_out = True
-        await _terminate_process(proc)
-        stdout_bytes = b""
-        stderr_bytes = f"Command timed out after {timeout:.1f}s.".encode()
-    except asyncio.CancelledError:
+        (stdout_bytes, out_overflow), (stderr_bytes, err_overflow), _rc = await _collect()
+    except BaseException:
         await _terminate_process(proc)
         raise
 

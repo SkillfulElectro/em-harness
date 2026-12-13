@@ -151,9 +151,9 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
 
 def test_v019_version_bump() -> None:
     root = Path(__file__).resolve().parent.parent
-    assert __version__ == "0.1.11"
-    assert 'version = "0.1.11"' in (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert "v0.1.11" in (root / "README.md").read_text(encoding="utf-8")
+    assert __version__ == "0.3.7"
+    assert 'version = "0.3.7"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
@@ -456,7 +456,7 @@ async def test_compact_button_shows_live_animation_and_phases(tmp_path: Path) ->
         # While compacting: CompactionActivityBox is animating AND Compact button indicates progress
         compact_box = list(app.query(CompactionActivityBox))[0]
         assert compact_box.is_animating is True
-        assert str(app.query_one("#btn-compact", Button).label) == "Compacting..."
+        assert str(app.query_one("#btn-compact", Button).label) == "Stop Compact"
         assert "Compacting" in compact_box.notice_text
 
         # Release the compaction provider and wait for compaction to finish cleanly

@@ -376,19 +376,23 @@ class MCPStdioClient:
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await self._stderr_task
             self._stderr_task = None
-        if self._proc is None:
-            return
-        if self._proc.returncode is None:
-            try:
-                self._proc.terminate()
-                await asyncio.wait_for(self._proc.wait(), timeout=3.0)
-            except TimeoutError:
-                self._proc.kill()
-                await self._proc.wait()
-            except ProcessLookupError:
-                pass
+        proc = self._proc
         self._proc = None
         self._initialized = False
+        if proc is None:
+            return
+        if proc.stdin is not None:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
 
 
 class MCPHttpClient:

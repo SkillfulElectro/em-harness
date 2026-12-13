@@ -518,6 +518,19 @@ def classify_tool_call(
 
     if tool_name in SAFE_FILESYSTEM_TOOLS:
         return ToolSafetyInfo(risk="safe", is_safe=True, reason="Read-only filesystem operation")
+    from em_harness.tools.documents import DOCUMENT_READ_ONLY_TOOLS, DOCUMENT_WRITE_TOOLS
+    if tool_name in DOCUMENT_READ_ONLY_TOOLS:
+        return ToolSafetyInfo(
+            risk="safe",
+            is_safe=True,
+            reason="Read-only workspace document inspection, extraction, or local OCR",
+        )
+    if tool_name in DOCUMENT_WRITE_TOOLS:
+        return ToolSafetyInfo(
+            risk="write",
+            is_safe=False,
+            reason="Creates or modifies a document, presentation, or spreadsheet inside ${workspace}",
+        )
 
     if tool_name == "edit_file" and bool(args.get("dryRun", False)):
         return ToolSafetyInfo(risk="safe", is_safe=True, reason="Dry-run edit preview (no disk write)")
@@ -556,6 +569,48 @@ def classify_tool_call(
                 if is_net
                 else "Read-only MarkItDown workspace document conversion"
             ),
+        )
+
+    if tool_name in {
+        "list_team_agents",
+        "inspect_agent_output",
+        "stop_team_agent",
+        "stop_all_team_agents",
+        "dismiss_team_agent",
+    }:
+        return ToolSafetyInfo(
+            risk="safe",
+            is_safe=True,
+            reason="Boss/Manager team inspection or lifecycle control",
+        )
+
+    if tool_name in {"create_team_agent", "assign_agent_task", "broadcast_directive"}:
+        worker_mode = str(args.get("mode") or "agent").strip().lower()
+        if tool_name == "create_team_agent" and worker_mode == "explorer":
+            return ToolSafetyInfo(
+                risk="safe",
+                is_safe=True,
+                reason="Spawn read-only explorer worker agent on shared workspace",
+            )
+        return ToolSafetyInfo(
+            risk="custom",
+            is_safe=False,
+            reason=f"Boss/Manager delegation '{tool_name}' on shared workspace requires review",
+        )
+
+    if tool_name == "spawn_subagent":
+        sub_mode = str(args.get("mode") or "explorer").strip().lower()
+        isolate = bool(args.get("isolate_workspace", False))
+        if sub_mode == "explorer" and not isolate:
+            return ToolSafetyInfo(
+                risk="safe",
+                is_safe=True,
+                reason="Read-only ephemeral explorer sub-agent (SAFE_FILESYSTEM_TOOLS only)",
+            )
+        return ToolSafetyInfo(
+            risk="custom",
+            is_safe=False,
+            reason=f"Ephemeral sub-agent delegation in '{sub_mode}' mode requires review",
         )
 
     if tool_name == "shell":

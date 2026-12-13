@@ -7,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 
-IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization", "agent"})
+IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization", "agent", "documents", "explorer", "manager"})
 VALID_MODE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 ALLOWED_MODE_SUBPATHS: tuple[str, ...] = (
     "system_prompt.md",
@@ -98,6 +98,8 @@ class SecurityPolicy:
             self.modes_dir / "base",
             self.modes_dir / "customization",
             self.modes_dir / "agent",
+            self.modes_dir / "documents",
+            self.modes_dir / "explorer",
         ]
         for root in protected_roots:
             canon = Path(os.path.realpath(root))

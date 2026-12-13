@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from em_harness.attachments import format_attachment_text_block
 from em_harness.llm.base import (
     LLMProvider,
     LLMResponse,
@@ -23,6 +24,59 @@ from em_harness.llm.base import (
     parse_json_object_response,
     raise_for_status_with_detail,
 )
+from em_harness.llm.caching import (
+    canonicalize_json_value,
+    canonicalize_tool_definitions,
+    normalize_system_prompt,
+)
+
+
+def _parse_gemini_usage(raw_usage: dict[str, Any]) -> dict[str, int]:
+    """Parse Gemini usageMetadata including cachedContentTokenCount when exposed."""
+    usage: dict[str, int] = {}
+    if isinstance(raw_usage.get("promptTokenCount"), int):
+        usage["prompt_tokens"] = raw_usage["promptTokenCount"]
+    if isinstance(raw_usage.get("candidatesTokenCount"), int):
+        usage["completion_tokens"] = raw_usage["candidatesTokenCount"]
+    if isinstance(raw_usage.get("thoughtsTokenCount"), int):
+        usage["reasoning_tokens"] = raw_usage["thoughtsTokenCount"]
+    if isinstance(raw_usage.get("totalTokenCount"), int):
+        usage["total_tokens"] = raw_usage["totalTokenCount"]
+    if isinstance(raw_usage.get("cachedContentTokenCount"), int):
+        cached = max(0, raw_usage["cachedContentTokenCount"])
+        usage["cache_read_tokens"] = cached
+        if "prompt_tokens" in usage:
+            usage["uncached_input_tokens"] = max(0, usage["prompt_tokens"] - cached)
+    return usage
+
+
+def _serialize_gemini_user_parts(msg: Message) -> list[dict[str, Any]]:
+    """Serialize user turn with native Gemini inlineData parts for images and PDFs."""
+    if not msg.attachments:
+        return [{"text": msg.content}]
+
+    parts: list[dict[str, Any]] = []
+    text_chunks: list[str] = []
+    if msg.content:
+        text_chunks.append(msg.content)
+
+    for att in msg.attachments:
+        if att.category in ("image", "pdf") and att.inline_b64:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": att.media_type,
+                        "data": att.inline_b64,
+                    }
+                }
+            )
+        else:
+            text_chunks.append(format_attachment_text_block(att))
+
+    combined = "\n\n".join(c for c in text_chunks if c)
+    if combined:
+        parts.insert(0, {"text": combined})
+    return parts or [{"text": ""}]
 
 
 class _GeminiStreamAccumulator:
@@ -54,27 +108,17 @@ class _GeminiStreamAccumulator:
             return
         if not isinstance(data, dict):
             return
-
         if "error" in data and data["error"]:
             detail = extract_api_error_detail(json.dumps(data))
             raise ProviderAPIError(
                 f"API stream error: {detail or str(data['error'])}",
                 raw_detail=detail,
             )
-
         if data.get("modelVersion"):
             self._model = str(data["modelVersion"])
-
         raw_usage = data.get("usageMetadata") or {}
         if isinstance(raw_usage, dict):
-            if isinstance(raw_usage.get("promptTokenCount"), int):
-                self._usage["prompt_tokens"] = raw_usage["promptTokenCount"]
-            if isinstance(raw_usage.get("candidatesTokenCount"), int):
-                self._usage["completion_tokens"] = raw_usage["candidatesTokenCount"]
-            if isinstance(raw_usage.get("thoughtsTokenCount"), int):
-                self._usage["reasoning_tokens"] = raw_usage["thoughtsTokenCount"]
-            if isinstance(raw_usage.get("totalTokenCount"), int):
-                self._usage["total_tokens"] = raw_usage["totalTokenCount"]
+            self._usage.update(_parse_gemini_usage(raw_usage))
 
         candidates = data.get("candidates") or []
         if not candidates:
@@ -82,7 +126,6 @@ class _GeminiStreamAccumulator:
         candidate = candidates[0]
         if candidate.get("finishReason"):
             self._stop_reason = str(candidate["finishReason"])
-
         parts = (candidate.get("content") or {}).get("parts") or []
         for part in parts:
             if not isinstance(part, dict):
@@ -158,6 +201,9 @@ class GeminiCompatibleProvider(LLMProvider):
         if self._api_key:
             headers["x-goog-api-key"] = self._api_key
 
+        norm_system = normalize_system_prompt(system_prompt)
+        canon_tools = canonicalize_tool_definitions(tools)
+
         contents: list[dict[str, Any]] = []
         for msg in messages:
             if msg.role == "tool":
@@ -167,7 +213,6 @@ class GeminiCompatibleProvider(LLMProvider):
                         "response": {"output": msg.content},
                     }
                 }
-                # Group consecutive functionResponse parts into one user turn (required by Gemini)
                 if (
                     contents
                     and contents[-1]["role"] == "user"
@@ -183,18 +228,23 @@ class GeminiCompatibleProvider(LLMProvider):
                 and not msg.tool_calls
                 and msg.content.startswith("[COMPACTED CONTEXT SUMMARY")
             ):
-                # Gemini requires conversations to begin with a user turn; emit a leading
-                # compacted context summary as a user preamble so post-compaction calls succeed.
                 contents.append({"role": "user", "parts": [{"text": msg.content}]})
             elif msg.role == "assistant":
                 parts: list[dict[str, Any]] = []
                 if msg.content:
                     parts.append({"text": msg.content})
                 for tc in msg.tool_calls:
-                    parts.append({"functionCall": {"name": tc.name, "args": tc.arguments}})
+                    parts.append(
+                        {
+                            "functionCall": {
+                                "name": tc.name,
+                                "args": canonicalize_json_value(tc.arguments),
+                            }
+                        }
+                    )
                 contents.append({"role": "model", "parts": parts or [{"text": ""}]})
             else:
-                contents.append({"role": "user", "parts": [{"text": msg.content}]})
+                contents.append({"role": "user", "parts": _serialize_gemini_user_parts(msg)})
 
         # Merge consecutive same-role entries so Gemini alternating-turn validation succeeds.
         normalized_contents: list[dict[str, Any]] = []
@@ -216,9 +266,9 @@ class GeminiCompatibleProvider(LLMProvider):
             "contents": contents,
             "generationConfig": generation_config,
         }
-        if system_prompt:
-            payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-        if tools:
+        if norm_system:
+            payload["systemInstruction"] = {"parts": [{"text": norm_system}]}
+        if canon_tools:
             payload["tools"] = [
                 {
                     "functionDeclarations": [
@@ -227,11 +277,10 @@ class GeminiCompatibleProvider(LLMProvider):
                             "description": tool.description,
                             "parameters": tool.input_schema,
                         }
-                        for tool in tools
+                        for tool in canon_tools
                     ]
                 }
             ]
-
         return url, headers, payload
 
     def parse_response(self, data: dict[str, Any]) -> LLMResponse:
@@ -244,13 +293,11 @@ class GeminiCompatibleProvider(LLMProvider):
         candidates = data.get("candidates") or []
         if not candidates:
             return LLMResponse(content="", model=self.model)
-
         candidate = candidates[0]
         parts = (candidate.get("content") or {}).get("parts") or []
         text_parts: list[str] = []
         thinking_parts: list[str] = []
         parsed_calls: list[ToolCall] = []
-
         for idx, part in enumerate(parts):
             if "text" in part:
                 if part.get("thought") is True:
@@ -269,18 +316,8 @@ class GeminiCompatibleProvider(LLMProvider):
                         arguments=raw_args if isinstance(raw_args, dict) else {},
                     )
                 )
-
         raw_usage = data.get("usageMetadata") or {}
-        usage: dict[str, int] = {}
-        if isinstance(raw_usage.get("promptTokenCount"), int):
-            usage["prompt_tokens"] = raw_usage["promptTokenCount"]
-        if isinstance(raw_usage.get("candidatesTokenCount"), int):
-            usage["completion_tokens"] = raw_usage["candidatesTokenCount"]
-        if isinstance(raw_usage.get("thoughtsTokenCount"), int):
-            usage["reasoning_tokens"] = raw_usage["thoughtsTokenCount"]
-        if isinstance(raw_usage.get("totalTokenCount"), int):
-            usage["total_tokens"] = raw_usage["totalTokenCount"]
-
+        usage = _parse_gemini_usage(raw_usage) if isinstance(raw_usage, dict) else {}
         return LLMResponse(
             content="\n".join(p for p in text_parts if p),
             thinking="\n\n".join(thinking_parts),
@@ -342,27 +379,34 @@ class GeminiCompatibleProvider(LLMProvider):
         system_prompt: str,
         messages: list[Message],
         tools: list[ToolDefinition] | None = None,
+        _skip_pacer: bool = False,
     ) -> LLMResponse:
-        url, headers, payload = self.build_request(
-            system_prompt=system_prompt, messages=messages, tools=tools, stream=False
-        )
-        candidates = self._fallback_payloads(payload)
-        for idx, candidate in enumerate(candidates):
-            has_next = idx + 1 < len(candidates)
-            try:
-                async with create_http_client(
-                    url, self.timeout_seconds, transport=self._http_transport
-                ) as client:
-                    response = await client.post(url, headers=headers, json=candidate)
-                    if response.status_code in (400, 422) and has_next:
+        if not _skip_pacer:
+            await self._pace_api_send()
+        try:
+            url, headers, payload = self.build_request(
+                system_prompt=system_prompt, messages=messages, tools=tools, stream=False
+            )
+            candidates = self._fallback_payloads(payload)
+            for idx, candidate in enumerate(candidates):
+                has_next = idx + 1 < len(candidates)
+                try:
+                    async with create_http_client(
+                        url, self.timeout_seconds, transport=self._http_transport
+                    ) as client:
+                        response = await client.post(url, headers=headers, json=candidate)
+                        if response.status_code in (400, 422) and has_next:
+                            continue
+                        raise_for_status_with_detail(response)
+                        return self.parse_response(parse_json_object_response(response))
+                except httpx.RemoteProtocolError as exc:
+                    if has_next:
                         continue
-                    raise_for_status_with_detail(response)
-                    return self.parse_response(parse_json_object_response(response))
-            except httpx.RemoteProtocolError as exc:
-                if has_next:
-                    continue
-                raise enrich_protocol_error(exc, url) from exc
-        raise RuntimeError("No request candidates available.")  # pragma: no cover
+                    raise enrich_protocol_error(exc, url) from exc
+            raise RuntimeError("No request candidates available.")  # pragma: no cover
+        finally:
+            if not _skip_pacer:
+                self._mark_api_send_finished()
 
     async def stream_complete(
         self,
@@ -372,60 +416,66 @@ class GeminiCompatibleProvider(LLMProvider):
         tools: list[ToolDefinition] | None = None,
         on_chunk: Callable[[StreamChunk], None] | None = None,
     ) -> LLMResponse:
-        url, headers, payload = self.build_request(
-            system_prompt=system_prompt, messages=messages, tools=tools, stream=True
-        )
-        candidates = self._fallback_payloads(payload)
-        last_protocol_error: httpx.RemoteProtocolError | None = None
-
-        for idx, candidate in enumerate(candidates):
-            has_next = idx + 1 < len(candidates)
-            emitted_any = False
-
-            def _wrapped_on_chunk(chunk: StreamChunk) -> None:
-                nonlocal emitted_any
-                emitted_any = True
-                if on_chunk is not None:
-                    on_chunk(chunk)
-
-            acc = _GeminiStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
-            retry_next = False
-            try:
-                async with create_http_client(
-                    url, self.timeout_seconds, transport=self._http_transport
-                ) as client:
-                    async with client.stream("POST", url, headers=headers, json=candidate) as response:
-                        if response.status_code in (400, 422) and has_next:
-                            await response.aread()
-                            retry_next = True
-                        elif response.status_code >= 400:
-                            body = (await response.aread()).decode("utf-8", errors="replace")
-                            raise_for_status_with_detail(response, body_text=body)
-                        else:
-                            async for line in response.aiter_lines():
-                                acc.feed_line(line)
-                            return acc.finalize()
-            except httpx.RemoteProtocolError as exc:
-                if emitted_any:
-                    raise enrich_protocol_error(exc, url) from exc
-                last_protocol_error = exc
-                retry_next = True
-
-            if retry_next and has_next:
-                continue
-            if last_protocol_error is not None:
-                break
-
-        if last_protocol_error is not None:
-            fallback_resp = await self.complete(
-                system_prompt=system_prompt,
-                messages=messages,
-                tools=tools,
+        await self._pace_api_send()
+        try:
+            url, headers, payload = self.build_request(
+                system_prompt=system_prompt, messages=messages, tools=tools, stream=True
             )
-            emit_response_chunks(fallback_resp, on_chunk)
-            return fallback_resp
+            candidates = self._fallback_payloads(payload)
+            last_protocol_error: httpx.RemoteProtocolError | None = None
 
-        raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
+            for idx, candidate in enumerate(candidates):
+                has_next = idx + 1 < len(candidates)
+                emitted_any = False
+
+                def _wrapped_on_chunk(chunk: StreamChunk) -> None:
+                    nonlocal emitted_any
+                    emitted_any = True
+                    if on_chunk is not None:
+                        on_chunk(chunk)
+
+                acc = _GeminiStreamAccumulator(self.model, on_chunk=_wrapped_on_chunk)
+                retry_next = False
+                try:
+                    async with create_http_client(
+                        url, self.timeout_seconds, transport=self._http_transport
+                    ) as client:
+                        async with client.stream(
+                            "POST", url, headers=headers, json=candidate
+                        ) as response:
+                            if response.status_code in (400, 422) and has_next:
+                                await response.aread()
+                                retry_next = True
+                            elif response.status_code >= 400:
+                                body = (await response.aread()).decode("utf-8", errors="replace")
+                                raise_for_status_with_detail(response, body_text=body)
+                            else:
+                                async for line in response.aiter_lines():
+                                    acc.feed_line(line)
+                                return acc.finalize()
+                except httpx.RemoteProtocolError as exc:
+                    if emitted_any:
+                        raise enrich_protocol_error(exc, url) from exc
+                    last_protocol_error = exc
+                    retry_next = True
+
+                if retry_next and has_next:
+                    continue
+                if last_protocol_error is not None:
+                    break
+
+            if last_protocol_error is not None:
+                fallback_resp = await self.complete(
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    tools=tools,
+                    _skip_pacer=True,
+                )
+                emit_response_chunks(fallback_resp, on_chunk)
+                return fallback_resp
+            raise RuntimeError("Streaming completion exhausted without response.")  # pragma: no cover
+        finally:
+            self._mark_api_send_finished()
 
     async def generate_title(self, *, system_prompt: str, user_prompt: str) -> str:
         return await self._request_title_via_complete(

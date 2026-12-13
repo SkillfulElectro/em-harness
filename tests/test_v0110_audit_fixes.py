@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 
 def test_v0110_version_metadata() -> None:
-    assert __version__ == "0.1.11"
+    assert __version__ == "0.3.7"
     repo_root = Path(__file__).resolve().parent.parent
-    assert 'version = "0.1.11"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
 
 
@@ -516,9 +516,11 @@ async def test_compaction_preserves_tool_call_pairs_and_provider_role_normalizat
         force=True,
     )
     assert result.compacted is True
-    # First preserved message after summary must be the assistant(tool_calls), NOT an orphaned role="tool"
-    assert new_msgs[1].role == "assistant"
-    assert len(new_msgs[1].tool_calls) == 1
+    # Full-conversation compaction normalizes orphaned tool results and replaces entire history with 1 summary
+    assert result.messages_preserved == 0
+    assert len(new_msgs) == 1
+    assert new_msgs[0].role == "assistant"
+    assert new_msgs[0].content.startswith("[COMPACTED CONTEXT SUMMARY")
 
     # Anthropic & Gemini must normalize compacted conversation to start with role="user"
     compacted_convo = [

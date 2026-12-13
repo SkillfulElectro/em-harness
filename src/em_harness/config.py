@@ -427,14 +427,67 @@ class HarnessSettings(BaseModel):
         default="auto_safe",
         description="Tool approval policy: 'auto_approve', 'auto_safe', or 'always_review'.",
     )
-    shell_timeout_seconds: float = Field(default=30.0, ge=1.0, le=300.0)
+    shell_timeout_seconds: float | None = Field(
+        default=None,
+        description="Deprecated; shell commands run without a timeout and can be cancelled via Stop.",
+    )
     tool_timeout_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
     tool_max_memory_mb: int = Field(default=64, ge=8, le=512)
     max_scrollback_lines: int = Field(default=500, ge=100, le=5000)
     max_in_memory_thinking_turns: int = Field(default=2, ge=0, le=20)
+    workspace_backend: Literal["host", "oci"] = Field(
+        default="host",
+        description="Active workspace backend: 'host' directory or daemonless 'oci' image rootfs.",
+    )
+    workspace_image: str = Field(
+        default="ubuntu:24.04",
+        description="Default daemonless OCI workspace image reference (e.g. 'ubuntu:24.04').",
+    )
+    workspace_mount_mode: Literal["isolated", "bind"] = Field(
+        default="isolated",
+        description="OCI workspace mount mode: 'isolated' CoW copy or 'bind' host directory.",
+    )
+    sandbox_idle_timeout_seconds: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=600.0,
+        description="Idle seconds before daemonless OCI rootfs/microVM runtimes auto-shutdown.",
+    )
+    auto_memory_reclaim_enabled: bool = Field(
+        default=True,
+        description="Automatically unload idle subsystems, caches, and OS heap arenas.",
+    )
+    auto_memory_reclaim_interval_seconds: float = Field(
+        default=20.0,
+        ge=5.0,
+        le=300.0,
+        description="Background interval in seconds for automatic idle memory reclamation.",
+    )
+    text_direction: Literal["auto", "rtl", "ltr"] = Field(
+        default="auto",
+        description="TUI text direction for Persian, Arabic, and mixed RTL/LTR languages ('auto', 'rtl', or 'ltr').",
+    )
+    rtl_shaping_enabled: bool = Field(
+        default=True,
+        description="Enable built-in pure-Python Arabic/Persian contextual glyph shaping and visual BiDi reordering.",
+    )
+    api_delay_min_seconds: float = Field(
+        default=2.0,
+        ge=0.0,
+        le=60.0,
+        description="Minimum random break in seconds between sending consecutive API messages.",
+    )
+    api_delay_max_seconds: float = Field(
+        default=5.0,
+        ge=0.0,
+        le=60.0,
+        description="Maximum random break in seconds between sending consecutive API messages.",
+    )
 
     @model_validator(mode="after")
     def _ensure_provider_profiles(self) -> HarnessSettings:
+        if self.api_delay_max_seconds < self.api_delay_min_seconds:
+            self.api_delay_max_seconds = self.api_delay_min_seconds
         if not self.providers:
             fallback_ctx = self.model_context_windows.get(self.llm.model)
             default_profile = ProviderProfile.from_provider_settings(

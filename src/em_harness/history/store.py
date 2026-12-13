@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from em_harness.llm.base import Message, ToolCall
+from em_harness.llm.base import FileAttachment, Message, ToolCall
 
 SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 
@@ -32,6 +32,21 @@ class ChatSessionMeta:
     created_at: str
     updated_at: str
     message_count: int = 0
+    workspace_backend: str = "host"
+    workspace_image: str = ""
+    workspace_id: str = ""
+    workspace_path: str = ""
+    provider_profile_id: str = ""
+    provider: str = ""
+    model: str = ""
+    approval_policy: str = ""
+    thinking_enabled: bool | None = None
+    reasoning_effort: str = ""
+    streaming: bool | None = None
+
+    @property
+    def has_virtual_workspace(self) -> bool:
+        return self.workspace_backend == "oci" and bool(self.workspace_image.strip())
 
 
 def _utc_now_iso() -> str:
@@ -43,6 +58,8 @@ def _serialize_message(msg: Message) -> dict[str, Any]:
         "role": msg.role,
         "content": msg.content,
     }
+    if msg.id:
+        data["id"] = msg.id
     if msg.thinking:
         data["thinking"] = msg.thinking
     if msg.tool_calls:
@@ -56,6 +73,26 @@ def _serialize_message(msg: Message) -> dict[str, Any]:
         data["tool_name"] = msg.tool_name
     if msg.stats:
         data["stats"] = dict(msg.stats)
+    if msg.attachments:
+        # Preserve file references & bounded extracted text only; never bloat JSONL with base64
+        data["attachments"] = [
+            {
+                "id": att.id,
+                "name": att.name,
+                "path": att.path,
+                "media_type": att.media_type,
+                "category": att.category,
+                "size_bytes": att.size_bytes,
+                "extracted_text": att.extracted_text,
+                "truncated": att.truncated,
+                "page_count": att.page_count,
+            }
+            for att in msg.attachments
+        ]
+    if msg.edited:
+        data["edited"] = True
+    if msg.edited_at:
+        data["edited_at"] = msg.edited_at
     return data
 
 
@@ -69,6 +106,27 @@ def _deserialize_message(raw: dict[str, Any]) -> Message:
         for tc in (raw.get("tool_calls") or [])
         if isinstance(tc, dict)
     ]
+    attachments: list[FileAttachment] = []
+    valid_categories = {"image", "pdf", "text", "document", "spreadsheet", "presentation"}
+    for att in raw.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        cat = str(att.get("category", "text"))
+        if cat not in valid_categories:
+            cat = "text"
+        attachments.append(
+            FileAttachment(
+                id=str(att.get("id", "att_0")),
+                name=str(att.get("name", "")),
+                path=str(att.get("path", "")),
+                media_type=str(att.get("media_type", "application/octet-stream")),
+                category=cat,  # type: ignore[arg-type]
+                size_bytes=int(att.get("size_bytes", 0) or 0),
+                extracted_text=str(att.get("extracted_text", "")),
+                truncated=bool(att.get("truncated", False)),
+                page_count=int(att["page_count"]) if isinstance(att.get("page_count"), int) else None,
+            )
+        )
     role = raw.get("role", "user")
     if role not in ("user", "assistant", "tool"):
         role = "user"
@@ -81,6 +139,10 @@ def _deserialize_message(raw: dict[str, Any]) -> Message:
         tool_call_id=raw.get("tool_call_id"),
         tool_name=raw.get("tool_name"),
         stats=dict(raw_stats) if isinstance(raw_stats, dict) else {},
+        id=str(raw.get("id", "")),
+        attachments=attachments,
+        edited=bool(raw.get("edited", False)),
+        edited_at=str(raw["edited_at"]) if raw.get("edited_at") else None,
     )
 
 
@@ -114,6 +176,8 @@ class ChatHistoryStore:
             for item in raw:
                 if isinstance(item, dict) and item.get("session_id"):
                     try:
+                        raw_thinking = item.get("thinking_enabled")
+                        raw_streaming = item.get("streaming")
                         meta = ChatSessionMeta(
                             session_id=str(item["session_id"]),
                             title=str(item.get("title", "Untitled chat")),
@@ -121,6 +185,17 @@ class ChatHistoryStore:
                             created_at=str(item.get("created_at", "")),
                             updated_at=str(item.get("updated_at", "")),
                             message_count=int(item.get("message_count", 0)),
+                            workspace_backend=str(item.get("workspace_backend", "host") or "host"),
+                            workspace_image=str(item.get("workspace_image", "") or ""),
+                            workspace_id=str(item.get("workspace_id", "") or ""),
+                            workspace_path=str(item.get("workspace_path", "") or ""),
+                            provider_profile_id=str(item.get("provider_profile_id", "") or ""),
+                            provider=str(item.get("provider", "") or ""),
+                            model=str(item.get("model", "") or ""),
+                            approval_policy=str(item.get("approval_policy", "") or ""),
+                            thinking_enabled=bool(raw_thinking) if isinstance(raw_thinking, bool) else None,
+                            reasoning_effort=str(item.get("reasoning_effort", "") or ""),
+                            streaming=bool(raw_streaming) if isinstance(raw_streaming, bool) else None,
                         )
                         out[meta.session_id] = meta
                     except Exception:
@@ -177,7 +252,23 @@ class ChatHistoryStore:
             self._save_index(recovered)
         return recovered
 
-    def create_session(self, *, mode: str = "base", title: str = "New chat") -> ChatSessionMeta:
+    def create_session(
+        self,
+        *,
+        mode: str = "base",
+        title: str = "New chat",
+        workspace_backend: str = "host",
+        workspace_image: str = "",
+        workspace_id: str = "",
+        workspace_path: str = "",
+        provider_profile_id: str = "",
+        provider: str = "",
+        model: str = "",
+        approval_policy: str = "",
+        thinking_enabled: bool | None = None,
+        reasoning_effort: str = "",
+        streaming: bool | None = None,
+    ) -> ChatSessionMeta:
         if mode.strip().lower() == "customization":
             raise PermissionError(
                 "Chat history persistence is disabled in customization mode for context isolation."
@@ -192,6 +283,17 @@ class ChatHistoryStore:
             created_at=now,
             updated_at=now,
             message_count=0,
+            workspace_backend=workspace_backend or "host",
+            workspace_image=workspace_image or "",
+            workspace_id=workspace_id or "",
+            workspace_path=workspace_path or "",
+            provider_profile_id=provider_profile_id.strip(),
+            provider=provider.strip(),
+            model=model.strip(),
+            approval_policy=approval_policy.strip(),
+            thinking_enabled=thinking_enabled,
+            reasoning_effort=reasoning_effort.strip(),
+            streaming=streaming,
         )
         self._session_file(session_id).touch(exist_ok=True)
         index = self._load_index()
@@ -215,6 +317,41 @@ class ChatHistoryStore:
             index = self._rebuild_index_from_files()
         return index.get(session_id)
 
+    def list_virtual_workspace_sessions(
+        self,
+        *,
+        exclude_session_id: str | None = None,
+        limit: int = 100,
+    ) -> list[ChatSessionMeta]:
+        """Return saved chat sessions that have an attached virtual OCI workspace."""
+        sessions = self.list_sessions(limit=max(1, limit))
+        out: list[ChatSessionMeta] = []
+        for meta in sessions:
+            if not meta.has_virtual_workspace:
+                continue
+            if exclude_session_id and meta.session_id == exclude_session_id:
+                continue
+            out.append(meta)
+        return out
+
+    def find_virtual_workspace_session(self, identifier: str) -> ChatSessionMeta | None:
+        """Find a virtual-workspace chat session by session_id, workspace_id, or title."""
+        needle = identifier.strip()
+        if not needle:
+            return None
+        sessions = self.list_virtual_workspace_sessions(limit=200)
+        for meta in sessions:
+            if meta.session_id == needle:
+                return meta
+        for meta in sessions:
+            if (meta.workspace_id or meta.session_id) == needle:
+                return meta
+        lowered = needle.lower()
+        title_matches = [m for m in sessions if m.title.strip().lower() == lowered]
+        if len(title_matches) == 1:
+            return title_matches[0]
+        return None
+
     def update_session_title(self, session_id: str, title: str) -> ChatSessionMeta | None:
         """Persist a descriptive chat title for an existing session."""
         session_id = self._validate_id(session_id)
@@ -227,6 +364,84 @@ class ChatHistoryStore:
         if meta is None:
             return None
         meta.title = cleaned
+        meta.updated_at = _utc_now_iso()
+        index[session_id] = meta
+        self._save_index(index)
+        return meta
+
+    def update_session_workspace(
+        self,
+        session_id: str,
+        *,
+        workspace_backend: str = "host",
+        workspace_image: str = "",
+        workspace_id: str = "",
+        workspace_path: str = "",
+    ) -> ChatSessionMeta | None:
+        """Persist virtual/host workspace binding for a chat session so it can be restored and exported."""
+        session_id = self._validate_id(session_id)
+        index = self._load_index()
+        meta = index.get(session_id)
+        if meta is None:
+            return None
+        meta.workspace_backend = "oci" if workspace_backend == "oci" else "host"
+        meta.workspace_image = workspace_image.strip()
+        meta.workspace_id = workspace_id.strip()
+        meta.workspace_path = workspace_path.strip()
+        meta.updated_at = _utc_now_iso()
+        index[session_id] = meta
+        self._save_index(index)
+        return meta
+
+    def update_session_state(
+        self,
+        session_id: str,
+        *,
+        mode: str | None = None,
+        workspace_backend: str | None = None,
+        workspace_image: str | None = None,
+        workspace_id: str | None = None,
+        workspace_path: str | None = None,
+        provider_profile_id: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        approval_policy: str | None = None,
+        thinking_enabled: bool | None = None,
+        reasoning_effort: str | None = None,
+        streaming: bool | None = None,
+    ) -> ChatSessionMeta | None:
+        """Persist per-chat mode, workspace, provider/model, and runtime settings."""
+        if mode is not None and mode.strip().lower() == "customization":
+            return None
+        session_id = self._validate_id(session_id)
+        index = self._load_index()
+        meta = index.get(session_id)
+        if meta is None:
+            return None
+        if mode is not None and mode.strip():
+            meta.mode = mode.strip()
+        if workspace_backend is not None:
+            meta.workspace_backend = "oci" if workspace_backend == "oci" else "host"
+        if workspace_image is not None:
+            meta.workspace_image = workspace_image.strip()
+        if workspace_id is not None:
+            meta.workspace_id = workspace_id.strip()
+        if workspace_path is not None:
+            meta.workspace_path = workspace_path.strip()
+        if provider_profile_id is not None:
+            meta.provider_profile_id = provider_profile_id.strip()
+        if provider is not None:
+            meta.provider = provider.strip()
+        if model is not None:
+            meta.model = model.strip()
+        if approval_policy is not None:
+            meta.approval_policy = approval_policy.strip()
+        if thinking_enabled is not None:
+            meta.thinking_enabled = bool(thinking_enabled)
+        if reasoning_effort is not None:
+            meta.reasoning_effort = reasoning_effort.strip()
+        if streaming is not None:
+            meta.streaming = bool(streaming)
         meta.updated_at = _utc_now_iso()
         index[session_id] = meta
         self._save_index(index)

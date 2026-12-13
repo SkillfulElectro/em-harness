@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -55,6 +56,12 @@ class MCPServerManager:
         self._server_statuses: dict[str, MCPServerLoadStatus] = {}
         self._tool_routes: dict[str, tuple[str, str]] = {}
         self._last_reserved_tool_names: set[str] = set()
+        self._lifecycle_lock: asyncio.Lock | None = None
+
+    def _get_lifecycle_lock(self) -> asyncio.Lock:
+        if self._lifecycle_lock is None:
+            self._lifecycle_lock = asyncio.Lock()
+        return self._lifecycle_lock
 
     @property
     def active_count(self) -> int:
@@ -191,84 +198,103 @@ class MCPServerManager:
         startup_timeout: float = DEFAULT_MCP_STARTUP_TIMEOUT,
     ) -> dict[str, MCPServerLoadStatus]:
         """Start configured MCP servers, run ``initialize`` + ``tools/list``, and record tools."""
-        await self.shutdown_all()
-        for name, cfg in servers.items():
+        async with self._get_lifecycle_lock():
+            await self._shutdown_all_unlocked()
+            new_clients: dict[str, MCPStdioClient] = {}
+            new_http_clients: dict[str, MCPHttpClient] = {}
+            new_http_endpoints: dict[str, dict[str, Any]] = {}
+            new_server_tools: dict[str, list[ToolDefinition]] = {}
+            new_server_statuses: dict[str, MCPServerLoadStatus] = {}
             try:
-                resolved = self.resolve_server_config(cfg)
-            except Exception as exc:
-                self._server_statuses[name] = MCPServerLoadStatus(
-                    name=name,
-                    transport=cfg.transport,
-                    active=False,
-                    tools=[],
-                    error=sanitize_terminal_text(self.vault.redact(str(exc))),
-                )
-                continue
+                for name, cfg in servers.items():
+                    try:
+                        resolved = self.resolve_server_config(cfg)
+                    except Exception as exc:
+                        new_server_statuses[name] = MCPServerLoadStatus(
+                            name=name,
+                            transport=cfg.transport,
+                            active=False,
+                            tools=[],
+                            error=sanitize_terminal_text(self.vault.redact(str(exc))),
+                        )
+                        continue
 
-            if resolved["transport"] == "stdio" and resolved["command"]:
-                client = MCPStdioClient(
-                    name=name,
-                    command=resolved["command"],
-                    args=resolved["args"],
-                    env=resolved["env"],
-                    cwd=str(self.workspace),
-                )
-                try:
-                    await client.start()
-                    tools = await client.initialize_and_list_tools(
-                        startup_timeout=startup_timeout
-                    )
-                    self._active_clients[name] = client
-                    self._server_tools[name] = tools
-                    self._server_statuses[name] = MCPServerLoadStatus(
-                        name=name,
-                        transport="stdio",
-                        active=True,
-                        tools=list(tools),
-                    )
-                except Exception as exc:
-                    await client.stop()
-                    self._server_statuses[name] = MCPServerLoadStatus(
-                        name=name,
-                        transport="stdio",
-                        active=False,
-                        tools=[],
-                        error=sanitize_terminal_text(self.vault.redact(str(exc))),
-                    )
-            elif resolved["transport"] == "http" and resolved["url"]:
-                self._active_http_endpoints[name] = {
-                    "url": resolved["url"],
-                    "headers": resolved["headers"],
-                }
-                http_client = MCPHttpClient(
-                    name=name,
-                    url=resolved["url"],
-                    headers=resolved["headers"],
-                    transport=self._http_transport,
-                )
-                self._active_http_clients[name] = http_client
-                try:
-                    tools = await http_client.initialize_and_list_tools(timeout=10.0)
-                    self._server_tools[name] = tools
-                    self._server_statuses[name] = MCPServerLoadStatus(
-                        name=name,
-                        transport="http",
-                        active=True,
-                        tools=list(tools),
-                    )
-                except Exception as exc:
-                    # Keep HTTP endpoint registered even if remote server is offline or SSE-only
-                    self._server_tools[name] = []
-                    self._server_statuses[name] = MCPServerLoadStatus(
-                        name=name,
-                        transport="http",
-                        active=True,
-                        tools=[],
-                        error=sanitize_terminal_text(self.vault.redact(str(exc))),
-                    )
+                    if resolved["transport"] == "stdio" and resolved["command"]:
+                        client = MCPStdioClient(
+                            name=name,
+                            command=resolved["command"],
+                            args=resolved["args"],
+                            env=resolved["env"],
+                            cwd=str(self.workspace),
+                        )
+                        try:
+                            await client.start()
+                            tools = await client.initialize_and_list_tools(
+                                startup_timeout=startup_timeout
+                            )
+                            new_clients[name] = client
+                            new_server_tools[name] = tools
+                            new_server_statuses[name] = MCPServerLoadStatus(
+                                name=name,
+                                transport="stdio",
+                                active=True,
+                                tools=list(tools),
+                            )
+                        except Exception as exc:
+                            await client.stop()
+                            new_server_statuses[name] = MCPServerLoadStatus(
+                                name=name,
+                                transport="stdio",
+                                active=False,
+                                tools=[],
+                                error=sanitize_terminal_text(self.vault.redact(str(exc))),
+                            )
+                    elif resolved["transport"] == "http" and resolved["url"]:
+                        new_http_endpoints[name] = {
+                            "url": resolved["url"],
+                            "headers": resolved["headers"],
+                        }
+                        http_client = MCPHttpClient(
+                            name=name,
+                            url=resolved["url"],
+                            headers=resolved["headers"],
+                            transport=self._http_transport,
+                        )
+                        new_http_clients[name] = http_client
+                        try:
+                            tools = await http_client.initialize_and_list_tools(timeout=10.0)
+                            new_server_tools[name] = tools
+                            new_server_statuses[name] = MCPServerLoadStatus(
+                                name=name,
+                                transport="http",
+                                active=True,
+                                tools=list(tools),
+                            )
+                        except Exception as exc:
+                            # Keep HTTP endpoint registered even if remote server is offline or SSE-only
+                            new_server_tools[name] = []
+                            new_server_statuses[name] = MCPServerLoadStatus(
+                                name=name,
+                                transport="http",
+                                active=True,
+                                tools=[],
+                                error=sanitize_terminal_text(self.vault.redact(str(exc))),
+                            )
+            except BaseException:
+                for client in list(new_clients.values()):
+                    try:
+                        await client.stop()
+                    except Exception:
+                        pass
+                raise
 
-        self._rebuild_tool_routes()
-        return dict(self._server_statuses)
+            self._active_clients.update(new_clients)
+            self._active_http_clients.update(new_http_clients)
+            self._active_http_endpoints.update(new_http_endpoints)
+            self._server_tools.update(new_server_tools)
+            self._server_statuses.update(new_server_statuses)
+            self._rebuild_tool_routes()
+            return dict(self._server_statuses)
 
     def _redact_outcome(self, outcome: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -328,12 +354,22 @@ class MCPServerManager:
 
         raise RuntimeError(f"MCP server {srv_name!r} is not currently running.")
 
-    async def shutdown_all(self) -> None:
-        for client in list(self._active_clients.values()):
-            await client.stop()
+    async def _shutdown_all_unlocked(self) -> None:
+        # Snapshot and clear active client/tool state BEFORE awaiting stop() so callers
+        # never observe dying servers or invoke tools on processes mid-termination.
+        clients = list(self._active_clients.values())
         self._active_clients.clear()
         self._active_http_clients.clear()
         self._active_http_endpoints.clear()
         self._server_tools.clear()
         self._server_statuses.clear()
         self._tool_routes.clear()
+        for client in clients:
+            try:
+                await client.stop()
+            except Exception:
+                pass
+
+    async def shutdown_all(self) -> None:
+        async with self._get_lifecycle_lock():
+            await self._shutdown_all_unlocked()

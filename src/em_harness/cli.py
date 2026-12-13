@@ -64,7 +64,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         type=str,
         default=None,
-        help="Initial mode to open in TUI (e.g., base, agent, customization, or a custom mode).",
+        help="Initial mode to open in TUI (e.g., base, agent, manager, documents, explorer, customization, or a custom mode).",
+    )
+    parser.add_argument(
+        "--workspace-image",
+        type=str,
+        default=None,
+        help="Daemonless OCI workspace image (e.g. 'ubuntu:24.04' or imported image name; zero Docker required).",
+    )
+    parser.add_argument(
+        "--workspace-mount-mode",
+        choices=["isolated", "bind"],
+        default="isolated",
+        help="OCI workspace mount mode: 'isolated' CoW copy (default) or 'bind' host directory.",
     )
 
     subparsers = parser.add_subparsers(dest="command")
@@ -230,6 +242,43 @@ def build_parser() -> argparse.ArgumentParser:
     modes_parser = subparsers.add_parser("modes", help="Inspect installed agent modes")
     modes_sub = modes_parser.add_subparsers(dest="modes_action", required=True)
     modes_sub.add_parser("list", help="List built-in and custom modes")
+
+    # ModularRSI Validation Gate subcommand (`em-harness eval --mode <name>`)
+    eval_parser = subparsers.add_parser(
+        "eval", help="Run ModularRSI Validation Gate checks for a mode inside the active workspace"
+    )
+    eval_parser.add_argument("--mode", required=True, help="Target mode name to validate")
+    eval_parser.add_argument(
+        "--check-cmd",
+        default=None,
+        help="Optional deterministic verification command to run in the active workspace",
+    )
+
+    # Daemonless OCI image management subcommands (zero Docker required)
+    image_parser = subparsers.add_parser(
+        "image", help="Manage daemonless OCI/Docker workspace images (import/export/pull/build)"
+    )
+    image_sub = image_parser.add_subparsers(dest="image_action", required=True)
+    image_sub.add_parser("list", help="List locally unpacked OCI workspace images")
+    img_ubuntu = image_sub.add_parser(
+        "ensure-ubuntu", help="Ensure default Ubuntu 24.04 workspace image is ready"
+    )
+    img_ubuntu.add_argument("--offline", action="store_true", help="Bootstrap embedded Ubuntu 24.04 without network")
+    img_pull = image_sub.add_parser("pull", help="Pull an OCI image directly from Registry v2 via httpx")
+    img_pull.add_argument("image_ref", help="Image reference (e.g. ubuntu:24.04)")
+    img_imp = image_sub.add_parser("import", help="Import a docker save or OCI layout .tar archive")
+    img_imp.add_argument("tar_path", help="Path to .tar or .tar.gz archive")
+    img_imp.add_argument("--name", default=None, help="Optional image name:tag override")
+    img_exp = image_sub.add_parser("export", help="Export an OCI image as a docker-load-compatible .tar")
+    img_exp.add_argument("image_ref", help="Source image name:tag in local store")
+    img_exp.add_argument("output_tar", help="Destination .tar path")
+    img_exp.add_argument("--tag", default=None, help="Optional output RepoTag override")
+    img_build = image_sub.add_parser("build", help="Build a custom OCI image from a subset Dockerfile")
+    img_build.add_argument("dockerfile", help="Path to Dockerfile")
+    img_build.add_argument("--tag", required=True, help="Output image name:tag")
+    img_build.add_argument("--context", default=".", help="Build context directory for COPY instructions")
+    img_del = image_sub.add_parser("delete", help="Delete a locally stored OCI image")
+    img_del.add_argument("image_ref", help="Image name:tag or slug to remove")
 
     return parser
 
@@ -576,6 +625,69 @@ def _run_command(args: argparse.Namespace, vault: SecretVault) -> int:
             print(f"  {sanitize_terminal_text(info.name):<18} [{tag}]  {sanitize_terminal_text(info.description)}")
         return 0
 
+    if args.command == "eval":
+        from em_harness.runtime.eval_gate import EvalGate
+
+        workspace = canonicalize_workspace(args.workspace or Path.cwd())
+        gate = EvalGate(harness_home=harness_home, workspace=workspace)
+        report = gate.evaluate_mode(args.mode, verification_command=args.check_cmd)
+        print(sanitize_terminal_text(report.summary_text()))
+        return 0 if report.passed else 1
+
+    if args.command == "image":
+        from em_harness.sandbox.oci_store import OCIImageStore
+
+        store = OCIImageStore(harness_home)
+        try:
+            if args.image_action == "list":
+                imgs = store.list_images()
+                if not imgs:
+                    print("No local OCI workspace images yet. Run 'em-harness image ensure-ubuntu' or 'import'.")
+                    return 0
+                for img in imgs:
+                    print(
+                        f"  {sanitize_terminal_text(img.full_ref):<28} [{img.architecture}/{img.os_name}]  "
+                        f"workdir={img.workdir}  source={sanitize_terminal_text(img.source)}"
+                    )
+                return 0
+            if args.image_action == "ensure-ubuntu":
+                meta = store.ensure_default_ubuntu(allow_network=not bool(args.offline))
+                print(f"Ready: {meta.full_ref} ({meta.rootfs_path}) [source={meta.source}]")
+                return 0
+            if args.image_action == "pull":
+                meta = store.pull_registry_image(args.image_ref)
+                print(f"Pulled {meta.full_ref} -> {meta.rootfs_path}")
+                return 0
+            if args.image_action == "import":
+                meta = store.import_tar(Path(args.tar_path), image_name=args.name)
+                print(f"Imported {meta.full_ref} -> {meta.rootfs_path}")
+                return 0
+            if args.image_action == "export":
+                res = store.export_docker_tar(
+                    args.image_ref, Path(args.output_tar), new_tag=args.tag
+                )
+                print(
+                    f"Exported {res.tar_path} ({res.bytes_written:,} bytes, sha256={res.tar_sha256[:16]}...)"
+                )
+                return 0
+            if args.image_action == "build":
+                df_text = Path(args.dockerfile).read_text(encoding="utf-8")
+                meta = store.build_from_dockerfile(
+                    df_text,
+                    tag=args.tag,
+                    context_dir=Path(args.context).resolve(),
+                )
+                print(f"Built {meta.full_ref} -> {meta.rootfs_path}")
+                return 0
+            if args.image_action == "delete":
+                if store.delete_image(args.image_ref):
+                    print(f"Deleted OCI image '{args.image_ref}'.")
+                    return 0
+                print(f"OCI image '{args.image_ref}' not found.", file=sys.stderr)
+                return 1
+        finally:
+            store.clear_caches()
+
     # Default action: launch the Textual TUI (lazy import to keep CLI fast & minimal RAM)
     workspace = canonicalize_workspace(args.workspace or Path.cwd())
     from em_harness.tui.app import EMHarnessApp
@@ -585,6 +697,8 @@ def _run_command(args: argparse.Namespace, vault: SecretVault) -> int:
         harness_home=harness_home,
         initial_session_id=args.session,
         initial_mode=args.mode,
+        initial_workspace_image=args.workspace_image,
+        initial_workspace_mount_mode=args.workspace_mount_mode,
     )
     app.run()
     return 0

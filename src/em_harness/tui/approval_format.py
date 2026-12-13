@@ -251,8 +251,6 @@ def format_tool_approval_markdown(
         cwd = _clean(args.get("cwd", ""), vault) if args.get("cwd") else "Workspace root (${workspace})"
         lines.append("### Run Shell Command")
         lines.append(f"- **Working Directory**: {_inline_code(cwd)}")
-        if args.get("timeout_seconds") is not None:
-            lines.append(f"- **Timeout**: {_format_scalar(args['timeout_seconds'], vault)}s")
         lines.append("")
         lines.append("**Command:**")
         preview, omitted = _truncate_preview(cmd)

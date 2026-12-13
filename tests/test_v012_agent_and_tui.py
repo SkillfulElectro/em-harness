@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
 
 
 def test_version_is_0_1_2(tmp_path: Path) -> None:
-    assert __version__ == "0.1.11"
+    assert __version__ == "0.3.7"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.1.11"' in pyproject_text
+    assert 'version = "0.3.7"' in pyproject_text
 
     # CLI approval subcommand round-trip
     harness_home = tmp_path / ".em-harness"
@@ -609,7 +609,13 @@ async def test_tui_agent_mode_tool_approval_modal_approve_and_deny(tmp_path: Pat
         inp = app.query_one("#prompt-input", PromptTextArea)
         inp.value = "Create a file"
         await pilot.press("enter")
-        await _wait_until(lambda: isinstance(app.screen, ToolApprovalModal), pilot, timeout=5.0)
+        await _wait_until(
+            lambda: isinstance(app.screen, ToolApprovalModal)
+            and bool(list(app.screen.query("#approve")))
+            and app.screen.query_one("#approve", Button).region.width > 0,
+            pilot,
+            timeout=5.0,
+        )
 
         assert isinstance(app.screen, ToolApprovalModal)
         await pilot.click("#approve")
@@ -626,7 +632,13 @@ async def test_tui_agent_mode_tool_approval_modal_approve_and_deny(tmp_path: Pat
 
         inp.value = "Create the file again"
         await pilot.press("enter")
-        await _wait_until(lambda: isinstance(app.screen, ToolApprovalModal), pilot, timeout=5.0)
+        await _wait_until(
+            lambda: isinstance(app.screen, ToolApprovalModal)
+            and bool(list(app.screen.query("#deny")))
+            and app.screen.query_one("#deny", Button).region.width > 0,
+            pilot,
+            timeout=5.0,
+        )
 
         assert isinstance(app.screen, ToolApprovalModal)
         await pilot.click("#deny")

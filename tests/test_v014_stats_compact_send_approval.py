@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
 
 
 def test_release_version_is_0_1_4() -> None:
-    assert __version__ == "0.1.11"
+    assert __version__ == "0.3.7"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
         encoding="utf-8"
     )
-    assert 'version = "0.1.11"' in pyproject_text
+    assert 'version = "0.3.7"' in pyproject_text
 
 
 def test_openai_streaming_request_includes_usage_option() -> None:
@@ -387,7 +387,7 @@ async def test_tui_compact_button_next_to_stop_button_compacts_conversation(tmp_
 
         await pilot.click("#btn-compact")
         await _wait_until(
-            lambda: len(app.mode_manager.conversation) == 5 and not app._compacting,
+            lambda: len(app.mode_manager.conversation) == 1 and not app._compacting,
             pilot,
             timeout=5.0,
         )

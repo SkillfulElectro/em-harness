@@ -1,4 +1,4 @@
-"""Data models for EM Harness modes, MCP server entries, skills, and custom tools."""
+"""Data models for EM Harness modes, 5-module RSI policies, MCP server entries, skills, and tools."""
 
 from __future__ import annotations
 
@@ -7,6 +7,39 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+
+class LoopPolicyConfig(BaseModel):
+    """ModularRSI Module 1 (Agent Loop): controls round budget and error-loop stops."""
+
+    max_rounds: int = Field(default=24, ge=1, le=64)
+    max_consecutive_tool_errors: int = Field(default=4, ge=1, le=20)
+    stop_on_repeated_error: bool = True
+
+
+class ObservationPolicyConfig(BaseModel):
+    """ModularRSI Module 3 (Observation): controls tool output truncation and sanitization."""
+
+    max_tool_output_chars: int = Field(default=32_768, ge=512, le=131_072)
+    redact_secrets: bool = True
+    strip_ansi: bool = True
+
+
+class ContextPolicyConfig(BaseModel):
+    """ModularRSI Module 4 (Context): controls compaction thresholds and thinking retention."""
+
+    auto_compact_threshold: float | None = Field(default=None, ge=0.3, le=0.98)
+    keep_recent_thinking_turns: int = Field(default=2, ge=0, le=20)
+    enable_prompt_caching: bool = True
+
+
+class CompletionGateConfig(BaseModel):
+    """ModularRSI Module 5 (Completion Detection): deterministic verification before finalizing."""
+
+    block_empty_final_answer: bool = True
+    require_verification_command: bool = False
+    verification_command: str = ""
+    max_gate_retries: int = Field(default=1, ge=0, le=3)
 
 
 class ModeMetadata(BaseModel):
@@ -18,6 +51,15 @@ class ModeMetadata(BaseModel):
     disabled_skills: list[str] = Field(default_factory=list)
     disabled_mcp_servers: list[str] = Field(default_factory=list)
     enabled_builtin_tools: list[str] = Field(default_factory=list)
+    # Ephemeral sub-agent nesting & budget caps
+    max_nesting_depth: int = Field(default=1, ge=0, le=4)
+    max_subagent_rounds: int = Field(default=12, ge=1, le=32)
+    max_subagent_tokens: int = Field(default=32_000, ge=1024, le=256_000)
+    # ModularRSI 5-module typed sub-configs (Module 2 Tool Use is governed by allowed_capabilities / tools)
+    loop_policy: LoopPolicyConfig = Field(default_factory=LoopPolicyConfig)
+    observation_policy: ObservationPolicyConfig = Field(default_factory=ObservationPolicyConfig)
+    context_policy: ContextPolicyConfig = Field(default_factory=ContextPolicyConfig)
+    completion_gate: CompletionGateConfig = Field(default_factory=CompletionGateConfig)
 
 
 class MCPServerConfig(BaseModel):

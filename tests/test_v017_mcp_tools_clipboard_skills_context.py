@@ -215,15 +215,15 @@ class _ToolInspectorLLM(LLMProvider):
 def test_release_version_is_0_1_7() -> None:
     from em_harness.mcp.client import parse_mcp_cli_args
 
-    assert __version__ == "0.1.11"
+    assert __version__ == "0.3.7"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
         encoding="utf-8"
     )
-    assert 'version = "0.1.11"' in pyproject_text
+    assert 'version = "0.3.7"' in pyproject_text
     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
         encoding="utf-8"
     )
-    assert "v0.1.11" in readme_text
+    assert "v0.3.1" in readme_text
     assert parse_mcp_cli_args("-y @modelcontextprotocol/server-memory") == [
         "-y",
         "@modelcontextprotocol/server-memory",
@@ -333,8 +333,14 @@ async def test_tui_modes_panel_adds_mcp_shows_tool_list_and_exposes_to_new_chat(
             )
         )
         save_mcp_btn = app.screen.query_one("#btn-save-mcp-json", Button)
-        save_mcp_btn.scroll_visible(animate=False)
-        await pilot.pause()
+        for _ in range(10):
+            save_mcp_btn.scroll_visible(animate=False, immediate=True)
+            await pilot.pause()
+            if (
+                0 <= save_mcp_btn.region.y
+                and save_mcp_btn.region.bottom <= app.screen.size.height
+            ):
+                break
         await pilot.click("#btn-save-mcp-json")
         await _wait_until(
             lambda: bool(app.mode_manager.get_mode_inventory("base").mcp_servers)
