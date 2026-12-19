@@ -483,11 +483,35 @@ class HarnessSettings(BaseModel):
         le=60.0,
         description="Maximum random break in seconds between sending consecutive API messages.",
     )
+    thermal_guard_enabled: bool = Field(
+        default=False,
+        description="Optional: pause agent execution when any detected CPU or GPU reaches thermal_pause_temp_c until all cool to thermal_resume_temp_c.",
+    )
+    thermal_pause_temp_c: float = Field(
+        default=85.0,
+        ge=20.0,
+        le=120.0,
+        description="Temperature threshold in °C for any CPU or GPU that pauses execution when Thermal Guard is enabled.",
+    )
+    thermal_resume_temp_c: float = Field(
+        default=70.0,
+        ge=10.0,
+        le=115.0,
+        description="Target cooldown temperature in °C that all monitored CPUs and GPUs must reach before execution resumes.",
+    )
+    thermal_poll_interval_seconds: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=60.0,
+        description="Polling interval in seconds while Thermal Guard waits for CPU/GPU temperatures to cool down.",
+    )
 
     @model_validator(mode="after")
     def _ensure_provider_profiles(self) -> HarnessSettings:
         if self.api_delay_max_seconds < self.api_delay_min_seconds:
             self.api_delay_max_seconds = self.api_delay_min_seconds
+        if self.thermal_resume_temp_c >= self.thermal_pause_temp_c:
+            self.thermal_resume_temp_c = max(10.0, round(self.thermal_pause_temp_c - 1.0, 1))
         if not self.providers:
             fallback_ctx = self.model_context_windows.get(self.llm.model)
             default_profile = ProviderProfile.from_provider_settings(
@@ -522,6 +546,12 @@ class HarnessSettings(BaseModel):
 
         self.sync_active_llm()
         return self
+
+    def effective_api_delay_bounds(self) -> tuple[float, float]:
+        """Return effective (min, max) random API break seconds; (0.0, 0.0) when Thermal Guard is enabled."""
+        if self.thermal_guard_enabled:
+            return (0.0, 0.0)
+        return (self.api_delay_min_seconds, self.api_delay_max_seconds)
 
     def get_provider(self, provider_id_or_name: str) -> ProviderProfile | None:
         needle = provider_id_or_name.strip().lower()

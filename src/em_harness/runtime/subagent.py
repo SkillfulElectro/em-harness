@@ -309,6 +309,7 @@ class SubagentRunner:
                 "auto_safe" if target_mode == "explorer" else approval_policy
             )
 
+            child_manager.thermal_guard = getattr(self._parent, "thermal_guard", None)
             turn_result = await child_manager.run_agent_turn(
                 provider=provider,
                 tool_timeout_seconds=tool_timeout_seconds,
@@ -321,6 +322,7 @@ class SubagentRunner:
                 on_round_start=_on_round_start,
                 on_round_metrics=_on_round_metrics,
                 on_message_appended=_on_message_appended,
+                thermal_guard=child_manager.thermal_guard,
             )
 
             if tokens_used > effective_tokens:

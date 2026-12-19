@@ -39,6 +39,8 @@ class EvalGateReport:
     rolled_back: bool = False
     commit_sha: str = ""
     rollback_sha: str = ""
+    pareto_score: float = 0.0
+    oscillation_warnings: list[str] = field(default_factory=list)
 
     @property
     def failed_checks(self) -> list[EvalCheckResult]:
@@ -50,6 +52,8 @@ class EvalGateReport:
         for c in self.checks:
             mark = "OK" if c.passed else "FAIL"
             lines.append(f"  [{mark}] {c.name}: {c.detail}")
+        for w in self.oscillation_warnings:
+            lines.append(f"  [WARN] {w}")
         if self.rolled_back:
             lines.append(f"  [ROLLBACK] Auto-rolled back via dulwich -> {self.rollback_sha[:8]}")
         return "\n".join(lines)
@@ -82,6 +86,8 @@ class EvalGate:
                     CUSTOMIZATION_MODE,
                     DOCUMENTS_MODE,
                     EXPLORER_MODE,
+                    FREEHAND_MODE,
+                    MANAGER_MODE,
                 )
 
                 builtin_map = {
@@ -90,6 +96,8 @@ class EvalGate:
                     "customization": CUSTOMIZATION_MODE,
                     "documents": DOCUMENTS_MODE,
                     "explorer": EXPLORER_MODE,
+                    "manager": MANAGER_MODE,
+                    "freehand": FREEHAND_MODE,
                 }
                 bundle = builtin_map[cleaned]
                 mode_meta = bundle.metadata
@@ -235,11 +243,14 @@ class EvalGate:
                                 )
                             )
 
-                # 5. Validate skills/*.md non-empty
+                # 5. Validate skills/*.md non-empty & total policy-token footprint (RRSI regularization)
+                total_policy_chars = len(prompt_path.read_text(encoding="utf-8")) if prompt_path.is_file() else 0
                 skills_dir = mode_dir / "skills"
                 if skills_dir.is_dir():
                     for skill_file in sorted(skills_dir.glob("*.md")):
-                        ok = bool(skill_file.read_text(encoding="utf-8").strip())
+                        stext = skill_file.read_text(encoding="utf-8")
+                        total_policy_chars += len(stext)
+                        ok = bool(stext.strip())
                         checks.append(
                             EvalCheckResult(
                                 name=f"skill:{skill_file.stem}",
@@ -247,6 +258,14 @@ class EvalGate:
                                 detail="Valid skill markdown." if ok else "Skill file is empty.",
                             )
                         )
+                est_tokens = total_policy_chars // 4
+                checks.append(
+                    EvalCheckResult(
+                        name="policy_token_budget",
+                        passed=est_tokens <= 24_000,
+                        detail=f"Estimated policy footprint: ~{est_tokens:,} tokens ({total_policy_chars:,} chars).",
+                    )
+                )
 
             # 6. Optional custom deterministic validator callback
             if custom_validator is not None and mode_meta is not None:
@@ -313,6 +332,31 @@ class EvalGate:
                     + "; ".join(critic.warnings)
                 )
 
+        from datetime import UTC, datetime
+        from em_harness.runtime.rsi import (
+            RSIArchive,
+            RSICycleRecord,
+            classify_staged_modules,
+            compute_pareto_score,
+            estimate_policy_token_delta,
+        )
+
+        staged_snapshot = list(staging.build_review().changes)
+        target_modules = classify_staged_modules(staged_snapshot)
+        changed_files = [c.relative_path for c in staged_snapshot]
+        changed_lines = sum(c.changed_lines for c in staged_snapshot)
+        token_delta = estimate_policy_token_delta(staged_snapshot)
+        pruned_assets = [c.relative_path for c in staged_snapshot if c.action == "delete"]
+
+        archive = RSIArchive(self.harness_home)
+        novelty_info = archive.compute_module_novelty(mode_name)
+        avg_novelty = (
+            sum(novelty_info["module_novelty_scores"].get(m, 0.5) for m in target_modules) / len(target_modules)
+            if target_modules
+            else 0.5
+        )
+        osc_warnings = archive.detect_oscillation(mode_name, changed_files)
+
         commit_sha = staging.apply_approved(
             git_store, summary=summary, enforce_critic=enforce_critic
         )
@@ -322,10 +366,37 @@ class EvalGate:
             custom_validator=custom_validator,
         )
         report.commit_sha = commit_sha
+        report.oscillation_warnings = osc_warnings
 
         if not report.passed and previous_sha:
             rollback_sha = git_store.rollback(previous_sha)
             report.rolled_back = True
             report.rollback_sha = rollback_sha
+
+        pareto = compute_pareto_score(
+            eval_passed=report.passed,
+            policy_token_delta=token_delta,
+            novelty_bonus=avg_novelty,
+            pruned_count=len(pruned_assets),
+        )
+        report.pareto_score = pareto
+        archive.record_cycle(
+            RSICycleRecord(
+                cycle_index=archive.next_cycle_index(mode_name),
+                mode_name=mode_name.strip().lower(),
+                timestamp_iso=datetime.now(UTC).isoformat(),
+                commit_sha=commit_sha,
+                rollback_sha=report.rollback_sha,
+                target_modules=target_modules,
+                changed_files=changed_files,
+                changed_lines=changed_lines,
+                eval_passed=report.passed,
+                rolled_back=report.rolled_back,
+                policy_token_delta=token_delta,
+                pruned_assets=pruned_assets,
+                pareto_score=pareto,
+                summary=summary or "",
+            )
+        )
         gc.collect()
         return report

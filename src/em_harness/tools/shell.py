@@ -38,6 +38,34 @@ SHELL_TOOL_DEFINITION = ToolDefinition(
     },
 )
 
+FREEHAND_SHELL_TOOL_DEFINITION = ToolDefinition(
+    name="shell",
+    description=(
+        "Execute a shell command inside the canonical workspace directory. In FreeHand mode, the model "
+        "controls optional per-command 'timeout_seconds' (omit for unlimited) and 'detached' background "
+        "execution (writes output to a workspace log file and returns pid + log_path immediately)."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "command": {"type": "string", "description": "Shell command to execute"},
+            "cwd": {
+                "type": "string",
+                "description": "Optional working directory relative to workspace (defaults to workspace root)",
+            },
+            "timeout_seconds": {
+                "type": "number",
+                "description": "Optional per-command timeout in seconds set by the model (omit or null for unlimited).",
+            },
+            "detached": {
+                "type": "boolean",
+                "description": "If true, launch the command detached in the background and return pid + log_path immediately.",
+            },
+        },
+        "required": ["command"],
+    },
+)
+
 
 async def _read_stream_capped(
     stream: asyncio.StreamReader | None, limit_bytes: int = MAX_PIPE_CAPTURE_BYTES
@@ -109,14 +137,23 @@ async def run_shell_tool(
     policy: SecurityPolicy | None = None,
     default_timeout: float | None = None,
     rootfs_runner: Any | None = None,
+    allow_model_timeout: bool = False,
 ) -> dict[str, Any]:
     """Run a shell command asynchronously inside `${workspace}` or active daemonless OCI rootfs."""
-    del default_timeout  # Shell commands run without timeouts; kept only for signature compatibility.
     command = str(arguments.get("command", "")).strip()
     if not command:
         raise ValueError("'command' cannot be empty.")
 
     raw_cwd = str(arguments.get("cwd") or ".")
+    del default_timeout  # Legacy global timeout ignored unless allow_model_timeout=True (FreeHand mode).
+    effective_timeout: float | None = None
+    if allow_model_timeout:
+        raw_timeout = arguments.get("timeout_seconds")
+        if raw_timeout is not None and str(raw_timeout).strip() != "":
+            val = float(raw_timeout)
+            if val > 0:
+                effective_timeout = val
+    detached = bool(arguments.get("detached", False))
 
     if rootfs_runner is not None:
         res = await rootfs_runner.execute(command, cwd=raw_cwd)
@@ -137,6 +174,43 @@ async def run_shell_tool(
     if not target_cwd.is_dir():
         raise NotADirectoryError(f"Working directory does not exist: {raw_cwd}")
 
+    if detached:
+        import subprocess
+        import time
+
+        logs_dir = target_cwd / ".em_detached_logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_file = logs_dir / f"job_{int(time.time() * 1000)}.log"
+        fh = log_file.open("wb")
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(target_cwd),
+            "stdout": fh,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+            "env": scrub_sensitive_env(),
+            "shell": True,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        else:
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            bg_proc = subprocess.Popen(command, **popen_kwargs)
+        finally:
+            fh.close()
+        return {
+            "command": sanitize_terminal_text(vault.redact(command)),
+            "cwd": str(target_cwd),
+            "detached": True,
+            "pid": bg_proc.pid,
+            "log_path": str(log_file),
+            "exit_code": 0,
+            "timed_out": False,
+            "truncated": False,
+            "stdout": f"Detached job started (pid={bg_proc.pid}, log={log_file})",
+            "stderr": "",
+        }
+
     spawn_kwargs: dict[str, Any] = {
         "cwd": str(target_cwd),
         "stdout": asyncio.subprocess.PIPE,
@@ -151,6 +225,8 @@ async def run_shell_tool(
     timed_out = False
     out_overflow = False
     err_overflow = False
+    stdout_bytes = b""
+    stderr_bytes = b""
     try:
         async def _collect() -> tuple[tuple[bytes, bool], tuple[bytes, bool], int]:
             out_task = asyncio.create_task(_read_stream_capped(proc.stdout))
@@ -166,7 +242,16 @@ async def run_shell_tool(
                     await asyncio.gather(out_task, err_task, return_exceptions=True)
                 raise
 
-        (stdout_bytes, out_overflow), (stderr_bytes, err_overflow), _rc = await _collect()
+        if effective_timeout is not None:
+            try:
+                (stdout_bytes, out_overflow), (stderr_bytes, err_overflow), _rc = await asyncio.wait_for(
+                    _collect(), timeout=effective_timeout
+                )
+            except TimeoutError:
+                timed_out = True
+                await _terminate_process(proc)
+        else:
+            (stdout_bytes, out_overflow), (stderr_bytes, err_overflow), _rc = await _collect()
     except BaseException:
         await _terminate_process(proc)
         raise

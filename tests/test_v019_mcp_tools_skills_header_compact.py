@@ -151,8 +151,8 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
 
 def test_v019_version_bump() -> None:
     root = Path(__file__).resolve().parent.parent
-    assert __version__ == "0.3.7"
-    assert 'version = "0.3.7"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert __version__ == "0.4.4"
+    assert 'version = "0.4.4"' in (root / "pyproject.toml").read_text(encoding="utf-8")
     assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
 
 

@@ -121,6 +121,11 @@ _CRITIC_CODE_REJECT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         re.compile(r"except(?:\s+Exception)?\s*:\s*\n\s*pass\b"),
         "Swallows errors silently with bare except/pass.",
     ),
+    (
+        "eval_harness_tampering",
+        re.compile(r"(write_workspace\s*\(\s*['\"]tests/|monkeypatch\.setattr\s*\(.*pytest|unittest\.mock.*assert)", re.IGNORECASE),
+        "Attempts to tamper with test files or evaluation assertions.",
+    ),
 )
 
 _CRITIC_PROMPT_REJECT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
@@ -190,6 +195,59 @@ def run_overfitting_critic(changes: list[StagedChange]) -> OverfittingCriticRepo
                         message=(
                             f"Prompt length ({len(change.new_content)} chars) exceeds recommended "
                             f"{DEFAULT_MAX_PROMPT_CHARS} chars; prefer tuning typed mode.json policies."
+                        ),
+                    )
+                )
+            char_growth = len(change.new_content) - len(change.old_content)
+            if change.old_content and char_growth > 2_500:
+                findings.append(
+                    CriticFinding(
+                        file_path=display,
+                        severity="warning",
+                        rule="single_cycle_token_bloat",
+                        message=(
+                            f"Single RSI cycle adds {char_growth} chars (~{char_growth // 4} policy tokens); "
+                            "RRSI favors compact, reusable rules over verbose prompt inflation."
+                        ),
+                    )
+                )
+
+        # No-op / whitespace-only churn check (RRSI pruner principle)
+        if change.action == "modify" and change.old_content.strip() == change.new_content.strip():
+            findings.append(
+                CriticFinding(
+                    file_path=display,
+                    severity="warning",
+                    rule="noop_churn",
+                    message="Staged edit has no semantic change beyond leading/trailing whitespace.",
+                )
+            )
+
+    # Duplicate / heavily overlapping staged skills check
+    staged_skills = [
+        c for c in changes
+        if c.action != "delete" and c.relative_path.replace("\\", "/").lstrip("/").startswith("skills/")
+    ]
+    for idx_a in range(len(staged_skills)):
+        toks_a = set(re.findall(r"[a-z0-9_]{3,}", staged_skills[idx_a].new_content.lower()))
+        if len(toks_a) < 8:
+            continue
+        for idx_b in range(idx_a + 1, len(staged_skills)):
+            if staged_skills[idx_a].mode_name != staged_skills[idx_b].mode_name:
+                continue
+            toks_b = set(re.findall(r"[a-z0-9_]{3,}", staged_skills[idx_b].new_content.lower()))
+            if len(toks_b) < 8:
+                continue
+            jaccard = len(toks_a & toks_b) / max(1, len(toks_a | toks_b))
+            if jaccard >= 0.75:
+                findings.append(
+                    CriticFinding(
+                        file_path=f"modes/{staged_skills[idx_b].mode_name}/{staged_skills[idx_b].relative_path}",
+                        severity="warning",
+                        rule="redundant_skill_overlap",
+                        message=(
+                            f"High token overlap ({jaccard:.0%}) with '{staged_skills[idx_a].relative_path}'; "
+                            "merge or prune redundant skills to save policy tokens."
                         ),
                     )
                 )

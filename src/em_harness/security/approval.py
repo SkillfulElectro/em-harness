@@ -49,6 +49,12 @@ HARNESS_META_TOOLS: frozenset[str] = frozenset(
         "stage_delete_mode_file",
         "list_staged_changes",
         "open_diff_review",
+        "get_cta_digest",
+        "find_dead_mode_assets",
+        "run_mode_eval",
+        "get_rsi_archive",
+        "compute_rsi_novelty",
+        "stage_prune_dead_assets",
     }
 )
 
@@ -62,6 +68,8 @@ SAFE_FILESYSTEM_TOOLS: frozenset[str] = frozenset(
         "list_directory_with_sizes",
         "directory_tree",
         "search_files",
+        "grep_search",
+        "glob_files",
         "get_file_info",
         "list_allowed_directories",
     }
@@ -75,6 +83,7 @@ WRITE_FILESYSTEM_TOOLS: frozenset[str] = frozenset(
         "create_directory",
         "move_file",
         "copy_file",
+        "apply_patch",
     }
 )
 
@@ -518,6 +527,44 @@ def classify_tool_call(
 
     if tool_name in SAFE_FILESYSTEM_TOOLS:
         return ToolSafetyInfo(risk="safe", is_safe=True, reason="Read-only filesystem operation")
+    from em_harness.tools.codegraph import CODEGRAPH_TOOLS
+    if tool_name in CODEGRAPH_TOOLS:
+        return ToolSafetyInfo(
+            risk="safe",
+            is_safe=True,
+            reason="Read-only AST & NetworkX CodeGraph analysis inside ${workspace}",
+        )
+    from em_harness.tools.todo import TODO_TOOLS
+    if tool_name in TODO_TOOLS:
+        return ToolSafetyInfo(
+            risk="safe",
+            is_safe=True,
+            reason="In-session structured task/plan checklist update",
+        )
+    if tool_name == "session_search":
+        return ToolSafetyInfo(
+            risk="safe",
+            is_safe=True,
+            reason="Read-only FTS5 cross-session recall over past EM Harness chats",
+        )
+    if tool_name == "context_manage":
+        return ToolSafetyInfo(
+            risk="safe",
+            is_safe=True,
+            reason="In-session FreeHand model-managed context inspection/pruning",
+        )
+    if tool_name == "memory_manage":
+        return ToolSafetyInfo(
+            risk="safe",
+            is_safe=True,
+            reason="Hermes curated persistent memory (MEMORY.md / USER.md) with secret redaction & safety scan",
+        )
+    if tool_name == "skill_manage":
+        return ToolSafetyInfo(
+            risk="safe",
+            is_safe=True,
+            reason="Hermes procedural skill library (SKILL.md) with security scan & usage ledger",
+        )
     from em_harness.tools.documents import DOCUMENT_READ_ONLY_TOOLS, DOCUMENT_WRITE_TOOLS
     if tool_name in DOCUMENT_READ_ONLY_TOOLS:
         return ToolSafetyInfo(
@@ -534,6 +581,8 @@ def classify_tool_call(
 
     if tool_name == "edit_file" and bool(args.get("dryRun", False)):
         return ToolSafetyInfo(risk="safe", is_safe=True, reason="Dry-run edit preview (no disk write)")
+    if tool_name == "apply_patch" and bool(args.get("dry_run", False)):
+        return ToolSafetyInfo(risk="safe", is_safe=True, reason="Dry-run unified patch preview (no disk write)")
 
     if tool_name in WRITE_FILESYSTEM_TOOLS:
         return ToolSafetyInfo(risk="write", is_safe=False, reason="Modifies files or directories in workspace")

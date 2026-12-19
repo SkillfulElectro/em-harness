@@ -26,11 +26,15 @@ class ObservationPolicyConfig(BaseModel):
 
 
 class ContextPolicyConfig(BaseModel):
-    """ModularRSI Module 4 (Context): controls compaction thresholds and thinking retention."""
+    """ModularRSI Module 4 (Context): controls compaction thresholds, FreeHand self-context, and meter."""
 
     auto_compact_threshold: float | None = Field(default=None, ge=0.3, le=0.98)
     keep_recent_thinking_turns: int = Field(default=2, ge=0, le=20)
     enable_prompt_caching: bool = True
+    model_managed_context: bool = False
+    enable_turn_meter: bool = False
+    last_resort_compaction_only: bool = False
+    enable_learning_loop_nudges: bool = True
 
 
 class CompletionGateConfig(BaseModel):

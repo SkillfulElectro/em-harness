@@ -13,6 +13,7 @@ import fnmatch
 import json
 import mimetypes
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -477,6 +478,57 @@ class FilesystemToolkit:
                 description="List all workspace directories that built-in filesystem tools are permitted to access.",
                 input_schema={"type": "object", "properties": {}},
             ),
+            ToolDefinition(
+                name="grep_search",
+                description=(
+                    "Search file contents across `${workspace}` using a regex or literal pattern "
+                    "(like ripgrep/Claude Code Grep), returning `file:line: text` matches with optional context."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "Regex or literal search pattern."},
+                        "path": {"type": "string", "description": "Directory or file inside workspace (default: '.').", "default": "."},
+                        "glob": {"type": "string", "description": "Optional filename glob filter (e.g. '*.py')."},
+                        "literal": {"type": "boolean", "description": "Treat pattern as literal text instead of regex (default: false)."},
+                        "case_insensitive": {"type": "boolean", "description": "Case-insensitive search (default: false)."},
+                        "context_lines": {"type": "integer", "description": "Lines of context before/after each match (0-5, default: 0)."},
+                        "max_results": {"type": "integer", "description": "Maximum matching lines to return (default: 100)."},
+                    },
+                    "required": ["pattern"],
+                },
+            ),
+            ToolDefinition(
+                name="glob_files",
+                description=(
+                    "Fast recursive glob matching inside `${workspace}` sorted by most recently modified "
+                    "(Claude Code / OpenCode Glob style), automatically skipping .git/node_modules/__pycache__."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string", "description": "Glob pattern (e.g. '**/*.py', 'src/**/*.ts')."},
+                        "path": {"type": "string", "description": "Starting directory inside workspace (default: '.').", "default": "."},
+                        "max_results": {"type": "integer", "description": "Maximum matched files (default: 200)."},
+                    },
+                    "required": ["pattern"],
+                },
+            ),
+            ToolDefinition(
+                name="apply_patch",
+                description=(
+                    "Atomically apply a unified diff (`--- a/...` / `+++ b/...` / `@@ ... @@`) across one or more "
+                    "workspace files (Codex / OpenCode style). Supports dry_run preview and rolls back on hunk mismatch."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "patch": {"type": "string", "description": "Unified diff patch text."},
+                        "dry_run": {"type": "boolean", "description": "Validate and preview without writing to disk (default: false)."},
+                    },
+                    "required": ["patch"],
+                },
+            ),
         ]
 
     @property
@@ -502,6 +554,9 @@ class FilesystemToolkit:
             "search_files": self._search_files,
             "get_file_info": self._get_file_info,
             "list_allowed_directories": self._list_allowed_directories,
+            "grep_search": self._grep_search,
+            "glob_files": self._glob_files,
+            "apply_patch": self._apply_patch,
         }
         handler = dispatch.get(name)
         if handler is None:
@@ -906,3 +961,293 @@ class FilesystemToolkit:
 
     def _list_allowed_directories(self, _args: dict[str, Any]) -> dict[str, Any]:
         return {"allowed_directories": [str(self.workspace)]}
+
+    def _grep_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        pattern = str(args.get("pattern") or "")
+        if not pattern:
+            raise ValueError("'pattern' cannot be empty.")
+        raw_path = str(args.get("path") or ".")
+        glob_filter = str(args.get("glob") or "").strip()
+        literal = bool(args.get("literal", False))
+        case_insensitive = bool(args.get("case_insensitive", False))
+        context_lines = max(0, min(int(args.get("context_lines") or 0), 5))
+        max_results = max(1, min(int(args.get("max_results") or 100), 500))
+
+        flags = re.IGNORECASE if case_insensitive else 0
+        try:
+            rx = re.compile(re.escape(pattern) if literal else pattern, flags)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex pattern: {exc}") from exc
+
+        root = self._resolve(raw_path)
+        if not root.exists():
+            raise FileNotFoundError(f"Path does not exist: {raw_path}")
+
+        default_skip = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"}
+        matches: list[dict[str, Any]] = []
+        files_searched = 0
+        truncated = False
+
+        def _scan_file(fpath: Path) -> None:
+            nonlocal files_searched, truncated
+            if len(matches) >= max_results:
+                truncated = True
+                return
+            try:
+                st = fpath.stat()
+                if st.st_size > 2 * 1024 * 1024:
+                    return
+                raw = fpath.read_bytes()
+                if b"\x00" in raw[:4096]:
+                    return
+            except OSError:
+                return
+            files_searched += 1
+            text = raw.decode("utf-8", errors="replace")
+            lines = text.splitlines()
+            rel = fpath.relative_to(self.workspace).as_posix()
+            for idx, line in enumerate(lines):
+                if rx.search(line):
+                    entry: dict[str, Any] = {
+                        "file": self._safe_text(rel),
+                        "line": idx + 1,
+                        "text": self._safe_text(line[:400]),
+                    }
+                    if context_lines > 0:
+                        lo = max(0, idx - context_lines)
+                        hi = min(len(lines), idx + context_lines + 1)
+                        entry["context"] = [
+                            f"{ln}: {self._safe_text(lines[ln - 1][:300])}"
+                            for ln in range(lo + 1, hi + 1)
+                        ]
+                    matches.append(entry)
+                    if len(matches) >= max_results:
+                        truncated = True
+                        return
+
+        if root.is_file():
+            _scan_file(root)
+        else:
+            visited = 0
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(d for d in dirnames if d not in default_skip)
+                for fname in sorted(filenames):
+                    visited += 1
+                    if visited > MAX_WALK_ENTRIES:
+                        truncated = True
+                        break
+                    if glob_filter and not fnmatch.fnmatch(fname, glob_filter):
+                        continue
+                    candidate = Path(dirpath) / fname
+                    try:
+                        resolved = self._resolve(str(candidate))
+                    except (PathSecurityError, PermissionError):
+                        continue
+                    if resolved.is_file():
+                        _scan_file(resolved)
+                    if truncated:
+                        break
+                if truncated:
+                    break
+
+        return {
+            "pattern": pattern,
+            "path": str(root),
+            "files_searched": files_searched,
+            "match_count": len(matches),
+            "truncated": truncated,
+            "matches": matches,
+        }
+
+    def _glob_files(self, args: dict[str, Any]) -> dict[str, Any]:
+        pattern = str(args.get("pattern") or "").strip()
+        if not pattern:
+            raise ValueError("'pattern' cannot be empty.")
+        raw_path = str(args.get("path") or ".")
+        max_results = max(1, min(int(args.get("max_results") or 200), 1000))
+        root = self._resolve(raw_path)
+        if not root.is_dir():
+            raise NotADirectoryError(f"Not a directory: {raw_path}")
+
+        default_skip = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"}
+        norm_pat = pattern.replace("\\", "/")
+        found: list[tuple[float, str]] = []
+        visited = 0
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in default_skip)
+            for fname in filenames:
+                visited += 1
+                if visited > MAX_WALK_ENTRIES:
+                    break
+                full = Path(dirpath) / fname
+                try:
+                    resolved = self._resolve(str(full))
+                    rel_from_root = resolved.relative_to(root).as_posix()
+                    rel_from_ws = resolved.relative_to(self.workspace).as_posix()
+                except Exception:
+                    continue
+                if (
+                    fnmatch.fnmatch(rel_from_root, norm_pat)
+                    or fnmatch.fnmatch(fname, norm_pat)
+                    or (norm_pat.startswith("**/") and fnmatch.fnmatch(rel_from_root, norm_pat[3:]))
+                ):
+                    try:
+                        mtime = resolved.stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    found.append((mtime, self._safe_text(rel_from_ws)))
+            if visited > MAX_WALK_ENTRIES:
+                break
+
+        found.sort(key=lambda item: (-item[0], item[1]))
+        files = [rel for _, rel in found[:max_results]]
+        return {
+            "pattern": pattern,
+            "count": len(files),
+            "truncated": len(found) > max_results,
+            "files": files,
+        }
+
+    def _apply_patch(self, args: dict[str, Any]) -> dict[str, Any]:
+        patch_text = str(args.get("patch") or "")
+        dry_run = bool(args.get("dry_run", False))
+        if not patch_text.strip():
+            raise ValueError("'patch' cannot be empty.")
+
+        hunk_hdr_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+        lines = _normalize_line_endings(patch_text).splitlines()
+        file_patches: list[tuple[str, str, list[list[str]]]] = []
+        i = 0
+        n = len(lines)
+        while i < n:
+            line = lines[i]
+            if line.startswith("--- "):
+                old_file = line[4:].split("\t", 1)[0].strip()
+                if i + 1 >= n or not lines[i + 1].startswith("+++ "):
+                    raise ValueError(f"Malformed patch: expected '+++' after {line!r}")
+                new_file = lines[i + 1][4:].split("\t", 1)[0].strip()
+                i += 2
+                hunks: list[list[str]] = []
+                while i < n and not lines[i].startswith("--- ") and not lines[i].startswith("diff --git "):
+                    if lines[i].startswith("@@ "):
+                        hunk = [lines[i]]
+                        i += 1
+                        while i < n and not lines[i].startswith(("@@ ", "--- ", "diff --git ")):
+                            if lines[i].startswith((" ", "+", "-", "\\")):
+                                hunk.append(lines[i])
+                            i += 1
+                        hunks.append(hunk)
+                    else:
+                        i += 1
+                file_patches.append((old_file, new_file, hunks))
+            else:
+                i += 1
+
+        if not file_patches:
+            raise ValueError("No valid unified diff file headers ('--- ' / '+++ ') found in patch.")
+
+        def _strip_ab(p: str) -> str:
+            if p == "/dev/null":
+                return p
+            if p.startswith(("a/", "b/")):
+                return p[2:]
+            return p
+
+        planned_writes: list[tuple[Path, str | None, str]] = []  # (target, new_content_or_None_for_delete, action)
+        summaries: list[dict[str, Any]] = []
+
+        for raw_old, raw_new, hunks in file_patches:
+            old_rel = _strip_ab(raw_old)
+            new_rel = _strip_ab(raw_new)
+            is_create = old_rel == "/dev/null"
+            is_delete = new_rel == "/dev/null"
+            rel_target = old_rel if is_delete else new_rel
+            target = self._resolve(rel_target)
+
+            if is_delete:
+                if not target.is_file():
+                    raise FileNotFoundError(f"Cannot delete missing file in patch: {rel_target}")
+                planned_writes.append((target, None, "delete"))
+                summaries.append({"file": rel_target, "action": "delete", "hunks": len(hunks)})
+                continue
+
+            if is_create:
+                if target.exists():
+                    raise FileExistsError(f"Cannot create existing file in patch: {rel_target}")
+                orig_lines: list[str] = []
+                line_ending = "\n"
+                had_trailing_nl = True
+            else:
+                self._assert_regular_file(target, rel_target)
+                raw_orig = target.read_text(encoding="utf-8", errors="replace")
+                line_ending = _detect_line_ending(raw_orig)
+                norm_orig = _normalize_line_endings(raw_orig)
+                had_trailing_nl = norm_orig.endswith("\n") or norm_orig == ""
+                orig_lines = norm_orig.splitlines()
+
+            out_lines = list(orig_lines)
+            offset = 0
+            for hunk in hunks:
+                m = hunk_hdr_re.match(hunk[0])
+                if not m:
+                    raise ValueError(f"Malformed hunk header in {rel_target}: {hunk[0]!r}")
+                old_start = max(1, int(m.group(1)))
+                expected_old: list[str] = []
+                replacement: list[str] = []
+                for hline in hunk[1:]:
+                    if hline.startswith("\\"):
+                        continue
+                    tag = hline[:1]
+                    body = hline[1:]
+                    if tag == " ":
+                        expected_old.append(body)
+                        replacement.append(body)
+                    elif tag == "-":
+                        expected_old.append(body)
+                    elif tag == "+":
+                        replacement.append(body)
+
+                if is_create and not expected_old:
+                    out_lines.extend(replacement)
+                    continue
+
+                pos = old_start - 1 + offset
+                matched_pos: int | None = None
+                if 0 <= pos <= len(out_lines) and out_lines[pos : pos + len(expected_old)] == expected_old:
+                    matched_pos = pos
+                else:
+                    # Search nearby within +/- 30 lines for shifted context
+                    for delta in range(1, 31):
+                        for cand in (pos - delta, pos + delta):
+                            if 0 <= cand <= len(out_lines) and out_lines[cand : cand + len(expected_old)] == expected_old:
+                                matched_pos = cand
+                                break
+                        if matched_pos is not None:
+                            break
+                if matched_pos is None:
+                    raise ValueError(
+                        f"Patch hunk failed to apply cleanly to '{rel_target}' near line {old_start}."
+                    )
+                out_lines[matched_pos : matched_pos + len(expected_old)] = replacement
+                offset += len(replacement) - len(expected_old)
+
+            new_text = line_ending.join(out_lines)
+            if out_lines and had_trailing_nl:
+                new_text += line_ending
+            action = "create" if is_create else "modify"
+            planned_writes.append((target, new_text, action))
+            summaries.append({"file": rel_target, "action": action, "hunks": len(hunks)})
+
+        if not dry_run:
+            for target, new_content, action in planned_writes:
+                if action == "delete":
+                    target.unlink(missing_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(new_content or "", encoding="utf-8")
+
+        return {
+            "status": "dry_run_ok" if dry_run else "applied",
+            "dry_run": dry_run,
+            "files": summaries,
+        }

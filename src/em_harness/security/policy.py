@@ -7,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 
-IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization", "agent", "documents", "explorer", "manager"})
+IMMUTABLE_MODES: frozenset[str] = frozenset({"base", "customization", "agent", "documents", "explorer", "manager", "freehand"})
 VALID_MODE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 ALLOWED_MODE_SUBPATHS: tuple[str, ...] = (
     "system_prompt.md",

@@ -793,6 +793,16 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                 with Horizontal():
                     yield Input(value=str(self._settings.api_delay_min_seconds), id="set-api-delay-min")
                     yield Input(value=str(self._settings.api_delay_max_seconds), id="set-api-delay-max")
+                yield Checkbox(
+                    "Enable Thermal Guard (pause on CPU/GPU threshold until cooled; deactivates random API break)",
+                    value=self._settings.thermal_guard_enabled,
+                    id="set-thermal-guard-enabled",
+                )
+                yield Static("Thermal Guard Pause Temp / Resume Temp (°C) / Poll Interval (s)", classes="field-label")
+                with Horizontal():
+                    yield Input(value=str(self._settings.thermal_pause_temp_c), id="set-thermal-pause-temp")
+                    yield Input(value=str(self._settings.thermal_resume_temp_c), id="set-thermal-resume-temp")
+                    yield Input(value=str(self._settings.thermal_poll_interval_seconds), id="set-thermal-poll-interval")
                 yield Static("Max TUI Scrollback Lines (lower = less RAM)", classes="field-label")
                 yield Input(value=str(self._settings.max_scrollback_lines), id="set-scrollback")
                 yield Static("TUI Text Direction (Persian / Arabic / Mixed RTL-LTR)", classes="field-label")
@@ -1366,6 +1376,26 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                 raise ValueError("API message break seconds cannot be negative.")
             if api_delay_max < api_delay_min:
                 raise ValueError("API message break max must be >= min seconds.")
+            thermal_guard_enabled = bool(
+                self.query_one("#set-thermal-guard-enabled", Checkbox).value
+            )
+            thermal_pause_temp = float(
+                self.query_one("#set-thermal-pause-temp", Input).value.strip()
+            )
+            thermal_resume_temp = float(
+                self.query_one("#set-thermal-resume-temp", Input).value.strip()
+            )
+            thermal_poll_interval = float(
+                self.query_one("#set-thermal-poll-interval", Input).value.strip()
+            )
+            if not (20.0 <= thermal_pause_temp <= 120.0):
+                raise ValueError("Thermal pause temperature must be between 20 and 120 °C.")
+            if not (10.0 <= thermal_resume_temp <= 115.0):
+                raise ValueError("Thermal resume temperature must be between 10 and 115 °C.")
+            if thermal_resume_temp >= thermal_pause_temp:
+                raise ValueError("Thermal resume temperature must be lower than pause threshold (°C).")
+            if not (0.5 <= thermal_poll_interval <= 60.0):
+                raise ValueError("Thermal poll interval must be between 0.5 and 60 seconds.")
             scrollback = int(self.query_one("#set-scrollback", Input).value.strip())
             text_direction = str(self.query_one("#set-text-direction", Select).value or "auto")
             if text_direction not in ("auto", "rtl", "ltr"):
@@ -1390,6 +1420,10 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                         "tool_max_memory_mb": tool_mem,
                         "api_delay_min_seconds": api_delay_min,
                         "api_delay_max_seconds": api_delay_max,
+                        "thermal_guard_enabled": thermal_guard_enabled,
+                        "thermal_pause_temp_c": thermal_pause_temp,
+                        "thermal_resume_temp_c": thermal_resume_temp,
+                        "thermal_poll_interval_seconds": thermal_poll_interval,
                         "max_scrollback_lines": scrollback,
                         "text_direction": text_direction,
                         "rtl_shaping_enabled": rtl_shaping_enabled,
@@ -4760,6 +4794,8 @@ class ToolInspectionModal(ModalScreen[None]):
     }
     #ti-actions {
         height: auto;
+        min-height: 3;
+        dock: bottom;
         align-horizontal: right;
     }
     #ti-actions Button {

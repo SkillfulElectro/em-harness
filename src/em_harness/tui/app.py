@@ -52,6 +52,7 @@ from em_harness.llm.context import (
 from em_harness.llm.factory import create_provider
 from em_harness.modes.manager import ModeManager
 from em_harness.runtime.memory import MemoryManager, get_process_rss_mb
+from em_harness.runtime.thermal import ThermalGuard, ThermalPauseStatus
 from em_harness.security.approval import (
     APPROVAL_POLICY_LABELS,
     APPROVAL_POLICY_SHORT_LABELS,
@@ -346,12 +347,14 @@ class EMHarnessApp(App[None]):
             keep_recent_thinking_turns=self.settings.max_in_memory_thinking_turns,
             idle_timeout_seconds=self.settings.sandbox_idle_timeout_seconds,
         )
+        self.thermal_guard = ThermalGuard(get_settings=lambda: self.settings)
         self.mode_manager = ModeManager(
             harness_home=self.harness_home,
             workspace=self.workspace,
             vault=self.vault,
             git_store=self.git_store,
         )
+        self.mode_manager.thermal_guard = self.thermal_guard
         self._auto_reclaim_timer: Any | None = None
         self._workspace_image_init_error: str | None = None
         chosen_img = initial_workspace_image
@@ -1570,9 +1573,11 @@ class EMHarnessApp(App[None]):
                 f"| approval={self.settings.approval_policy} "
                 f"| stream={'on' if self.settings.llm.stream_enabled else 'off'} "
                 f"| thinking={'on' if self.settings.llm.thinking_enabled else 'off'} "
+                f"| thermal={'on (' + str(self.settings.thermal_pause_temp_c) + '->' + str(self.settings.thermal_resume_temp_c) + '°C)' if self.settings.thermal_guard_enabled else 'off'} "
                 f"| workspace={self.workspace}",
                 level="success",
             )
+            self._sync_api_pacer()
             self._sync_thinking_box_visibility()
             self._sync_rtl_boxes()
             self._refresh_status_bar()
@@ -3239,24 +3244,29 @@ class EMHarnessApp(App[None]):
         self._refresh_context_bar()
         self._refresh_status_bar()
 
-    def _create_llm_provider(self) -> Any:
+    def _sync_api_pacer(self) -> Any:
         from em_harness.llm.base import get_shared_api_pacer
 
         def _on_api_wait(seconds: float) -> None:
             if self._busy:
                 self._set_banner_phase(f"API break ({seconds:.1f}s cooldown before send)")
 
-        pacer = get_shared_api_pacer(
+        eff_min, eff_max = self.settings.effective_api_delay_bounds()
+        return get_shared_api_pacer(
             self.settings.llm.base_url or "default",
-            min_delay_seconds=self.settings.api_delay_min_seconds,
-            max_delay_seconds=self.settings.api_delay_max_seconds,
+            min_delay_seconds=eff_min,
+            max_delay_seconds=eff_max,
             on_wait=_on_api_wait,
         )
+
+    def _create_llm_provider(self) -> Any:
+        eff_min, eff_max = self.settings.effective_api_delay_bounds()
+        pacer = self._sync_api_pacer()
         return create_provider(
             self.settings.llm,
             self.vault,
-            api_delay_min_seconds=self.settings.api_delay_min_seconds,
-            api_delay_max_seconds=self.settings.api_delay_max_seconds,
+            api_delay_min_seconds=eff_min,
+            api_delay_max_seconds=eff_max,
             api_pacer=pacer,
         )
 
@@ -3750,6 +3760,40 @@ class EMHarnessApp(App[None]):
                         level="tool",
                     )
 
+            thermal_paused_active = False
+
+            def _on_thermal_status(status: ThermalPauseStatus) -> None:
+                nonlocal thermal_paused_active
+                hottest = status.hottest_reading
+                if status.paused:
+                    label = hottest.label if hottest is not None else "CPU/GPU"
+                    temp_txt = f"{hottest.temp_c:.1f}°C" if hottest is not None else "hot"
+                    self._set_banner_phase(
+                        f"Thermal pause: {label} {temp_txt} -> waiting for <= {status.resume_temp_c:.1f}°C"
+                    )
+                    if not thermal_paused_active:
+                        thermal_paused_active = True
+                        self._append_notice(
+                            f"[thermal] Paused: {sanitize_terminal_text(label)} reached {temp_txt} "
+                            f"(>= {status.pause_temp_c:.1f}°C). Waiting until all CPUs/GPUs cool to "
+                            f"<= {status.resume_temp_c:.1f}°C.",
+                            level="warning",
+                        )
+                elif thermal_paused_active:
+                    thermal_paused_active = False
+                    self._set_banner_phase("")
+                    if hottest is not None:
+                        self._append_notice(
+                            f"[thermal] Cooled to {hottest.temp_c:.1f}°C (<= {status.resume_temp_c:.1f}°C) "
+                            f"after {status.elapsed_seconds:.1f}s; resuming execution.",
+                            level="success",
+                        )
+                    else:
+                        self._append_notice(
+                            f"[thermal] Thermal pause cleared after {status.elapsed_seconds:.1f}s; resuming execution.",
+                            level="success",
+                        )
+
             turn = await self.mode_manager.run_agent_turn(
                 provider=provider,
                 tool_timeout_seconds=self.settings.tool_timeout_seconds,
@@ -3765,6 +3809,8 @@ class EMHarnessApp(App[None]):
                 on_tool_event=_on_tool_event,
                 on_message_appended=self._on_turn_message_appended,
                 drain_user_messages=self._drain_mid_loop_user_messages,
+                thermal_guard=self.thermal_guard,
+                on_thermal_status=_on_thermal_status,
             )
         except asyncio.CancelledError:
             partial_thinking = ""
@@ -3880,6 +3926,16 @@ class EMHarnessApp(App[None]):
             reasoning_tok = turn.usage.get("reasoning_tokens")
             if reasoning_tok:
                 self._append_notice(f"[usage] reasoning_tokens={reasoning_tok:,}", level="info")
+        if getattr(turn, "meter_snapshot", None):
+            try:
+                meter_line = self.mode_manager.get_turn_meter().format_line()
+            except Exception:
+                meter_line = str(turn.meter_snapshot)
+            if meter_line:
+                self._append_notice(f"[freehand] {sanitize_terminal_text(meter_line)}", level="info")
+        learning_nudge = getattr(turn, "learning_nudge", "")
+        if learning_nudge:
+            self._append_notice(sanitize_terminal_text(learning_nudge), level="info")
         self._refresh_status_bar()
 
         if turn.requested_mode_switch:
@@ -4000,9 +4056,9 @@ class EMHarnessApp(App[None]):
         if cmd == "/help":
             self._append_notice(
                 "Commands: /stop | /approval [auto|safe|review] | /stream [on|off|toggle] | "
-                "/settings | /workspace [status|list|use <id>|clone <id>|path|create ubuntu|import <tar> [tag]|export [tar]|host] | /workspace-image [image|host] | /rtl [auto|rtl|ltr|shape on|off] | /manager | /agents | /agent [list|inspect <id>|spawn|stop|broadcast|purge] | /provider [list|use <id> [model]] | "
+                "/settings | /thermal [status|on|off|<pause_c> <resume_c> [poll_s]] | /workspace [status|list|use <id>|clone <id>|path|create ubuntu|import <tar> [tag]|export [tar]|host] | /workspace-image [image|host] | /rtl [auto|rtl|ltr|shape on|off] | /manager | /agents | /agent [list|inspect <id>|spawn|stop|broadcast|purge] | /provider [list|use <id> [model]] | "
                 "/model [model_id] | /secrets | /modes | /mode <base|agent|documents|explorer|customization|...> | "
-                "/eval [mode] | /attach [path] | /detach [idx|all] | /attachments | /edit <idx> <new text> | /delete <idx> | "
+                "/codegraph [index|map|find <q>|impact <t>] | /undo [id] | /checkpoints | /rsi [status|archive|novelty <m>|cta] | /todo | /plugins | /hooks | /init | /eval [mode] | /attach [path] | /detach [idx|all] | /attachments | /edit <idx> <new text> | /delete <idx> | "
                 "/chats | /new | /rename <title> | /thinking [on|off|show|hide|low|medium|high] | /compact | "
                 "/context <tokens> | /review | /history | /rollback <sha> | /unload | /clear | /quit",
                 level="info",
@@ -4060,6 +4116,81 @@ class EMHarnessApp(App[None]):
             self._refresh_status_bar()
         elif cmd == "/settings":
             self.action_open_settings()
+        elif cmd == "/thermal":
+            sub = parts[1].lower() if len(parts) > 1 else "status"
+            if sub in {"status", "show"}:
+                snap = self.thermal_guard.read_snapshot()
+                state = "ON" if self.settings.thermal_guard_enabled else "OFF"
+                lines = [
+                    f"[thermal] Thermal Guard: {state} | pause >= {self.settings.thermal_pause_temp_c:.1f}°C | "
+                    f"resume <= {self.settings.thermal_resume_temp_c:.1f}°C | poll every {self.settings.thermal_poll_interval_seconds:.1f}s",
+                    f"  Live sensors: {sanitize_terminal_text(snap.format_summary())}",
+                ]
+                for r in snap.readings[:12]:
+                    lines.append(
+                        f"  - [{r.kind.upper()}] {sanitize_terminal_text(r.label)}: {r.temp_c:.1f}°C ({r.source})"
+                    )
+                self._append_notice("\n".join(lines), level="info")
+            elif sub in {"on", "enable", "off", "disable"}:
+                enable = sub in {"on", "enable"}
+                self.settings = self.settings.model_copy(
+                    update={"thermal_guard_enabled": enable}
+                )
+                save_settings(self.settings, harness_home=self.harness_home)
+                self._sync_api_pacer()
+                delay_note = (
+                    "; random API break deactivated"
+                    if enable
+                    else f"; random API break active ({self.settings.api_delay_min_seconds:.1f}-{self.settings.api_delay_max_seconds:.1f}s)"
+                )
+                self._append_notice(
+                    f"[thermal] Thermal Guard {'ENABLED' if enable else 'DISABLED'} "
+                    f"(pause >= {self.settings.thermal_pause_temp_c:.1f}°C, "
+                    f"resume <= {self.settings.thermal_resume_temp_c:.1f}°C{delay_note}).",
+                    level="success",
+                )
+            elif len(parts) >= 3:
+                try:
+                    pause_c = float(parts[1])
+                    resume_c = float(parts[2])
+                    poll_s = (
+                        float(parts[3])
+                        if len(parts) >= 4
+                        else self.settings.thermal_poll_interval_seconds
+                    )
+                    if not (20.0 <= pause_c <= 120.0):
+                        raise ValueError("Pause threshold must be between 20 and 120 °C.")
+                    if not (10.0 <= resume_c <= 115.0):
+                        raise ValueError("Resume temperature must be between 10 and 115 °C.")
+                    if resume_c >= pause_c:
+                        raise ValueError("Resume temperature must be lower than pause threshold (°C).")
+                    if not (0.5 <= poll_s <= 60.0):
+                        raise ValueError("Poll interval must be between 0.5 and 60 seconds.")
+                    self.settings = self.settings.model_copy(
+                        update={
+                            "thermal_guard_enabled": True,
+                            "thermal_pause_temp_c": pause_c,
+                            "thermal_resume_temp_c": resume_c,
+                            "thermal_poll_interval_seconds": poll_s,
+                        }
+                    )
+                    save_settings(self.settings, harness_home=self.harness_home)
+                    self._sync_api_pacer()
+                    self._append_notice(
+                        f"[thermal] Thermal Guard ENABLED: pause >= {pause_c:.1f}°C, "
+                        f"resume <= {resume_c:.1f}°C, poll every {poll_s:.1f}s (random API break deactivated).",
+                        level="success",
+                    )
+                except ValueError as exc:
+                    self._append_notice(
+                        f"[thermal] Invalid arguments: {sanitize_terminal_text(str(exc))}",
+                        level="error",
+                    )
+            else:
+                self._append_notice(
+                    "[thermal] Usage: /thermal [status | on | off | <pause_temp_c> <resume_temp_c> [poll_seconds]]",
+                    level="error",
+                )
         elif cmd == "/workspace":
             raw_ws = cmd_line[len(parts[0]) :].strip()
             if not raw_ws:
@@ -4213,6 +4344,33 @@ class EMHarnessApp(App[None]):
                 mode_manager=self.mode_manager,
                 messages=self.mode_manager.conversation,
             )
+        elif cmd == "/rsi":
+            active_name = self.mode_manager.active_mode.metadata.name
+            lines = [f"[RSI & FreeHand Status] active_mode={active_name}"]
+            try:
+                meter_line = self.mode_manager.get_turn_meter().format_line()
+                lines.append(f"  Meter: {meter_line}")
+            except Exception:
+                pass
+            try:
+                mem_info = self.mode_manager.get_curated_memory().usage_info()
+                lines.append(f"  Curated Memory: {mem_info}")
+            except Exception:
+                pass
+            try:
+                skill_store = self.mode_manager.get_hermes_skills()
+                skills = skill_store.list_skills()
+                ledger = skill_store._load_ledger()
+                skill_names = ", ".join(
+                    s.get("name", str(s)) if isinstance(s, dict) else getattr(s, "name", str(s))
+                    for s in skills
+                ) or "(none)"
+                lines.append(
+                    f"  Hermes Skills ({len(skills)}): {skill_names} | ledger_entries={len(ledger)}"
+                )
+            except Exception:
+                pass
+            self._append_notice(sanitize_terminal_text("\n".join(lines)), level="info")
         elif cmd == "/provider":
             if len(parts) < 2:
                 self.action_open_settings()
@@ -4612,8 +4770,160 @@ class EMHarnessApp(App[None]):
                         self._format_error_notice(exc),
                         level="error",
                     )
+        elif cmd == "/codegraph":
+            sub = parts[1].lower() if len(parts) >= 2 else "index"
+            cg = self.mode_manager._get_codegraph_toolkit()
+            if sub == "index":
+                res = cg.execute("codegraph_index", {"force_rebuild": "--force" in parts})
+                if res.get("error"):
+                    self._append_notice(f"[codegraph] {res['error']}", level="error")
+                else:
+                    self._append_notice(
+                        f"[codegraph] Indexed {res['files_indexed']} file(s), {res['symbols_indexed']} symbol(s), "
+                        f"{res['edges']} edge(s) across {res['languages']} (cycles={len(res['circular_imports'])}).",
+                        level="success",
+                    )
+            elif sub == "map":
+                res = cg.execute("codegraph_repo_map", {"max_files": 15, "max_symbols_per_file": 8})
+                self._append_notice(f"[codegraph map]\n{res.get('repo_map', '')}", level="info")
+            elif sub == "find" and len(parts) >= 3:
+                q = cmd_line.split(None, 2)[2].strip()
+                res = cg.execute("codegraph_find_symbol", {"query": q, "limit": 10})
+                lines = [f"[codegraph] Found {res.get('match_count', 0)} match(es) for '{q}':"]
+                for m in res.get("matches", []):
+                    lines.append(f"  - [{m['kind']}] {m['qualname']} ({m['file']}:L{m['start_line']})")
+                self._append_notice("\n".join(lines), level="info")
+            elif sub == "impact" and len(parts) >= 3:
+                tgt = cmd_line.split(None, 2)[2].strip()
+                res = cg.execute("codegraph_impact_analysis", {"target": tgt})
+                if not res.get("found"):
+                    self._append_notice(f"[codegraph] {res.get('error', 'Target not found.')}", level="warning")
+                else:
+                    self._append_notice(
+                        f"[codegraph impact] target={tgt} -> {res['impacted_file_count']} file(s), "
+                        f"{res['impacted_symbol_count']} symbol(s), tests={res['impacted_tests'][:8]}",
+                        level="info",
+                    )
+            else:
+                self._append_notice(
+                    "[error] Usage: /codegraph [index [--force] | map | find <query> | impact <symbol_or_file>]",
+                    level="error",
+                )
+        elif cmd == "/undo":
+            cp_id = parts[1].strip() if len(parts) >= 2 else None
+            try:
+                res = self.mode_manager.get_checkpoint_manager().undo(cp_id)
+                self._append_notice(
+                    f"[undo] Reverted {', '.join(res['reverted_checkpoints'])}: "
+                    f"restored={len(res['restored_files'])}, removed={len(res['removed_files'])}.",
+                    level="success",
+                )
+            except Exception as exc:
+                self._append_notice(f"[undo] {sanitize_terminal_text(str(exc))}", level="warning")
+        elif cmd == "/checkpoints":
+            cps = self.mode_manager.get_checkpoint_manager().list_checkpoints()
+            if not cps:
+                self._append_notice("[checkpoints] No workspace checkpoints recorded yet.", level="info")
+            else:
+                lines = ["[checkpoints] Workspace snapshot checkpoints (newest first):"]
+                for cp in cps[:15]:
+                    lines.append(f"  - {cp['id']} ({cp['label']}): {cp['file_count']} file(s) [{', '.join(cp['files'][:5])}]")
+                self._append_notice("\n".join(lines), level="info")
+        elif cmd == "/rsi":
+            sub = parts[1].lower() if len(parts) >= 2 else "status"
+            archive = self.mode_manager.get_rsi_archive()
+            if sub in {"status", "archive"}:
+                mode_arg = parts[2].strip().lower() if len(parts) >= 3 else None
+                self._append_notice(archive.summary_markdown(mode_name=mode_arg, limit=12), level="info")
+            elif sub == "novelty":
+                mode_arg = parts[2].strip().lower() if len(parts) >= 3 else self.mode_manager.active_mode.metadata.name
+                nov = archive.compute_module_novelty(mode_arg)
+                budget = archive.build_annealed_budget(mode_arg)
+                self._append_notice(
+                    f"[rsi novelty:{mode_arg}] cycle={budget.cycle_index} "
+                    f"(budget: {budget.max_files} file(s), {budget.max_changed_lines} lines) | "
+                    f"recommended={nov['recommended_exploration_targets']}",
+                    level="info",
+                )
+            elif sub == "cta":
+                digest = self.mode_manager.get_cta_distiller().distill()
+                self._append_notice(digest.rendered_markdown[:2400], level="info")
+            else:
+                self._append_notice(
+                    "[error] Usage: /rsi [status|archive [mode]|novelty [mode]|cta]",
+                    level="error",
+                )
+        elif cmd == "/todo":
+            snap = self.mode_manager._get_todo_toolkit().execute("todo_read", {})
+            if snap["total"] == 0:
+                self._append_notice("[todo] No session tasks recorded yet.", level="info")
+            else:
+                lines = [
+                    f"[todo] Tasks ({snap['counts']['completed']}/{snap['total']} completed, "
+                    f"{snap['counts']['in_progress']} in progress):"
+                ]
+                for t in snap["todos"]:
+                    lines.append(f"  [{t['status']}] ({t['priority']}) {t['id']}: {t['content']}")
+                self._append_notice("\n".join(lines), level="info")
+        elif cmd == "/plugins":
+            plugins = self.mode_manager.get_plugin_registry().discover()
+            if not plugins:
+                self._append_notice(
+                    "[plugins] No plugins installed (add ~/.em-harness/plugins/<name>/plugin.json or .em-harness/plugins/<name>/plugin.json).",
+                    level="info",
+                )
+            else:
+                lines = [f"[plugins] Discovered {len(plugins)} plugin(s):"]
+                for plg in plugins:
+                    s = plg.summary()
+                    lines.append(
+                        f"  - {s['name']} v{s['version']} [{s['source']}] "
+                        f"skills={s['skill_count']} hooks={s['hook_count']} cmds={s['command_count']}"
+                    )
+                self._append_notice("\n".join(lines), level="info")
+        elif cmd == "/hooks":
+            hooks = self.mode_manager.get_hook_manager().load_hooks()
+            if not hooks:
+                self._append_notice(
+                    "[hooks] No lifecycle hooks configured (add ~/.em-harness/hooks.json or .em-harness/hooks.json).",
+                    level="info",
+                )
+            else:
+                lines = [f"[hooks] Active lifecycle hooks ({len(hooks)}):"]
+                for h in hooks:
+                    lines.append(
+                        f"  - {h.event} [{h.source}] matcher={h.matcher or '*'} cmd={' '.join(h.command)}"
+                    )
+                self._append_notice("\n".join(lines), level="info")
+        elif cmd == "/init":
+            ws = self.mode_manager.effective_workspace()
+            agents_md = ws / "AGENTS.md"
+            if agents_md.exists():
+                self._append_notice(f"[init] AGENTS.md already exists at {sanitize_terminal_text(str(agents_md))}.", level="info")
+            else:
+                cg = self.mode_manager._get_codegraph_toolkit()
+                idx = cg.execute("codegraph_index", {})
+                langs = ", ".join(idx.get("languages", {}).keys()) or "general"
+                scaffold = (
+                    "# AGENTS.md\n\n"
+                    "## Repository Overview\n"
+                    f"- Detected languages: {langs}\n"
+                    f"- Indexed source files: {idx.get('files_indexed', 0)}\n\n"
+                    "## Engineering Rules\n"
+                    "- Inspect symbols and blast radius with `codegraph_repo_map` and `codegraph_impact_analysis` before major refactors.\n"
+                    "- Run the project's test suite and linter before finishing any task.\n"
+                )
+                agents_md.write_text(scaffold, encoding="utf-8")
+                self._append_notice(f"[init] Created starter AGENTS.md at {sanitize_terminal_text(str(agents_md))}.", level="success")
         else:
-            self._append_notice(
-                f"Unknown command: {sanitize_terminal_text(cmd_line)}. Type /help.",
-                level="error",
-            )
+            macro = self.mode_manager.get_plugin_registry().resolve_command_macro(cmd)
+            if macro is not None:
+                extra_arg = cmd_line[len(parts[0]) :].strip()
+                expanded = f"{macro}\n\n{extra_arg}".strip() if extra_arg else macro
+                self._append_notice(f"[plugin macro {cmd}] Expanded plugin command.", level="info")
+                self._start_agent_prompt(expanded)
+            else:
+                self._append_notice(
+                    f"Unknown command: {sanitize_terminal_text(cmd_line)}. Type /help.",
+                    level="error",
+                )

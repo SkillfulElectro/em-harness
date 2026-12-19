@@ -45,6 +45,9 @@ class CTADigest:
     contrastive_pairs: list[ContrastivePair] = field(default_factory=list)
     tool_usage_counts: dict[str, int] = field(default_factory=dict)
     skill_usage_counts: dict[str, int] = field(default_factory=dict)
+    tool_failure_rates: dict[str, float] = field(default_factory=dict)
+    thrashing_incidents: int = 0
+    module_recommendations: list[str] = field(default_factory=list)
     rendered_markdown: str = ""
     byte_length: int = 0
 
@@ -118,10 +121,13 @@ class ContrastiveTrajectoryDistiller:
 
         sessions_scanned = 0
         lines_scanned = 0
+        thrashing_incidents = 0
         wanted_mode = mode_filter.strip().lower() if mode_filter else None
 
         for path in self._iter_session_files(max_sessions=max_sessions):
             session_mode: str | None = None
+            last_error_key: tuple[str, str] | None = None
+            consecutive_same_err = 0
             sessions_scanned += 1
             try:
                 with path.open("rb") as fh:
@@ -202,7 +208,16 @@ class ContrastiveTrajectoryDistiller:
                                 failure_counts[key] += 1
                                 if key not in failure_samples:
                                     failure_samples[key] = anon_err
+                                if key == last_error_key:
+                                    consecutive_same_err += 1
+                                    if consecutive_same_err == 2:
+                                        thrashing_incidents += 1
+                                else:
+                                    last_error_key = key
+                                    consecutive_same_err = 1
                             else:
+                                last_error_key = None
+                                consecutive_same_err = 0
                                 success_counts[tname] += 1
                                 if tname not in success_samples:
                                     success_samples[tname] = _anonymize_snippet(
@@ -224,12 +239,48 @@ class ContrastiveTrajectoryDistiller:
                 )
             )
 
+        # Compute per-tool failure rates & actionable ModularRSI module recommendations
+        tool_fail_totals: Counter[str] = Counter()
+        for (tname, _sig), fcount in failure_counts.items():
+            tool_fail_totals[tname] += fcount
+        failure_rates: dict[str, float] = {}
+        for tname in set(tool_fail_totals.keys()) | set(success_counts.keys()):
+            tot = tool_fail_totals[tname] + success_counts[tname]
+            if tot > 0:
+                failure_rates[tname] = round(tool_fail_totals[tname] / tot, 3)
+
+        recommendations: list[str] = []
+        if thrashing_incidents > 0:
+            recommendations.append(
+                f"loop_policy: Detected {thrashing_incidents} retry-thrashing loop(s); "
+                "tighten `max_consecutive_tool_errors` or enable `stop_on_repeated_error`."
+            )
+        high_fail_tools = [
+            (t, r) for t, r in sorted(failure_rates.items(), key=lambda kv: -kv[1])
+            if r >= 0.4 and tool_fail_totals[t] >= 2
+        ]
+        if high_fail_tools:
+            top_t, top_r = high_fail_tools[0]
+            recommendations.append(
+                f"tool_use: `{top_t}` has a {top_r:.0%} failure rate; refine its prompt guidance, schema, or fallback."
+            )
+        if any("truncat" in p.failure_signature.lower() for p in pairs):
+            recommendations.append(
+                "observation_policy: Truncation-related failures detected; tune `max_tool_output_chars`."
+            )
+        if not recommendations and pairs:
+            recommendations.append(
+                "completion_gate: Consider enabling `require_verification_command` to catch regressions before finalizing."
+            )
+
         md = self._render_bounded_markdown(
             sessions_scanned=sessions_scanned,
             lines_scanned=lines_scanned,
             pairs=pairs,
             tool_usage=dict(tool_usage.most_common(40)),
             skill_usage=dict(skill_usage.most_common(40)),
+            thrashing_incidents=thrashing_incidents,
+            recommendations=recommendations,
         )
         encoded = md.encode("utf-8")
         if len(encoded) > self.max_digest_bytes:
@@ -244,6 +295,9 @@ class ContrastiveTrajectoryDistiller:
             contrastive_pairs=pairs,
             tool_usage_counts=dict(tool_usage),
             skill_usage_counts=dict(skill_usage),
+            tool_failure_rates=failure_rates,
+            thrashing_incidents=thrashing_incidents,
+            module_recommendations=recommendations,
             rendered_markdown=md,
             byte_length=len(encoded),
         )
@@ -263,6 +317,8 @@ class ContrastiveTrajectoryDistiller:
         pairs: list[ContrastivePair],
         tool_usage: dict[str, int],
         skill_usage: dict[str, int],
+        thrashing_incidents: int = 0,
+        recommendations: list[str] | None = None,
     ) -> str:
         lines: list[str] = [
             "# Contrastive Trajectory Analysis (CTA) Digest",
@@ -279,6 +335,13 @@ class ContrastiveTrajectoryDistiller:
                     f"- **{p.tool_name}** (failures={p.failure_count}, successes={p.success_count}): "
                     f"`{p.failure_signature}` | err=`{p.sample_error}` | ok=`{p.sample_success}`"
                 )
+        if thrashing_incidents > 0 or recommendations:
+            lines.append("")
+            lines.append("## ModularRSI Diagnostics & Recommendations")
+            if thrashing_incidents > 0:
+                lines.append(f"- Retry-thrashing loops detected: {thrashing_incidents}")
+            for rec in (recommendations or []):
+                lines.append(f"- {rec}")
         lines.append("")
         lines.append("## Tool Usage Counts")
         if tool_usage:

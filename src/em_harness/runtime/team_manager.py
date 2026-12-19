@@ -724,6 +724,7 @@ class WorkspaceAgentOrchestrator:
                 child_policy: ApprovalPolicy | Callable[[], ApprovalPolicy] = (
                     "auto_safe" if record.mode == "explorer" else approval_policy
                 )
+                child_manager.thermal_guard = getattr(self._parent, "thermal_guard", None)
                 turn_result = await child_manager.run_agent_turn(
                     provider=provider,
                     tool_timeout_seconds=tool_timeout_seconds,
@@ -739,6 +740,7 @@ class WorkspaceAgentOrchestrator:
                     on_round_metrics=_on_round_metrics,
                     on_tool_start=_on_tool_start,
                     on_tool_event=_on_tool_event,
+                    thermal_guard=child_manager.thermal_guard,
                 )
                 raw_summary = (turn_result.final_text or "").strip()
                 if not raw_summary:

@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
 
 
 def test_release_version_is_0_1_6() -> None:
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
         encoding="utf-8"
     )
-    assert 'version = "0.3.7"' in pyproject_text
+    assert 'version = "0.4.4"' in pyproject_text
 
 
 def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:

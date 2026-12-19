@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
 
 
 def test_release_version_is_0_1_5() -> None:
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
         encoding="utf-8"
     )
-    assert 'version = "0.3.7"' in pyproject_text
+    assert 'version = "0.4.4"' in pyproject_text
 
 
 def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
@@ -369,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() -> 
         check=False,
     )
     assert ver_proc.returncode == 0
-    assert "0.3.7" in ver_proc.stdout
+    assert "0.4.4" in ver_proc.stdout
 
 
 def test_loopback_url_detection_and_proxy_bypass() -> None:

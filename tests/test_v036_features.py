@@ -44,7 +44,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 
 def test_v036_version_and_code_extraction_helpers() -> None:
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     md = (
         "Here is Python:\n```python\nprint('hello')\n```\n"
         "And shell:\n```bash\nls -la\n```\n"
@@ -213,12 +213,17 @@ async def test_mid_loop_user_message_and_tool_inspection_modal(tmp_path: Path) -
         tool_boxes = list(app.query(ToolExecutionBox))
         assert tool_boxes, "Expected ToolExecutionBox for executed read_file"
         tool_boxes[0].action_inspect_tool()
-        await pilot.pause()
+        for _ in range(40):
+            await pilot.pause(0.05)
+            if isinstance(app.screen, ToolInspectionModal) and list(app.screen.query("#btn-ti-close")):
+                break
         assert isinstance(app.screen, ToolInspectionModal)
         assert "read_file" in str(app.screen.query_one("#ti-title", Static).render())
         assert "notes.txt" in app.screen.query_one("#ti-args-view").text
-        await pilot.click("#btn-ti-close")
-        await pilot.pause()
+        close_btn = app.screen.query_one("#btn-ti-close", Button)
+        await pilot.click(close_btn)
+        await pilot.pause(0.05)
+        assert not isinstance(app.screen, ToolInspectionModal)
 
 
 class _ModeSwitchAutoContinueProvider(LLMProvider):
@@ -289,7 +294,7 @@ async def test_mode_switch_tool_result_auto_continues_model(tmp_path: Path) -> N
         await app._submit_prompt_text("Please edit my project")
         for _ in range(80):
             await pilot.pause(0.05)
-            if isinstance(app.screen, ModeSwitchModal):
+            if isinstance(app.screen, ModeSwitchModal) and list(app.screen.query("#approve")):
                 break
         assert isinstance(app.screen, ModeSwitchModal)
         await pilot.click("#approve")

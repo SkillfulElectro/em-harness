@@ -6,6 +6,7 @@ import argparse
 import getpass
 import sys
 from pathlib import Path
+from typing import Any
 
 from em_harness import __version__
 from em_harness.config import (
@@ -13,6 +14,7 @@ from em_harness.config import (
     DEFAULT_MODELS,
     DEFAULT_PROVIDER_NAMES,
     DEFAULT_SECRETS,
+    HarnessSettings,
     ModelEntry,
     ProviderProfile,
     ProviderSettings,
@@ -242,6 +244,57 @@ def build_parser() -> argparse.ArgumentParser:
     modes_parser = subparsers.add_parser("modes", help="Inspect installed agent modes")
     modes_sub = modes_parser.add_subparsers(dest="modes_action", required=True)
     modes_sub.add_parser("list", help="List built-in and custom modes")
+
+    # Built-in CodeGraph CLI inspection (`em-harness codegraph [index|map|find|impact]`)
+    cg_parser = subparsers.add_parser(
+        "codegraph", help="Run built-in AST & NetworkX CodeGraph analysis on the workspace"
+    )
+    cg_sub = cg_parser.add_subparsers(dest="codegraph_action", required=True)
+    cg_idx = cg_sub.add_parser("index", help="Index workspace source files into the CodeGraph")
+    cg_idx.add_argument("--path", default=".", help="Workspace-relative path to index")
+    cg_map = cg_sub.add_parser("map", help="Print PageRank-ranked repository skeleton map")
+    cg_map.add_argument("--max-files", type=int, default=20)
+    cg_find = cg_sub.add_parser("find", help="Find AST symbols matching a query")
+    cg_find.add_argument("query", help="Symbol name or substring")
+    cg_imp = cg_sub.add_parser("impact", help="Compute transitive blast radius for a symbol or file")
+    cg_imp.add_argument("target", help="Symbol name or workspace-relative file path")
+
+    # Headless / non-interactive execution (`em-harness exec "<prompt>"`) — Codex / OpenCode / Claude Code style
+    exec_parser = subparsers.add_parser(
+        "exec", help="Run a single non-interactive agent turn from CLI/CI and print the result"
+    )
+    exec_parser.add_argument("prompt", help="User prompt to execute")
+    exec_parser.add_argument("--mode", dest="exec_mode", default="agent", help="Mode to run in (default: agent)")
+    exec_parser.add_argument(
+        "--approval",
+        choices=["auto_approve", "auto_safe", "always_review"],
+        default=None,
+        help="Override tool approval policy for this headless run",
+    )
+    exec_parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+    exec_parser.add_argument(
+        "--thermal-pause-temp",
+        type=float,
+        default=None,
+        help="Optional CPU/GPU pause threshold in °C (enables Thermal Guard for this run)",
+    )
+    exec_parser.add_argument(
+        "--thermal-resume-temp",
+        type=float,
+        default=None,
+        help="Optional CPU/GPU cooldown resume temperature in °C (must be < pause threshold)",
+    )
+    exec_parser.add_argument(
+        "--thermal-poll-interval",
+        type=float,
+        default=None,
+        help="Optional Thermal Guard polling interval in seconds while cooling",
+    )
+    exec_parser.add_argument(
+        "--no-thermal-guard",
+        action="store_true",
+        help="Disable Thermal Guard for this headless run even if enabled in settings",
+    )
 
     # ModularRSI Validation Gate subcommand (`em-harness eval --mode <name>`)
     eval_parser = subparsers.add_parser(
@@ -623,6 +676,116 @@ def _run_command(args: argparse.Namespace, vault: SecretVault) -> int:
         for info in manager.list_modes():
             tag = "built-in, immutable" if info.immutable else "custom"
             print(f"  {sanitize_terminal_text(info.name):<18} [{tag}]  {sanitize_terminal_text(info.description)}")
+        return 0
+
+    if args.command == "codegraph":
+        import json as _json
+        from em_harness.tools.codegraph import CodeGraphToolkit
+
+        workspace = canonicalize_workspace(args.workspace or Path.cwd())
+        cg = CodeGraphToolkit(workspace=workspace, vault=vault)
+        if args.codegraph_action == "index":
+            res = cg.execute("codegraph_index", {"path": args.path})
+            print(_json.dumps(res, indent=2, ensure_ascii=False))
+            return 0 if not res.get("error") else 1
+        if args.codegraph_action == "map":
+            res = cg.execute("codegraph_repo_map", {"max_files": args.max_files})
+            print(res.get("repo_map", ""))
+            return 0
+        if args.codegraph_action == "find":
+            res = cg.execute("codegraph_find_symbol", {"query": args.query})
+            print(_json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
+        if args.codegraph_action == "impact":
+            res = cg.execute("codegraph_impact_analysis", {"target": args.target})
+            print(_json.dumps(res, indent=2, ensure_ascii=False))
+            return 0 if res.get("found") else 1
+
+    if args.command == "exec":
+        import asyncio as _asyncio
+        import json as _json
+        from em_harness.llm.base import Message, new_message_id
+        from em_harness.llm.factory import create_provider
+        from em_harness.runtime.thermal import ThermalGuard, ThermalPauseStatus
+
+        workspace = canonicalize_workspace(args.workspace or Path.cwd())
+        settings = load_settings(harness_home)
+        thermal_updates: dict[str, Any] = {}
+        if args.no_thermal_guard:
+            thermal_updates["thermal_guard_enabled"] = False
+        else:
+            if args.thermal_pause_temp is not None:
+                thermal_updates["thermal_guard_enabled"] = True
+                thermal_updates["thermal_pause_temp_c"] = float(args.thermal_pause_temp)
+            if args.thermal_resume_temp is not None:
+                thermal_updates["thermal_guard_enabled"] = True
+                thermal_updates["thermal_resume_temp_c"] = float(args.thermal_resume_temp)
+            if args.thermal_poll_interval is not None:
+                thermal_updates["thermal_poll_interval_seconds"] = float(args.thermal_poll_interval)
+        if thermal_updates:
+            settings = HarnessSettings.model_validate(
+                settings.model_copy(update=thermal_updates).model_dump()
+            )
+        thermal_guard = ThermalGuard(get_settings=lambda: settings)
+        manager = ModeManager(harness_home=harness_home, workspace=workspace, vault=vault, git_store=git_store)
+        manager.thermal_guard = thermal_guard
+        policy = args.approval or settings.approval_policy
+
+        def _on_cli_thermal(status: ThermalPauseStatus) -> None:
+            hottest = status.hottest_reading
+            if status.paused:
+                lbl = hottest.label if hottest is not None else "CPU/GPU"
+                tmp = f"{hottest.temp_c:.1f}°C" if hottest is not None else "hot"
+                print(
+                    f"[thermal] Paused ({lbl} {tmp} >= {status.pause_temp_c:.1f}°C); "
+                    f"waiting for <= {status.resume_temp_c:.1f}°C...",
+                    file=sys.stderr,
+                )
+            else:
+                tmp = f"{hottest.temp_c:.1f}°C" if hottest is not None else "cooled"
+                print(
+                    f"[thermal] Resuming ({tmp} <= {status.resume_temp_c:.1f}°C after {status.elapsed_seconds:.1f}s).",
+                    file=sys.stderr,
+                )
+
+        async def _run_headless() -> Any:
+            if args.exec_mode != "base":
+                await manager.switch_mode(args.exec_mode, user_approved=True)
+            eff_min_delay, eff_max_delay = settings.effective_api_delay_bounds()
+            provider = create_provider(
+                settings.llm,
+                vault=vault,
+                api_delay_min_seconds=eff_min_delay,
+                api_delay_max_seconds=eff_max_delay,
+            )
+            manager.conversation.append(Message(role="user", content=args.prompt, id=new_message_id()))
+            try:
+                return await manager.run_agent_turn(
+                    provider=provider,
+                    approval_policy=policy,
+                    stream=False,
+                    thermal_guard=thermal_guard,
+                    on_thermal_status=_on_cli_thermal,
+                )
+            finally:
+                await manager.mcp_manager.shutdown_all()
+
+        turn_res = _asyncio.run(_run_headless())
+        if args.as_json:
+            print(
+                _json.dumps(
+                    {
+                        "mode": manager.active_mode.metadata.name,
+                        "final_text": turn_res.final_text,
+                        "tool_events": turn_res.tool_events,
+                        "usage": turn_res.usage,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(sanitize_terminal_text(turn_res.final_text))
         return 0
 
     if args.command == "eval":

@@ -30,6 +30,7 @@ from em_harness.modes.builtin import (
     CUSTOMIZATION_MODE,
     DOCUMENTS_MODE,
     EXPLORER_MODE,
+    FREEHAND_MODE,
     MANAGER_MODE,
 )
 from em_harness.modes.models import (
@@ -59,10 +60,20 @@ from em_harness.security.secrets import SecretVault
 from em_harness.security.staging import StagingBuffer
 from em_harness.tools.fetch import FETCH_TOOL_DEFINITION, run_fetch_tool
 from em_harness.tools.documents import DocumentToolkit
+from em_harness.tools.codegraph import CODEGRAPH_TOOLS, CodeGraphToolkit
 from em_harness.tools.filesystem import FilesystemToolkit
+from em_harness.tools.todo import TODO_TOOLS, TodoToolkit
 from em_harness.tools.markitdown_tool import MARKITDOWN_TOOL_DEFINITION, run_markitdown_tool
-from em_harness.tools.shell import SHELL_TOOL_DEFINITION, run_shell_tool
+from em_harness.tools.shell import FREEHAND_SHELL_TOOL_DEFINITION, SHELL_TOOL_DEFINITION, run_shell_tool
 from em_harness.tools.subagent import SPAWN_SUBAGENT_TOOL_DEFINITION, run_spawn_subagent_tool
+from em_harness.history.session_search import SESSION_SEARCH_TOOL_DEFINITION, SessionSearchIndex
+from em_harness.runtime.curated_memory import MEMORY_MANAGE_TOOL_DEFINITION, CuratedMemoryStore
+from em_harness.runtime.freehand import CONTEXT_MANAGE_TOOL_DEFINITION, TurnMeter, execute_context_manage
+from em_harness.runtime.hermes_rsi import (
+    SKILL_MANAGE_TOOL_DEFINITION,
+    HermesSkillStore,
+    LearningLoopNudger,
+)
 from em_harness.tools.team import TEAM_TOOL_DEFINITIONS, TEAM_TOOL_NAMES, run_team_tool
 from em_harness.versioning.git_store import DulwichConfigStore
 
@@ -74,6 +85,7 @@ _BUILTIN_MODE_MAP: dict[str, ModeBundle] = {
     "agent": AGENT_MODE,
     "documents": DOCUMENTS_MODE,
     "explorer": EXPLORER_MODE,
+    "freehand": FREEHAND_MODE,
     "manager": MANAGER_MODE,
     "customization": CUSTOMIZATION_MODE,
 }
@@ -96,6 +108,8 @@ class AgentTurnResult:
     requested_mode_switch: tuple[str, str] | None = None
     should_open_diff_review: bool = False
     usage: dict[str, int] = field(default_factory=dict)
+    meter_snapshot: dict[str, Any] = field(default_factory=dict)
+    learning_nudge: str = ""
 
 
 class ModeManager:
@@ -125,6 +139,12 @@ class ModeManager:
         self._sandbox_runner: Any | None = None
         self._fs_toolkit: FilesystemToolkit | None = None
         self._doc_toolkit: DocumentToolkit | None = None
+        self._codegraph_toolkit: CodeGraphToolkit | None = None
+        self._todo_toolkit: TodoToolkit | None = None
+        self._hook_manager: Any | None = None
+        self._checkpoint_manager: Any | None = None
+        self._plugin_registry: Any | None = None
+        self._rsi_archive: Any | None = None
         self._oci_store: Any | None = None
         self._rootfs_runner: Any | None = None
         self._workspace_image: str | None = None
@@ -136,6 +156,12 @@ class ModeManager:
         self._team_agent_id: str | None = None
         self._workspace_session_id: str = "default"
         self._mode_lifecycle_lock: asyncio.Lock | None = None
+        self.thermal_guard: Any | None = None
+        self._curated_memory: CuratedMemoryStore | None = None
+        self._hermes_skills: HermesSkillStore | None = None
+        self._session_search: SessionSearchIndex | None = None
+        self._turn_meter: TurnMeter | None = None
+        self._learning_nudger: LearningLoopNudger = LearningLoopNudger()
         self.active_mode: ModeBundle = self.load_mode("base")
 
     def _get_mode_lifecycle_lock(self) -> asyncio.Lock:
@@ -286,6 +312,47 @@ class ModeManager:
                     "required": ["mode_name"],
                 },
             ),
+            ToolDefinition(
+                name="get_rsi_archive",
+                description=(
+                    "Inspect the persistent RRSI evolution archive, recent cycle outcomes, and Pareto frontier."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode_name": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    },
+                },
+            ),
+            ToolDefinition(
+                name="compute_rsi_novelty",
+                description=(
+                    "Compute ModularRSI module novelty scores and annealed edit budget for a target mode "
+                    "to guide unexplored self-improvement trajectories."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode_name": {"type": "string"},
+                    },
+                    "required": ["mode_name"],
+                },
+            ),
+            ToolDefinition(
+                name="stage_prune_dead_assets",
+                description=(
+                    "Stage deletion of unused custom skills and custom tools in a user mode (RRSI structural pruner)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode_name": {"type": "string"},
+                        "min_uses": {"type": "integer", "minimum": 1, "default": 1},
+                    },
+                    "required": ["mode_name"],
+                },
+            ),
         ]
 
     def _all_builtin_tool_definitions(self) -> dict[str, ToolDefinition]:
@@ -299,7 +366,35 @@ class ModeManager:
             defs[td.name] = td
         for td in self._get_doc_toolkit().get_tool_definitions():
             defs[td.name] = td
+        for td in self._get_codegraph_toolkit().get_tool_definitions():
+            defs[td.name] = td
+        for td in self._get_todo_toolkit().get_tool_definitions():
+            defs[td.name] = td
+        defs[MEMORY_MANAGE_TOOL_DEFINITION.name] = MEMORY_MANAGE_TOOL_DEFINITION
+        defs[SKILL_MANAGE_TOOL_DEFINITION.name] = SKILL_MANAGE_TOOL_DEFINITION
+        defs[SESSION_SEARCH_TOOL_DEFINITION.name] = SESSION_SEARCH_TOOL_DEFINITION
+        defs[CONTEXT_MANAGE_TOOL_DEFINITION.name] = CONTEXT_MANAGE_TOOL_DEFINITION
         return defs
+
+    def get_curated_memory(self) -> CuratedMemoryStore:
+        if self._curated_memory is None:
+            self._curated_memory = CuratedMemoryStore(self.harness_home, vault=self.vault)
+        return self._curated_memory
+
+    def get_hermes_skills(self) -> HermesSkillStore:
+        if self._hermes_skills is None:
+            self._hermes_skills = HermesSkillStore(self.harness_home, vault=self.vault)
+        return self._hermes_skills
+
+    def get_session_search(self) -> SessionSearchIndex:
+        if self._session_search is None:
+            self._session_search = SessionSearchIndex(self.harness_home, vault=self.vault)
+        return self._session_search
+
+    def get_turn_meter(self) -> TurnMeter:
+        if self._turn_meter is None:
+            self._turn_meter = TurnMeter()
+        return self._turn_meter
 
     def get_oci_store(self) -> Any:
         if self._oci_store is None:
@@ -648,6 +743,50 @@ class ModeManager:
             self._eval_gate = EvalGate(harness_home=self.harness_home, workspace=self.workspace)
         return self._eval_gate
 
+    def get_rsi_archive(self) -> Any:
+        if self._rsi_archive is None:
+            from em_harness.runtime.rsi import RSIArchive
+
+            self._rsi_archive = RSIArchive(self.harness_home)
+        return self._rsi_archive
+
+    def get_hook_manager(self) -> Any:
+        if self._hook_manager is None:
+            from em_harness.runtime.hooks import HookManager
+
+            self._hook_manager = HookManager(
+                harness_home=self.harness_home,
+                workspace=self.effective_workspace(),
+                vault=self.vault,
+            )
+        else:
+            self._hook_manager.set_workspace(self.effective_workspace())
+        return self._hook_manager
+
+    def get_checkpoint_manager(self) -> Any:
+        if self._checkpoint_manager is None:
+            from em_harness.versioning.checkpoints import WorkspaceCheckpointManager
+
+            self._checkpoint_manager = WorkspaceCheckpointManager(
+                self.effective_workspace(),
+                policy=self.policy,
+            )
+        else:
+            self._checkpoint_manager.set_workspace(self.effective_workspace())
+        return self._checkpoint_manager
+
+    def get_plugin_registry(self) -> Any:
+        if self._plugin_registry is None:
+            from em_harness.runtime.plugins import PluginRegistry
+
+            self._plugin_registry = PluginRegistry(
+                harness_home=self.harness_home,
+                workspace=self.effective_workspace(),
+            )
+        else:
+            self._plugin_registry.set_workspace(self.effective_workspace())
+        return self._plugin_registry
+
     def _active_uses_fs_toolkit(self, bundle: ModeBundle | None = None) -> bool:
         target = bundle or self.active_mode
         if target.metadata.name in ("agent", "documents", "explorer", "manager"):
@@ -706,6 +845,14 @@ class ModeManager:
             self._fs_toolkit.set_workspace(self.workspace)
         if self._doc_toolkit is not None:
             self._doc_toolkit.set_workspace(self.workspace)
+        if self._codegraph_toolkit is not None:
+            self._codegraph_toolkit.set_workspace(self.workspace)
+        if self._hook_manager is not None:
+            self._hook_manager.set_workspace(self.workspace)
+        if self._checkpoint_manager is not None:
+            self._checkpoint_manager.set_workspace(self.workspace)
+        if self._plugin_registry is not None:
+            self._plugin_registry.set_workspace(self.workspace)
 
     def _get_fs_toolkit(self) -> FilesystemToolkit:
         target_ws = self.effective_workspace()
@@ -731,6 +878,32 @@ class ModeManager:
             self._doc_toolkit.set_workspace(target_ws)
         return self._doc_toolkit
 
+    def _get_codegraph_toolkit(self) -> CodeGraphToolkit:
+        target_ws = self.effective_workspace()
+        if self._codegraph_toolkit is None:
+            self._codegraph_toolkit = CodeGraphToolkit(
+                workspace=target_ws,
+                policy=self.policy,
+                vault=self.vault,
+            )
+        elif self._codegraph_toolkit.workspace != target_ws:
+            self._codegraph_toolkit.set_workspace(target_ws)
+        return self._codegraph_toolkit
+
+    def _get_todo_toolkit(self) -> TodoToolkit:
+        if self._todo_toolkit is None:
+            self._todo_toolkit = TodoToolkit()
+        return self._todo_toolkit
+
+    def _active_uses_codegraph_toolkit(self, bundle: ModeBundle | None = None) -> bool:
+        target = bundle or self.active_mode
+        if target.metadata.name in ("agent", "explorer"):
+            return True
+        if not target.metadata.enabled_builtin_tools:
+            return False
+        disabled = set(target.metadata.disabled_tools)
+        return any((t in CODEGRAPH_TOOLS and t not in disabled) for t in target.metadata.enabled_builtin_tools)
+
     def get_document_tool_names(self) -> list[str]:
         """Return all built-in Document, Presentation, Spreadsheet, PDF & OCR tool names."""
         return [td.name for td in self._get_doc_toolkit().get_tool_definitions()]
@@ -739,7 +912,14 @@ class ModeManager:
         """Return True when *tool_name* is enabled by default for *mode_name* (controlled via disabled_tools)."""
         name = mode_name.strip().lower()
         if name == "agent":
-            return tool_name in {"markitdown", "fetch", "shell"} or tool_name in self._get_fs_toolkit().tool_names
+            return (
+                tool_name in {"markitdown", "fetch", "shell"}
+                or tool_name in self._get_fs_toolkit().tool_names
+                or tool_name in CODEGRAPH_TOOLS
+                or tool_name in TODO_TOOLS
+            )
+        if name == "explorer":
+            return tool_name in SAFE_FILESYSTEM_TOOLS or tool_name in CODEGRAPH_TOOLS
         if name == "documents":
             return (
                 tool_name in self._get_doc_toolkit().tool_names
@@ -782,7 +962,7 @@ class ModeManager:
     def list_modes(self) -> list[ModeMetadata]:
         overrides = self._load_builtin_overrides()
         modes: list[ModeMetadata] = []
-        for builtin_name in ("base", "agent", "manager", "documents", "customization"):
+        for builtin_name in ("base", "agent", "freehand", "manager", "documents", "customization"):
             base_meta = _BUILTIN_MODE_MAP[builtin_name].metadata.model_copy(deep=True)
             ov = overrides.get(builtin_name)
             if ov is not None:
@@ -989,7 +1169,23 @@ class ModeManager:
             for td in self._get_fs_toolkit().get_tool_definitions():
                 tool_items.append((td.name, "built-in fs", td.name not in disabled_tools))
                 seen_tools.add(td.name)
+            for td in self._get_codegraph_toolkit().get_tool_definitions():
+                tool_items.append((td.name, "built-in codegraph", td.name not in disabled_tools))
+                seen_tools.add(td.name)
+            for td in self._get_todo_toolkit().get_tool_definitions():
+                tool_items.append((td.name, "built-in todo", td.name not in disabled_tools))
+                seen_tools.add(td.name)
             # Optional built-in document/presentation/spreadsheet/PDF/OCR tools toggleable on agent mode
+            for td in self._get_codegraph_toolkit().get_tool_definitions():
+                if td.name not in seen_tools:
+                    is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
+                    tool_items.append((td.name, "built-in codegraph", is_on))
+                    seen_tools.add(td.name)
+            for td in self._get_todo_toolkit().get_tool_definitions():
+                if td.name not in seen_tools:
+                    is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
+                    tool_items.append((td.name, "built-in todo", is_on))
+                    seen_tools.add(td.name)
             for td in self._get_doc_toolkit().get_tool_definitions():
                 if td.name not in seen_tools:
                     is_on = (td.name in enabled_builtins) and (td.name not in disabled_tools)
@@ -1491,6 +1687,10 @@ class ModeManager:
         if self._doc_toolkit is not None and not self._active_uses_doc_toolkit():
             self._doc_toolkit = None
             unloaded.append("documents_toolkit")
+        if self._codegraph_toolkit is not None and not self._active_uses_codegraph_toolkit():
+            self._codegraph_toolkit.clear_caches()
+            self._codegraph_toolkit = None
+            unloaded.append("codegraph_toolkit")
         if self._rootfs_runner is not None:
             if force_idle_shutdown:
                 if self._rootfs_runner.close(delete_upperdir=False):
@@ -1640,6 +1840,24 @@ class ModeManager:
            by the user query or on demand via the `read_skill` tool.
         """
         sections = [self.active_mode.system_prompt]
+        if self.active_mode.metadata.name != "customization":
+            from em_harness.runtime.project_context import render_project_context_prompt
+
+            proj_ctx = render_project_context_prompt(
+                self.effective_workspace(),
+                policy=self.policy,
+                vault=self.vault,
+            )
+            if proj_ctx:
+                sections.append(proj_ctx)
+            mem_block = self.get_curated_memory().get_frozen_snapshot().render_prompt_block(
+                include_user_profile=True
+            )
+            if mem_block:
+                sections.append(mem_block)
+            hermes_skills_block = self.get_hermes_skills().render_skills_index()
+            if hermes_skills_block:
+                sections.append(hermes_skills_block)
         enabled_specs = self._enabled_skill_specs()
         if enabled_specs:
             query = user_query if user_query is not None else self._latest_user_query()
@@ -1703,11 +1921,30 @@ class ModeManager:
         if active_name == "agent":
             for td in self._get_fs_toolkit().get_tool_definitions():
                 _append_if_enabled(td)
+            for td in self._get_codegraph_toolkit().get_tool_definitions():
+                _append_if_enabled(td)
+            for td in self._get_todo_toolkit().get_tool_definitions():
+                _append_if_enabled(td)
             _append_if_enabled(SHELL_TOOL_DEFINITION)
             _append_if_enabled(FETCH_TOOL_DEFINITION)
             _append_if_enabled(MARKITDOWN_TOOL_DEFINITION)
+            _append_if_enabled(MEMORY_MANAGE_TOOL_DEFINITION)
+            _append_if_enabled(SKILL_MANAGE_TOOL_DEFINITION)
+            _append_if_enabled(SESSION_SEARCH_TOOL_DEFINITION)
+            _append_if_enabled(CONTEXT_MANAGE_TOOL_DEFINITION)
             if self.nesting_depth < self.active_mode.metadata.max_nesting_depth:
                 _append_if_enabled(SPAWN_SUBAGENT_TOOL_DEFINITION)
+            if enabled_builtins:
+                builtin_defs = self._all_builtin_tool_definitions()
+                for tname in sorted(enabled_builtins):
+                    if tname in builtin_defs:
+                        _append_if_enabled(builtin_defs[tname])
+        elif active_name == "freehand":
+            _append_if_enabled(FREEHAND_SHELL_TOOL_DEFINITION)
+            _append_if_enabled(CONTEXT_MANAGE_TOOL_DEFINITION)
+            _append_if_enabled(MEMORY_MANAGE_TOOL_DEFINITION)
+            _append_if_enabled(SKILL_MANAGE_TOOL_DEFINITION)
+            _append_if_enabled(SESSION_SEARCH_TOOL_DEFINITION)
             if enabled_builtins:
                 builtin_defs = self._all_builtin_tool_definitions()
                 for tname in sorted(enabled_builtins):
@@ -1717,6 +1954,8 @@ class ModeManager:
             for td in self._get_fs_toolkit().get_tool_definitions():
                 if td.name in SAFE_FILESYSTEM_TOOLS:
                     _append_if_enabled(td)
+            for td in self._get_codegraph_toolkit().get_tool_definitions():
+                _append_if_enabled(td)
         elif active_name == "manager":
             for td in TEAM_TOOL_DEFINITIONS:
                 _append_if_enabled(td)
@@ -1854,8 +2093,13 @@ class ModeManager:
         if tool_name in self.active_mode.metadata.disabled_tools:
             return False
         active_name = self.active_mode.metadata.name
+        if active_name == "freehand":
+            return (
+                tool_name in {"shell", "context_manage", "memory_manage", "skill_manage", "session_search"}
+                or tool_name in self.active_mode.metadata.enabled_builtin_tools
+            )
         if active_name == "explorer":
-            return tool_name in SAFE_FILESYSTEM_TOOLS
+            return tool_name in SAFE_FILESYSTEM_TOOLS or tool_name in CODEGRAPH_TOOLS
         if active_name == "manager":
             return (
                 tool_name in TEAM_TOOL_NAMES
@@ -1914,9 +2158,29 @@ class ModeManager:
         if self._is_builtin_tool_allowed_in_active_mode(name):
             if name in {"shell", "fetch", "markitdown"}:
                 raise RuntimeError(f"Tool {name!r} requires async execution via execute_tool_call_async().")
+            cg = self._get_codegraph_toolkit()
+            if name in cg.tool_names:
+                return cg.execute(name, args)
+            todo = self._get_todo_toolkit()
+            if name in todo.tool_names:
+                return todo.execute(name, args)
             docs = self._get_doc_toolkit()
             if name in docs.tool_names:
                 return docs.execute(name, args)
+            if name == "memory_manage":
+                return self.get_curated_memory().execute(args)
+            if name == "skill_manage":
+                return self.get_hermes_skills().execute(args)
+            if name == "session_search":
+                if active_name == "customization":
+                    raise PermissionError("session_search is blocked in customization mode (Hard Context Isolation).")
+                return self.get_session_search().search(
+                    query=str(args.get("query") or ""),
+                    session_id=str(args.get("session_id") or ""),
+                    limit=int(args.get("limit") or 5),
+                )
+            if name == "context_manage":
+                return execute_context_manage(self.conversation, args)
             fs = self._get_fs_toolkit()
             if name in fs.tool_names:
                 return fs.execute(name, args)
@@ -1926,7 +2190,7 @@ class ModeManager:
                 f"MCP tool {name!r} requires async execution via execute_tool_call_async()."
             )
 
-        if active_name in ("agent", "documents", "explorer"):
+        if active_name in ("agent", "documents", "explorer", "freehand"):
             raise KeyError(f"Unknown tool {name!r} in active mode {active_name!r}.")
 
         # Customization mode meta-builder tools
@@ -2023,6 +2287,46 @@ class ModeManager:
                     ],
                 }
 
+            if name == "get_rsi_archive":
+                archive = self.get_rsi_archive()
+                tmode = str(args.get("mode_name") or "").strip().lower() or None
+                lim = max(1, min(int(args.get("limit") or 20), 100))
+                cycles = archive.list_cycles(mode_name=tmode, limit=lim)
+                frontier = archive.pareto_frontier(tmode, limit=5) if tmode else []
+                return {
+                    "cycles": [c.to_dict() for c in cycles],
+                    "pareto_frontier": [c.to_dict() for c in frontier],
+                    "summary_markdown": archive.summary_markdown(mode_name=tmode, limit=lim),
+                }
+
+            if name == "compute_rsi_novelty":
+                tmode = str(args.get("mode_name") or "").strip().lower()
+                archive = self.get_rsi_archive()
+                info = archive.compute_module_novelty(tmode)
+                budget = archive.build_annealed_budget(tmode)
+                info["annealed_budget"] = {
+                    "cycle_index": budget.cycle_index,
+                    "max_files": budget.max_files,
+                    "max_changed_lines": budget.max_changed_lines,
+                }
+                return info
+
+            if name == "stage_prune_dead_assets":
+                tmode = self.policy.validate_target_mode_name(str(args.get("mode_name", "")))
+                min_uses = max(1, int(args.get("min_uses") or 1))
+                tool_counts, skill_counts = self.get_cta_distiller().collect_usage_counts()
+                staged = self.staging.stage_prune_dead_assets(
+                    tmode,
+                    tool_usage_counts=tool_counts,
+                    skill_usage_counts=skill_counts,
+                    min_uses=min_uses,
+                )
+                return {
+                    "mode_name": tmode,
+                    "pruned_count": len(staged),
+                    "staged_deletions": [c.relative_path for c in staged],
+                }
+
             raise PermissionError(f"Tool {name!r} is not available in customization mode.")
 
         if active_name == "base":
@@ -2081,6 +2385,7 @@ class ModeManager:
                     vault=self.vault,
                     policy=self.policy,
                     rootfs_runner=self._rootfs_runner,
+                    allow_model_timeout=(active_name == "freehand"),
                 )
             if call.name == "fetch":
                 return await run_fetch_tool(
@@ -2096,6 +2401,12 @@ class ModeManager:
                     policy=self.policy,
                     transport=fetch_transport,
                 )
+            cg = self._get_codegraph_toolkit()
+            if call.name in cg.tool_names:
+                return await asyncio.to_thread(cg.execute, call.name, args)
+            todo = self._get_todo_toolkit()
+            if call.name in todo.tool_names:
+                return todo.execute(call.name, args)
             docs = self._get_doc_toolkit()
             if call.name in docs.tool_names:
                 return await asyncio.to_thread(docs.execute, call.name, args)
@@ -2147,15 +2458,29 @@ class ModeManager:
         on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_message_appended: Callable[[Message], None] | None = None,
         drain_user_messages: Callable[[], list[Message]] | None = None,
+        thermal_guard: Any | None = None,
+        on_thermal_status: Callable[[Any], None] | None = None,
     ) -> AgentTurnResult:
         """Run a full multi-step LLM + tool-calling loop until completion, stop, or HITL pause."""
         result = AgentTurnResult(final_text="")
         loop_policy = self.active_mode.metadata.loop_policy
         obs_policy = self.active_mode.metadata.observation_policy
+        completion_gate = self.active_mode.metadata.completion_gate
         effective_max_rounds = min(max(1, max_rounds), max(1, loop_policy.max_rounds))
         consecutive_tool_errors = 0
+        gate_retries_used = 0
+        hook_mgr = self.get_hook_manager()
+        plugin_hooks = self.get_plugin_registry().enabled_hooks()
+        if plugin_hooks:
+            hook_mgr.clear_registered_hooks()
+            for ph in plugin_hooks:
+                hook_mgr.register_hook(ph)
+
+        active_thermal_guard = thermal_guard if thermal_guard is not None else self.thermal_guard
 
         for round_idx in range(effective_max_rounds):
+            if active_thermal_guard is not None:
+                await active_thermal_guard.wait_if_overheated(on_status=on_thermal_status)
             if on_round_start:
                 on_round_start(round_idx)
 
@@ -2234,6 +2559,15 @@ class ModeManager:
                 if isinstance(computed_stats, dict):
                     round_stats = dict(computed_stats)
 
+            ctx_policy = self.active_mode.metadata.context_policy
+            if ctx_policy.enable_turn_meter or self.active_mode.metadata.name == "freehand":
+                meter_snap = self.get_turn_meter().record_round(
+                    conversation=self.conversation,
+                    usage=response.usage,
+                )
+                round_stats["freehand_meter"] = meter_snap
+                result.meter_snapshot = meter_snap
+
             if on_round_complete:
                 on_round_complete(round_idx, clean_thinking, clean_content)
 
@@ -2263,10 +2597,142 @@ class ModeManager:
                             if on_message_appended:
                                 on_message_appended(q_msg)
                         continue
+
+                # ModularRSI Module 5 (CompletionGate) + Claude Code Stop Hook
+                if gate_retries_used < completion_gate.max_gate_retries:
+                    gate_block_reason = ""
+                    if completion_gate.block_empty_final_answer and not clean_content.strip():
+                        gate_block_reason = "Completion gate: final answer was empty; provide a concise final response."
+                    elif (
+                        completion_gate.require_verification_command
+                        and completion_gate.verification_command.strip()
+                        and self.active_mode.metadata.name != "customization"
+                    ):
+                        import subprocess as _sp
+
+                        vcmd = completion_gate.verification_command.strip()
+                        vproc = await asyncio.to_thread(
+                            _sp.run,
+                            vcmd,
+                            shell=True,
+                            cwd=str(self.effective_workspace()),
+                            capture_output=True,
+                            text=True,
+                            timeout=60.0,
+                            check=False,
+                        )
+                        if vproc.returncode != 0:
+                            err_snip = sanitize_terminal_text(
+                                self.vault.redact((vproc.stderr or vproc.stdout).strip()[:400])
+                            )
+                            gate_block_reason = (
+                                f"Completion gate verification command `{vcmd}` failed (exit {vproc.returncode}): "
+                                f"{err_snip}. Fix the issue and verify before finishing."
+                            )
+
+                    if not gate_block_reason:
+                        stop_decision = await hook_mgr.run_event(
+                            "Stop",
+                            {
+                                "mode": self.active_mode.metadata.name,
+                                "workspace": str(self.effective_workspace()),
+                                "final_text": clean_content[:1000],
+                            },
+                        )
+                        if stop_decision.blocked:
+                            gate_block_reason = stop_decision.reason or "Blocked by Stop hook."
+
+                    if gate_block_reason:
+                        gate_retries_used += 1
+                        gate_msg = Message(
+                            role="user",
+                            content=f"[Harness Gate] {gate_block_reason}",
+                            id=new_message_id(),
+                        )
+                        self.conversation.append(gate_msg)
+                        if on_message_appended:
+                            on_message_appended(gate_msg)
+                        continue
                 break
 
             pause_for_hitl = False
+
+            # Fast path: if 2+ tool calls in this round are ALL safe read-only calls requiring
+            # zero interactive approval and not meta/team/subagent calls, run them concurrently
+            # via asyncio.gather while preserving exact response ordering (Claude Code / OpenCode style).
+            _parallel_outcomes: dict[int, dict[str, Any]] = {}
+            if len(response.tool_calls) >= 2:
+                _batch_policy: ApprovalPolicy = (
+                    approval_policy() if callable(approval_policy) else approval_policy
+                )
+                _can_parallel = True
+                for _c in response.tool_calls:
+                    _msrv = self.mcp_manager.get_tool_server(_c.name)
+                    _needs, _sinfo = requires_user_approval(
+                        _batch_policy, _c.name, _c.arguments or {}, mcp_server=_msrv
+                    )
+                    if (
+                        _needs
+                        or not _sinfo.is_safe
+                        or _c.name in TEAM_TOOL_NAMES
+                        or _c.name in {"spawn_subagent", "request_mode_switch", "open_diff_review", "shell", "context_manage", "memory_manage", "skill_manage"}
+                    ):
+                        _can_parallel = False
+                        break
+                if _can_parallel and not hook_mgr.load_hooks("PreToolUse") and not hook_mgr.load_hooks("PostToolUse"):
+                    if active_thermal_guard is not None:
+                        await active_thermal_guard.wait_if_overheated(on_status=on_thermal_status)
+                    for _c in response.tool_calls:
+                        if on_tool_start:
+                            on_tool_start(_c)
+
+                    async def _run_one_parallel(_c: ToolCall) -> dict[str, Any]:
+                        try:
+                            return await self.execute_tool_call_async(
+                                _c,
+                                tool_timeout_seconds=tool_timeout_seconds,
+                                tool_max_memory_mb=tool_max_memory_mb,
+                                shell_timeout_seconds=shell_timeout_seconds,
+                                fetch_transport=fetch_transport,
+                            )
+                        except Exception as exc:
+                            return {"error": sanitize_terminal_text(self.vault.redact(str(exc)))}
+
+                    _gathered = await asyncio.gather(*(_run_one_parallel(_c) for _c in response.tool_calls))
+                    for _idx, _out in enumerate(_gathered):
+                        _parallel_outcomes[_idx] = _out
+
+            for _tc in response.tool_calls:
+                self._learning_nudger.observe_tool_call(_tc.name)
+
             for call_idx, call in enumerate(response.tool_calls):
+                if call_idx in _parallel_outcomes:
+                    outcome = _parallel_outcomes[call_idx]
+                    result.tool_events.append({"tool": call.name, "outcome": outcome})
+                    if on_tool_event:
+                        on_tool_event(call.name, outcome)
+                    serialized_outcome = json.dumps(outcome, ensure_ascii=False)
+                    if len(serialized_outcome) > obs_policy.max_tool_output_chars:
+                        serialized_outcome = (
+                            serialized_outcome[: obs_policy.max_tool_output_chars]
+                            + "... [truncated by observation_policy]"
+                        )
+                    if isinstance(outcome, dict) and outcome.get("error"):
+                        consecutive_tool_errors += 1
+                    else:
+                        consecutive_tool_errors = 0
+                    tool_msg = Message(
+                        role="tool",
+                        content=serialized_outcome,
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        id=new_message_id(),
+                    )
+                    self.conversation.append(tool_msg)
+                    if on_message_appended:
+                        on_message_appended(tool_msg)
+                    continue
+
                 # Re-evaluate approval policy dynamically before EVERY tool call so
                 # mid-session policy changes take immediate effect within an active turn.
                 active_policy: ApprovalPolicy = (
@@ -2279,6 +2745,41 @@ class ModeManager:
                     call.arguments or {},
                     mcp_server=mcp_srv,
                 )
+
+                if active_thermal_guard is not None:
+                    await active_thermal_guard.wait_if_overheated(on_status=on_thermal_status)
+
+                # Deterministic PreToolUse lifecycle hook (Claude Code / OpenCode style)
+                pre_decision = await hook_mgr.run_event(
+                    "PreToolUse",
+                    {
+                        "tool_name": call.name,
+                        "arguments": call.arguments or {},
+                        "mode": self.active_mode.metadata.name,
+                        "workspace": str(self.effective_workspace()),
+                    },
+                    match_target=call.name,
+                )
+                if pre_decision.blocked:
+                    outcome = {
+                        "status": "blocked_by_hook",
+                        "error": f"PreToolUse hook blocked '{call.name}': {pre_decision.reason}",
+                    }
+                    result.tool_events.append({"tool": call.name, "outcome": outcome})
+                    if on_tool_event:
+                        on_tool_event(call.name, outcome)
+                    tool_msg = Message(
+                        role="tool",
+                        content=json.dumps(outcome, ensure_ascii=False),
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        id=new_message_id(),
+                    )
+                    self.conversation.append(tool_msg)
+                    if on_message_appended:
+                        on_message_appended(tool_msg)
+                    consecutive_tool_errors += 1
+                    continue
 
                 if needs_approval:
                     approved = False
@@ -2330,6 +2831,35 @@ class ModeManager:
 
                 if on_tool_start:
                     on_tool_start(call)
+
+                # Automatic pre-mutation workspace file snapshot checkpoint for `/undo`
+                _mut_args = call.arguments or {}
+                if call.name in {"write_file", "append_file", "edit_file", "move_file"} and not bool(
+                    _mut_args.get("dryRun", False)
+                ):
+                    _snap_targets = [
+                        str(_mut_args[k])
+                        for k in ("path", "source", "destination")
+                        if isinstance(_mut_args.get(k), str) and _mut_args.get(k)
+                    ]
+                    if _snap_targets:
+                        self.get_checkpoint_manager().create_checkpoint(
+                            _snap_targets, label=f"before {call.name}"
+                        )
+                elif call.name == "apply_patch" and not bool(_mut_args.get("dry_run", False)):
+                    _patch_str = str(_mut_args.get("patch") or "")
+                    _patch_paths: list[str] = []
+                    for _pl in _patch_str.splitlines():
+                        if _pl.startswith(("+++ ", "--- ")):
+                            _rawp = _pl[4:].split("\t", 1)[0].strip()
+                            if _rawp != "/dev/null":
+                                _cleanp = _rawp[2:] if _rawp.startswith(("a/", "b/")) else _rawp
+                                if _cleanp and _cleanp not in _patch_paths:
+                                    _patch_paths.append(_cleanp)
+                    if _patch_paths:
+                        self.get_checkpoint_manager().create_checkpoint(
+                            _patch_paths, label="before apply_patch"
+                        )
 
                 try:
                     if call.name in TEAM_TOOL_NAMES and self._is_builtin_tool_allowed_in_active_mode(call.name):
@@ -2396,6 +2926,20 @@ class ModeManager:
                     result.should_open_diff_review = True
                     pause_for_hitl = True
 
+                post_decision = await hook_mgr.run_event(
+                    "PostToolUse",
+                    {
+                        "tool_name": call.name,
+                        "arguments": call.arguments or {},
+                        "outcome": outcome,
+                        "mode": self.active_mode.metadata.name,
+                        "workspace": str(self.effective_workspace()),
+                    },
+                    match_target=call.name,
+                )
+                if post_decision.additional_context and isinstance(outcome, dict):
+                    outcome["hook_context"] = "\n".join(post_decision.additional_context)
+
                 result.tool_events.append({"tool": call.name, "outcome": outcome})
                 if on_tool_event:
                     on_tool_event(call.name, outcome)
@@ -2445,6 +2989,14 @@ class ModeManager:
             and any(ev["tool"] in ("stage_mode_file", "stage_delete_mode_file") for ev in result.tool_events)
         ):
             result.should_open_diff_review = True
+
+        if (
+            self.active_mode.metadata.name != "customization"
+            and self.active_mode.metadata.context_policy.enable_learning_loop_nudges
+        ):
+            nudge = self._learning_nudger.finish_turn()
+            if nudge:
+                result.learning_nudge = nudge
 
         # Automatically release idle/unneeded subsystems at the end of every agent turn
         self.unload_idle_resources(force_idle_shutdown=False)

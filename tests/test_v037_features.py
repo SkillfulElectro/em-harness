@@ -25,9 +25,9 @@ from em_harness.tui.widgets import split_markdown_code_segments
 
 
 def test_version_is_0_3_7() -> None:
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
-    assert 'version = "0.3.7"' in pyproject.read_text(encoding="utf-8")
+    assert 'version = "0.4.4"' in pyproject.read_text(encoding="utf-8")
 
 
 def test_list_directory_suggestions_handles_edge_inputs_without_crashing(tmp_path: Path) -> None:

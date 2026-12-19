@@ -49,8 +49,8 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 def test_release_version_bumped_to_v022() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    assert __version__ == "0.3.7"
-    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert __version__ == "0.4.4"
+    assert 'version = "0.4.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
     assert "### v0.2.2 Highlights" in readme
     assert "v0.2.2" in readme

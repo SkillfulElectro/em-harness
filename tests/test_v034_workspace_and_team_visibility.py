@@ -73,9 +73,9 @@ class _TrackedWorkerProvider(LLMProvider):
 
 
 def test_v034_version_matches_pyproject() -> None:
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     repo_root = Path(__file__).resolve().parent.parent
-    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.4.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio

@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 
 def test_release_version_is_0_1_4() -> None:
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
         encoding="utf-8"
     )
-    assert 'version = "0.3.7"' in pyproject_text
+    assert 'version = "0.4.4"' in pyproject_text
 
 
 def test_stream_setting_default_and_cli_flags() -> None:
@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         assert app.settings.llm.stream_enabled is True
-        assert "v0.3.7" in app._format_status_bar()
+        assert "v0.4.4" in app._format_status_bar()
         assert "STREAM: on" in app._format_status_bar()
 
         await pilot.press("f7")

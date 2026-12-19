@@ -215,11 +215,11 @@ class _ToolInspectorLLM(LLMProvider):
 def test_release_version_is_0_1_7() -> None:
     from em_harness.mcp.client import parse_mcp_cli_args
 
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
         encoding="utf-8"
     )
-    assert 'version = "0.3.7"' in pyproject_text
+    assert 'version = "0.4.4"' in pyproject_text
     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
         encoding="utf-8"
     )

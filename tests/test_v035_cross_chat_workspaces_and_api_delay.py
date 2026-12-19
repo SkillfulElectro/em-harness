@@ -37,7 +37,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 
 def test_v035_version_and_default_api_delay_settings() -> None:
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     settings = HarnessSettings()
     assert settings.api_delay_min_seconds == 2.0
     assert settings.api_delay_max_seconds == 5.0

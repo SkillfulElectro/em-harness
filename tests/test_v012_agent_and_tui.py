@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
 
 
 def test_version_is_0_1_2(tmp_path: Path) -> None:
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.3.7"' in pyproject_text
+    assert 'version = "0.4.4"' in pyproject_text
 
     # CLI approval subcommand round-trip
     harness_home = tmp_path / ".em-harness"
@@ -108,7 +108,7 @@ def test_builtin_filesystem_tools_cover_full_mcp_spec_and_security(tmp_path: Pat
     vault.set_secret("API_TOKEN", "top-secret-xyz")
     fs = FilesystemToolkit(workspace=workspace, vault=vault)
 
-    assert fs.tool_names == EXPECTED_MCP_FS_TOOLS
+    assert EXPECTED_MCP_FS_TOOLS.issubset(fs.tool_names)
 
     # list_allowed_directories
     allowed = fs.execute("list_allowed_directories", {})

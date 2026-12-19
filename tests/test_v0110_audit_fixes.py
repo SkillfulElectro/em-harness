@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 
 def test_v0110_version_metadata() -> None:
-    assert __version__ == "0.3.7"
+    assert __version__ == "0.4.4"
     repo_root = Path(__file__).resolve().parent.parent
-    assert 'version = "0.3.7"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.4.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
 
 
