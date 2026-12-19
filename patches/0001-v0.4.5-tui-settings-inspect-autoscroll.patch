@@ -1,0 +1,1424 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 6cb998a..07b813f 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.4.4"
++version = "0.4.5"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index 6e54a1f..25d5b08 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.4.4"
++__version__ = "0.4.5"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index c6dfde4..d13d343 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -2491,6 +2491,7 @@ class EMHarnessApp(App[None]):
+                 arguments=arguments,
+                 outcome=outcome,
+                 status=status,
++                vault=self.vault,
+             )
+         )
+ 
+diff --git a/src/em_harness/tui/approval_format.py b/src/em_harness/tui/approval_format.py
+index 0e329e0..91fb0a6 100644
+--- a/src/em_harness/tui/approval_format.py
++++ b/src/em_harness/tui/approval_format.py
+@@ -135,18 +135,44 @@ def _format_scalar(value: Any, vault: SecretVault | None) -> str:
+     return _inline_code(_clean(value, vault))
+ 
+ 
++def _try_parse_json_string(value: str) -> Any | None:
++    """Parse a JSON object/array string for nested human-readable rendering."""
++    stripped = value.strip()
++    if len(stripped) < 2 or len(stripped) > 200_000:
++        return None
++    if not (
++        (stripped.startswith("{") and stripped.endswith("}"))
++        or (stripped.startswith("[") and stripped.endswith("]"))
++    ):
++        return None
++    try:
++        parsed = json.loads(stripped)
++    except Exception:
++        return None
++    if isinstance(parsed, (dict, list)):
++        return parsed
++    return None
++
++
+ def _format_generic_value(
+     key: str,
+     value: Any,
+     vault: SecretVault | None,
+     *,
+     indent: int = 0,
++    parse_json_strings: bool = False,
+ ) -> list[str]:
+     prefix = "  " * indent
+     label = _format_human_label(key)
+     if value is None or isinstance(value, (bool, int, float)):
+         return [f"{prefix}- **{label}**: {_format_scalar(value, vault)}"]
+     if isinstance(value, str):
++        if parse_json_strings:
++            parsed = _try_parse_json_string(value)
++            if parsed is not None:
++                return _format_generic_value(
++                    key, parsed, vault, indent=indent, parse_json_strings=True
++                )
+         cleaned = _clean(value, vault)
+         if "\n" not in cleaned and len(cleaned) <= 100:
+             return [f"{prefix}- **{label}**: {_inline_code(cleaned)}"]
+@@ -161,11 +187,21 @@ def _format_generic_value(
+             return [f"{prefix}- **{label}**: _(empty list)_"]
+         lines = [f"{prefix}- **{label}** ({len(value)} item(s)):"]
+         for idx, item in enumerate(value, start=1):
++            if parse_json_strings and isinstance(item, str):
++                parsed_item = _try_parse_json_string(item)
++                if parsed_item is not None:
++                    item = parsed_item
+             if isinstance(item, dict):
+                 lines.append(f"{prefix}  - **Item {idx}**:")
+                 for sub_k, sub_v in item.items():
+                     lines.extend(
+-                        _format_generic_value(str(sub_k), sub_v, vault, indent=indent + 2)
++                        _format_generic_value(
++                            str(sub_k),
++                            sub_v,
++                            vault,
++                            indent=indent + 2,
++                            parse_json_strings=parse_json_strings,
++                        )
+                     )
+             elif isinstance(item, str) and "\n" in item:
+                 preview, omitted = _truncate_preview(_clean(item, vault))
+@@ -181,7 +217,15 @@ def _format_generic_value(
+             return [f"{prefix}- **{label}**: _(empty)_"]
+         lines = [f"{prefix}- **{label}**:"]
+         for sub_k, sub_v in value.items():
+-            lines.extend(_format_generic_value(str(sub_k), sub_v, vault, indent=indent + 1))
++            lines.extend(
++                _format_generic_value(
++                    str(sub_k),
++                    sub_v,
++                    vault,
++                    indent=indent + 1,
++                    parse_json_strings=parse_json_strings,
++                )
++            )
+         return lines
+     return [f"{prefix}- **{label}**: {_inline_code(_clean(value, vault))}"]
+ 
+@@ -398,3 +442,246 @@ def format_tool_approval_markdown(
+     for k, v in args.items():
+         lines.extend(_format_generic_value(str(k), v, vault))
+     return "\n".join(lines)
++
++
++def format_raw_json_value(
++    payload: Any,
++    *,
++    vault: SecretVault | None = None,
++) -> str:
++    """Format any payload as sanitized, secret-redacted pretty JSON (or text)."""
++    if isinstance(payload, str):
++        return _clean(payload, vault)
++    try:
++        pretty = json.dumps(payload, indent=2, ensure_ascii=False, default=str)
++    except Exception:
++        pretty = str(payload)
++    return _clean(pretty, vault)
++
++
++def format_tool_inspection_arguments_markdown(
++    tool_name: str,
++    arguments: Any,
++    *,
++    vault: SecretVault | None = None,
++) -> str:
++    """Render tool call arguments into structured, human-readable Markdown."""
++    if arguments is None:
++        return "_(No arguments)_"
++    if isinstance(arguments, str):
++        parsed = _try_parse_json_string(arguments)
++        if parsed is not None:
++            arguments = parsed
++        else:
++            cleaned = _clean(arguments, vault)
++            if not cleaned.strip():
++                return "_(No arguments)_"
++            preview, omitted = _truncate_preview(cleaned)
++            out = _fence_code(preview, "")
++            if omitted:
++                out += f"\n_… truncated {omitted:,} additional characters_"
++            return out
++    if isinstance(arguments, dict):
++        if not arguments:
++            return "_(No arguments)_"
++        raw_calls = arguments.get("tool_calls")
++        if isinstance(raw_calls, list) and len(arguments) == 1:
++            if not raw_calls:
++                return "_(No tool calls recorded)_"
++            sections: list[str] = []
++            for idx, entry in enumerate(raw_calls, start=1):
++                if isinstance(entry, dict):
++                    sub_name = str(entry.get("name") or tool_name)
++                    sub_args = entry.get("arguments")
++                    if not isinstance(sub_args, dict):
++                        sub_args = {}
++                    sections.append(f"## Call {idx}: {_inline_code(_clean(sub_name, vault))}")
++                    sections.append(
++                        format_tool_approval_markdown(sub_name, sub_args, vault=vault)
++                    )
++                else:
++                    sections.append(f"- **Call {idx}**: {_format_scalar(entry, vault)}")
++            return "\n\n".join(sections)
++        return format_tool_approval_markdown(tool_name, arguments, vault=vault)
++    return "\n".join(
++        _format_generic_value("arguments", arguments, vault, parse_json_strings=True)
++    )
++
++
++def format_tool_inspection_outcome_markdown(
++    tool_name: str,
++    outcome: Any,
++    *,
++    arguments: dict[str, Any] | None = None,
++    vault: SecretVault | None = None,
++) -> str:
++    """Render a tool execution result into clean, human-readable Markdown."""
++    if outcome is None:
++        return "_(Tool is still running or awaiting completion)_"
++
++    if isinstance(outcome, str):
++        parsed = _try_parse_json_string(outcome)
++        if parsed is not None:
++            outcome = parsed
++        else:
++            cleaned = _clean(outcome, vault)
++            if not cleaned.strip():
++                return "_(Empty output)_"
++            if "\n" not in cleaned and len(cleaned) <= 140:
++                return cleaned
++            preview, omitted = _truncate_preview(cleaned)
++            lines = [_fence_code(preview, "")]
++            if omitted:
++                lines.append(f"_… truncated {omitted:,} additional characters_")
++            return "\n".join(lines)
++
++    if isinstance(outcome, list):
++        if not outcome:
++            return "_(Empty result list)_"
++        return "\n".join(
++            _format_generic_value("results", outcome, vault, parse_json_strings=True)
++        )
++
++    if not isinstance(outcome, dict):
++        return _format_scalar(outcome, vault)
++
++    if not outcome:
++        return "_(Empty result)_"
++
++    lines: list[str] = []
++    consumed: set[str] = set()
++
++    # Infer code language when inspecting file-oriented outputs
++    hint_path = ""
++    for pkey in ("path", "file_path", "destination", "source"):
++        val = outcome.get(pkey)
++        if isinstance(val, str) and val.strip():
++            hint_path = val.strip()
++            break
++    if not hint_path and isinstance(arguments, dict):
++        for pkey in ("path", "file_path", "destination", "source"):
++            val = arguments.get(pkey)
++            if isinstance(val, str) and val.strip():
++                hint_path = val.strip()
++                break
++    inferred_lang = _language_for_path(hint_path) if hint_path else ""
++
++    # 1. Compact status & metadata summary header
++    meta_lines: list[str] = []
++    for bool_key in ("ok", "success"):
++        if bool_key in outcome and isinstance(outcome[bool_key], bool):
++            consumed.add(bool_key)
++            badge = "**✓ Succeeded**" if outcome[bool_key] else "**✗ Failed**"
++            meta_lines.append(f"- **Outcome**: {badge}")
++            break
++    for status_key in ("status", "exit_code", "returncode", "path", "file_path", "cwd", "url"):
++        if status_key in outcome and outcome[status_key] is not None:
++            val = outcome[status_key]
++            if isinstance(val, (str, int, float, bool)):
++                consumed.add(status_key)
++                meta_lines.append(
++                    f"- **{_format_human_label(status_key)}**: {_format_scalar(val, vault)}"
++                )
++    for metric_key in (
++        "duration_ms",
++        "elapsed_seconds",
++        "count",
++        "total",
++        "lines",
++        "bytes",
++        "truncated",
++    ):
++        if metric_key in outcome and outcome[metric_key] is not None:
++            val = outcome[metric_key]
++            if isinstance(val, (str, int, float, bool)):
++                consumed.add(metric_key)
++                meta_lines.append(
++                    f"- **{_format_human_label(metric_key)}**: {_format_scalar(val, vault)}"
++                )
++
++    if meta_lines:
++        lines.append("### Summary")
++        lines.extend(meta_lines)
++
++    # 2. Prominent error / traceback section
++    for err_key in ("error", "traceback"):
++        if err_key in outcome and outcome[err_key]:
++            consumed.add(err_key)
++            err_val = outcome[err_key]
++            lines.append("")
++            lines.append(f"### {_format_human_label(err_key)}")
++            if isinstance(err_val, str):
++                cleaned_err = _clean(err_val, vault)
++                if "\n" in cleaned_err or len(cleaned_err) > 120:
++                    preview, omitted = _truncate_preview(cleaned_err)
++                    lines.append(_fence_code(preview, ""))
++                    if omitted:
++                        lines.append(f"_… truncated {omitted:,} additional characters_")
++                else:
++                    lines.append(f"> {cleaned_err}")
++            else:
++                lines.extend(
++                    _format_generic_value(err_key, err_val, vault, parse_json_strings=True)
++                )
++
++    # 3. Diff / stdout / stderr / primary body fields
++    primary_specs: list[tuple[str, str, str]] = [
++        ("diff", "Diff", "diff"),
++        ("unified_diff", "Diff", "diff"),
++        ("stdout", "Standard Output", ""),
++        ("stderr", "Standard Error", ""),
++        ("content", "Content", inferred_lang),
++        ("markdown", "Markdown", "markdown"),
++        ("output", "Output", inferred_lang if tool_name.startswith("read_") else ""),
++        ("result", "Result", ""),
++        ("text", "Text", ""),
++        ("body", "Body", ""),
++        ("summary", "Summary Details", ""),
++    ]
++    for field_key, heading, lang in primary_specs:
++        if field_key not in outcome or field_key in consumed:
++            continue
++        val = outcome[field_key]
++        consumed.add(field_key)
++        if val is None or (isinstance(val, str) and not val.strip()):
++            continue
++        lines.append("")
++        lines.append(f"### {heading}")
++        if isinstance(val, str):
++            parsed = _try_parse_json_string(val)
++            if parsed is not None:
++                lines.extend(
++                    _format_generic_value(
++                        field_key, parsed, vault, parse_json_strings=True
++                    )
++                )
++            else:
++                cleaned = _clean(val, vault)
++                if "\n" not in cleaned and len(cleaned) <= 120 and not lang:
++                    lines.append(cleaned)
++                else:
++                    preview, omitted = _truncate_preview(cleaned)
++                    lines.append(_fence_code(preview, lang))
++                    if omitted:
++                        lines.append(f"_… truncated {omitted:,} additional characters_")
++        elif isinstance(val, (dict, list)):
++            lines.extend(
++                _format_generic_value(field_key, val, vault, parse_json_strings=True)
++            )
++        else:
++            lines.append(_format_scalar(val, vault))
++
++    # 4. Any remaining structured fields
++    remaining = [(k, v) for k, v in outcome.items() if k not in consumed]
++    if remaining:
++        if lines:
++            lines.append("")
++            lines.append("### Details")
++        else:
++            lines.append("### Result")
++        for k, v in remaining:
++            lines.extend(
++                _format_generic_value(str(k), v, vault, parse_json_strings=True)
++            )
++
++    return "\n".join(lines) if lines else "_(Empty result)_"
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index 45eb38c..1f9a333 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -37,8 +37,11 @@ from em_harness.llm.models_api import (
+ )
+ from em_harness.tui.approval_format import (
+     format_raw_json_preview,
++    format_raw_json_value,
+     format_tool_approval_markdown,
+     format_tool_approval_summary,
++    format_tool_inspection_arguments_markdown,
++    format_tool_inspection_outcome_markdown,
+ )
+ from em_harness.tui.widgets import (
+     ClipboardInput,
+@@ -560,12 +563,33 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+     }
+     .workspace-input-row {
+         height: auto;
++        min-height: 3;
++        width: 100%;
+         align-vertical: middle;
+     }
+     .workspace-input-row Input {
+         width: 1fr;
+         margin-right: 1;
+     }
++    .multi-input-row {
++        height: auto;
++        min-height: 3;
++        width: 100%;
++        align-vertical: middle;
++    }
++    .multi-input-row Input {
++        width: 1fr;
++        min-width: 10;
++        margin-right: 1;
++    }
++    .multi-input-row Input:last-of-type {
++        margin-right: 0;
++    }
++    #settings-scroll Checkbox {
++        width: 100%;
++        height: auto;
++        margin-top: 1;
++    }
+     #settings-error {
+         color: #fca5a5;
+         height: auto;
+@@ -786,23 +810,51 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
+                     self._initial_quick_workspace = ws_current
+                 yield Select(ws_options, **ws_select_kwargs)
+                 yield Static("Sandbox Timeout (seconds) / Max Memory (MiB)", classes="field-label")
+-                with Horizontal():
+-                    yield Input(value=str(self._settings.tool_timeout_seconds), id="set-tool-timeout")
+-                    yield Input(value=str(self._settings.tool_max_memory_mb), id="set-tool-mem")
++                with Horizontal(classes="multi-input-row"):
++                    yield Input(
++                        value=str(self._settings.tool_timeout_seconds),
++                        placeholder="Timeout (s)",
++                        id="set-tool-timeout",
++                    )
++                    yield Input(
++                        value=str(self._settings.tool_max_memory_mb),
++                        placeholder="Max Memory (MiB)",
++                        id="set-tool-mem",
++                    )
+                 yield Static("API Message Break Min / Max (seconds between sending each message)", classes="field-label")
+-                with Horizontal():
+-                    yield Input(value=str(self._settings.api_delay_min_seconds), id="set-api-delay-min")
+-                    yield Input(value=str(self._settings.api_delay_max_seconds), id="set-api-delay-max")
++                with Horizontal(classes="multi-input-row"):
++                    yield Input(
++                        value=str(self._settings.api_delay_min_seconds),
++                        placeholder="Min (s)",
++                        id="set-api-delay-min",
++                    )
++                    yield Input(
++                        value=str(self._settings.api_delay_max_seconds),
++                        placeholder="Max (s)",
++                        id="set-api-delay-max",
++                    )
+                 yield Checkbox(
+                     "Enable Thermal Guard (pause on CPU/GPU threshold until cooled; deactivates random API break)",
+                     value=self._settings.thermal_guard_enabled,
+                     id="set-thermal-guard-enabled",
+                 )
+                 yield Static("Thermal Guard Pause Temp / Resume Temp (°C) / Poll Interval (s)", classes="field-label")
+-                with Horizontal():
+-                    yield Input(value=str(self._settings.thermal_pause_temp_c), id="set-thermal-pause-temp")
+-                    yield Input(value=str(self._settings.thermal_resume_temp_c), id="set-thermal-resume-temp")
+-                    yield Input(value=str(self._settings.thermal_poll_interval_seconds), id="set-thermal-poll-interval")
++                with Horizontal(classes="multi-input-row"):
++                    yield Input(
++                        value=str(self._settings.thermal_pause_temp_c),
++                        placeholder="Pause °C",
++                        id="set-thermal-pause-temp",
++                    )
++                    yield Input(
++                        value=str(self._settings.thermal_resume_temp_c),
++                        placeholder="Resume °C",
++                        id="set-thermal-resume-temp",
++                    )
++                    yield Input(
++                        value=str(self._settings.thermal_poll_interval_seconds),
++                        placeholder="Poll (s)",
++                        id="set-thermal-poll-interval",
++                    )
+                 yield Static("Max TUI Scrollback Lines (lower = less RAM)", classes="field-label")
+                 yield Input(value=str(self._settings.max_scrollback_lines), id="set-scrollback")
+                 yield Static("TUI Text Direction (Persian / Arabic / Mixed RTL-LTR)", classes="field-label")
+@@ -4745,8 +4797,24 @@ class VirtualWorkspaceModifyModal(ModalScreen[dict[str, Any] | None]):
+                 self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
+ 
+ 
++class _InspectRenderView(Static):
++    """Readable Markdown/text panel exposing `.text` for clipboard & tests."""
++
++    def __init__(self, renderable: Any, *, plain_text: str, **kwargs: Any) -> None:
++        super().__init__(renderable, **kwargs)
++        self._plain_text = plain_text
++
++    @property
++    def text(self) -> str:
++        return self._plain_text
++
++    def set_rendered(self, renderable: Any, *, plain_text: str) -> None:
++        self._plain_text = plain_text
++        self.update(renderable)
++
++
+ class ToolInspectionModal(ModalScreen[None]):
+-    """Interactive inspector modal for launched tool calls (arguments, status, and full result)."""
++    """Interactive inspector modal for launched tool calls with parsed human-readable view."""
+ 
+     BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
+     DEFAULT_CSS = """
+@@ -4755,8 +4823,8 @@ class ToolInspectionModal(ModalScreen[None]):
+         background: rgba(8, 13, 25, 0.88);
+     }
+     #ti-dialog {
+-        width: 96;
+-        max-width: 95%;
++        width: 98;
++        max-width: 96%;
+         height: 88%;
+         min-height: 16;
+         background: #0f172a;
+@@ -4767,31 +4835,41 @@ class ToolInspectionModal(ModalScreen[None]):
+         color: #f8fafc;
+         text-style: bold;
+     }
++    #ti-summary {
++        color: #e2e8f0;
++        margin-top: 0;
++    }
+     #ti-subtitle {
+         color: #7dd3fc;
+         margin-bottom: 1;
+     }
+     .ti-label {
+-        color: #cbd5e1;
++        color: #93c5fd;
+         text-style: bold;
+         margin-bottom: 0;
+     }
+-    #ti-args-view {
+-        height: 8;
++    #ti-args-scroll {
++        height: 10;
+         min-height: 4;
++        max-height: 38%;
+         border: round #2b3b55;
+-        background: #080d18;
+-        color: #e2e8f0;
++        background: #0b1120;
++        padding: 0 1;
+         margin-bottom: 1;
+     }
+-    #ti-output-view {
++    #ti-output-scroll {
+         height: 1fr;
+-        min-height: 8;
++        min-height: 6;
+         border: round #2b3b55;
+-        background: #080d18;
+-        color: #e2e8f0;
++        background: #0b1120;
++        padding: 0 1;
+         margin-bottom: 1;
+     }
++    #ti-args-view, #ti-output-view {
++        height: auto;
++        width: 100%;
++        color: #e2e8f0;
++    }
+     #ti-actions {
+         height: auto;
+         min-height: 3;
+@@ -4810,35 +4888,70 @@ class ToolInspectionModal(ModalScreen[None]):
+         arguments: dict[str, Any] | None = None,
+         outcome: dict[str, Any] | None = None,
+         status: str = "completed",
++        vault: SecretVault | None = None,
+     ) -> None:
+         super().__init__()
+         self._tool_name = sanitize_terminal_text(tool_name)
+-        self._arguments_text = self._format_payload(arguments if arguments is not None else {})
+-        self._outcome_text = (
+-            self._format_payload(outcome)
++        args_dict = arguments if isinstance(arguments, dict) else {}
++        self._summary_line = format_tool_approval_summary(
++            tool_name, args_dict, vault=vault
++        )
++        self._args_markdown = format_tool_inspection_arguments_markdown(
++            tool_name, arguments, vault=vault
++        )
++        self._outcome_markdown = format_tool_inspection_outcome_markdown(
++            tool_name, outcome, arguments=args_dict, vault=vault
++        )
++        self._args_raw = format_raw_json_value(
++            arguments if arguments is not None else {}, vault=vault
++        )
++        self._outcome_raw = (
++            format_raw_json_value(outcome, vault=vault)
+             if outcome is not None
+             else "(Tool is still running or awaiting completion)"
+         )
++        self._arguments_text = self._args_markdown
++        self._outcome_text = self._outcome_markdown
++        self._showing_raw_json = False
+         self._status = sanitize_terminal_text(status)
+ 
++    @property
++    def showing_raw_json(self) -> bool:
++        return self._showing_raw_json
++
++    @property
++    def args_markdown(self) -> str:
++        return self._args_markdown
++
++    @property
++    def outcome_markdown(self) -> str:
++        return self._outcome_markdown
++
+     @staticmethod
+     def _format_payload(payload: Any) -> str:
+-        if isinstance(payload, str):
+-            return sanitize_terminal_text(payload)
+-        try:
+-            return sanitize_terminal_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
+-        except Exception:
+-            return sanitize_terminal_text(str(payload))
++        return format_raw_json_value(payload)
+ 
+     def compose(self) -> ComposeResult:
+         with Vertical(id="ti-dialog"):
+             yield Static(f"Tool Inspector: {self._tool_name}", id="ti-title", markup=False)
++            yield Static(self._summary_line, id="ti-summary", markup=False)
+             yield Static(f"Status: {self._status}", id="ti-subtitle", markup=False)
+-            yield Static("Arguments:", classes="ti-label", markup=False)
+-            yield ClipboardTextArea(self._arguments_text, read_only=True, id="ti-args-view")
+-            yield Static("Result / Output:", classes="ti-label", markup=False)
+-            yield ClipboardTextArea(self._outcome_text, read_only=True, id="ti-output-view")
++            yield Static("Arguments", classes="ti-label", markup=False)
++            with VerticalScroll(id="ti-args-scroll"):
++                yield _InspectRenderView(
++                    build_markdown_renderable(self._args_markdown),
++                    plain_text=self._args_markdown,
++                    id="ti-args-view",
++                )
++            yield Static("Result / Output", classes="ti-label", markup=False)
++            with VerticalScroll(id="ti-output-scroll"):
++                yield _InspectRenderView(
++                    build_markdown_renderable(self._outcome_markdown),
++                    plain_text=self._outcome_markdown,
++                    id="ti-output-view",
++                )
+             with Horizontal(id="ti-actions"):
++                yield Button("Show Raw JSON", id="btn-ti-toggle-raw", variant="default")
+                 yield Button("Copy Arguments", id="btn-ti-copy-args")
+                 yield Button("Copy Output", id="btn-ti-copy-out", variant="primary")
+                 yield Button("Close", id="btn-ti-close")
+@@ -4846,10 +4959,37 @@ class ToolInspectionModal(ModalScreen[None]):
+     def action_cancel(self) -> None:
+         self.dismiss(None)
+ 
++    def _sync_render_mode(self) -> None:
++        args_view = self.query_one("#ti-args-view", _InspectRenderView)
++        out_view = self.query_one("#ti-output-view", _InspectRenderView)
++        toggle_btn = self.query_one("#btn-ti-toggle-raw", Button)
++        if self._showing_raw_json:
++            self._arguments_text = self._args_raw
++            self._outcome_text = self._outcome_raw
++            args_view.set_rendered(Text(self._args_raw), plain_text=self._args_raw)
++            out_view.set_rendered(Text(self._outcome_raw), plain_text=self._outcome_raw)
++            toggle_btn.label = "Show Readable View"
++        else:
++            self._arguments_text = self._args_markdown
++            self._outcome_text = self._outcome_markdown
++            args_view.set_rendered(
++                build_markdown_renderable(self._args_markdown),
++                plain_text=self._args_markdown,
++            )
++            out_view.set_rendered(
++                build_markdown_renderable(self._outcome_markdown),
++                plain_text=self._outcome_markdown,
++            )
++            toggle_btn.label = "Show Raw JSON"
++        toggle_btn.remove_class("-active")
++
+     def on_button_pressed(self, event: Button.Pressed) -> None:
+         bid = event.button.id or ""
+         if bid == "btn-ti-close":
+             self.dismiss(None)
++        elif bid == "btn-ti-toggle-raw":
++            self._showing_raw_json = not self._showing_raw_json
++            self._sync_render_mode()
+         elif bid == "btn-ti-copy-args":
+             if copy_text_to_clipboard(self, self._arguments_text):
+                 event.button.label = "Copied ✓"
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index 576ee4d..3742f7d 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -258,13 +258,33 @@ def build_code_renderable(code: str, language: str = "", *, theme: str = "monoka
+ 
+ 
+ class ChatScroll(VerticalScroll):
+-    """Scrollable chat viewport that never fights user scrolling while streaming."""
++    """Scrollable chat viewport that follows streaming smoothly without fighting user scrolling."""
++
++    _BOTTOM_TOLERANCE: float = 1.5
+ 
+     def __init__(self, **kwargs: Any) -> None:
+         super().__init__(**kwargs)
+         self.auto_follow: bool = True
+         self._programmatic_scroll: bool = False
+         self._scroll_scheduled: bool = False
++        self._last_max_scroll_y: float = 0.0
++
++    def _is_at_bottom(self, y: float | None = None) -> bool:
++        max_y = float(self.max_scroll_y)
++        if max_y <= 0.0:
++            return True
++        pos = float(self.scroll_y if y is None else y)
++        return pos >= max_y - self._BOTTOM_TOLERANCE
++
++    def _scroll_to_bottom_now(self) -> None:
++        if not self.auto_follow or not self.is_mounted:
++            return
++        self._programmatic_scroll = True
++        try:
++            self.scroll_end(animate=False, immediate=True)
++            self._last_max_scroll_y = float(self.max_scroll_y)
++        finally:
++            self._programmatic_scroll = False
+ 
+     def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+         self.auto_follow = False
+@@ -272,22 +292,45 @@ class ChatScroll(VerticalScroll):
+ 
+     def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+         super()._on_mouse_scroll_down(event)
+-        if self.max_scroll_y <= 0.0 or self.scroll_y >= self.max_scroll_y - 0.5:
++        target_y = max(float(self.scroll_y), float(getattr(self, "scroll_target_y", self.scroll_y)))
++        if self._is_at_bottom(target_y):
+             self.auto_follow = True
+ 
+     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+         super().watch_scroll_y(old_value, new_value)
++        cur_max = float(self.max_scroll_y)
+         if self._programmatic_scroll:
++            self._last_max_scroll_y = cur_max
+             return
++        max_shrank = cur_max < self._last_max_scroll_y - 0.1
+         if new_value < old_value:
+-            self.auto_follow = False
+-        elif self.max_scroll_y > 0.0 and new_value >= self.max_scroll_y - 0.5:
++            # Do not falsely disengage auto-follow when widget removal/pruning/reflow
++            # shrinks max_scroll_y and Textual clamps scroll_y to the new bottom.
++            if not (max_shrank and self._is_at_bottom(new_value)):
++                self.auto_follow = False
++        elif self._is_at_bottom(new_value):
+             self.auto_follow = True
++        self._last_max_scroll_y = cur_max
++
++    def watch_virtual_size(self, old_size: Any, new_size: Any) -> None:
++        if not self.is_mounted:
++            return
++        if self.auto_follow and new_size.height != old_size.height:
++            self._scroll_to_bottom_now()
++            if not self._is_at_bottom():
++                self.schedule_follow_scroll()
++        else:
++            self._last_max_scroll_y = float(self.max_scroll_y)
++
++    def on_resize(self, _event: events.Resize) -> None:
++        if self.auto_follow and self.is_mounted:
++            self.schedule_follow_scroll()
+ 
+     def enable_auto_follow(self, *, scroll_now: bool = True) -> None:
+         """Re-engage bottom auto-follow (for example when submitting a new user prompt)."""
+         self.auto_follow = True
+         if scroll_now:
++            self._scroll_to_bottom_now()
+             self.schedule_follow_scroll()
+ 
+     def schedule_follow_scroll(self) -> None:
+@@ -301,11 +344,7 @@ class ChatScroll(VerticalScroll):
+         self._scroll_scheduled = False
+         if not self.auto_follow or not self.is_mounted:
+             return
+-        self._programmatic_scroll = True
+-        try:
+-            self.scroll_end(animate=False)
+-        finally:
+-            self._programmatic_scroll = False
++        self._scroll_to_bottom_now()
+ 
+     def user_scroll_page_up(self) -> None:
+         """Scroll up one page and disengage auto-follow so generation never yanks back."""
+@@ -315,7 +354,8 @@ class ChatScroll(VerticalScroll):
+     def user_scroll_page_down(self) -> None:
+         """Scroll down one page; re-engage auto-follow once the user reaches the bottom."""
+         self.scroll_page_down(animate=False)
+-        if self.max_scroll_y <= 0.0 or self.scroll_y >= self.max_scroll_y - 0.5:
++        target_y = max(float(self.scroll_y), float(getattr(self, "scroll_target_y", self.scroll_y)))
++        if self._is_at_bottom(target_y):
+             self.auto_follow = True
+ 
+ 
+@@ -1099,6 +1139,10 @@ class MarkdownMessageBox(Vertical):
+     def _flush_pending(self) -> None:
+         if self._pending_render:
+             self._render_now()
++            for ancestor in self.ancestors:
++                if isinstance(ancestor, ChatScroll):
++                    ancestor.schedule_follow_scroll()
++                    break
+ 
+     def append_chunk(self, delta: str) -> None:
+         """Append a streamed Markdown fragment with throttled live rendering."""
+diff --git a/tests/test_rsi_gates.py b/tests/test_rsi_gates.py
+index dd1dfd1..8fbfba3 100644
+--- a/tests/test_rsi_gates.py
++++ b/tests/test_rsi_gates.py
+@@ -36,10 +36,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_five_module_mode_metadata_and_version_zero_new_deps() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+     # Ensure zero Docker/container/extra third-party deps were added
+     assert "docker" not in pyproject_text.lower()
+     assert "podman" not in pyproject_text.lower()
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index 5436b02..c7c3a50 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.4.4" in app._format_status_bar()
++        assert "v0.4.5" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
+index ba1146a..24d4d96 100644
+--- a/tests/test_upgrade_conversation_editing.py
++++ b/tests/test_upgrade_conversation_editing.py
+@@ -278,8 +278,8 @@ def test_release_version_bumped_to_v021() -> None:
+     from em_harness import __version__
+ 
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.4.4"
+-    assert 'version = "0.4.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.4.5"
++    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.1 Highlights" in readme
+     assert "v0.3.1" in readme
+diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
+index 9e750d3..3129553 100644
+--- a/tests/test_v0110_audit_fixes.py
++++ b/tests/test_v0110_audit_fixes.py
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.4.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+index f2c790a..b0ee75b 100644
+--- a/tests/test_v0111_ux_models_titles_errors.py
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
+ 
+ 
+ def test_v0111_version_metadata() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.4.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.1.11 Highlights" in readme
+     assert "v0.1.11" in readme
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index 9ecf322..03af69f 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index 657fdc0..c369108 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index 507bb68..40977a3 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index efd721c..2a40425 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -369,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.4.4" in ver_proc.stdout
++    assert "0.4.5" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index 30a132c..8dfbe2a 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index 809c13b..0517fd7 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,11 +215,11 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index 40ae900..09c527b 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,8 +151,8 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.4.4"
+-    assert 'version = "0.4.4"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.4.5"
++    assert 'version = "0.4.5"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
+index 2ef7d31..c081474 100644
+--- a/tests/test_v022_fixes_and_features.py
++++ b/tests/test_v022_fixes_and_features.py
+@@ -49,8 +49,8 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ def test_release_version_bumped_to_v022() -> None:
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.4.4"
+-    assert 'version = "0.4.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.4.5"
++    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.2 Highlights" in readme
+     assert "v0.2.2" in readme
+diff --git a/tests/test_v033_features.py b/tests/test_v033_features.py
+index 85a901c..bc92742 100644
+--- a/tests/test_v033_features.py
++++ b/tests/test_v033_features.py
+@@ -91,7 +91,7 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_v033_version_and_standalone_packaging() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     assert "manager" in IMMUTABLE_MODES
+ 
+ 
+diff --git a/tests/test_v034_workspace_and_team_visibility.py b/tests/test_v034_workspace_and_team_visibility.py
+index adb2917..82f20fa 100644
+--- a/tests/test_v034_workspace_and_team_visibility.py
++++ b/tests/test_v034_workspace_and_team_visibility.py
+@@ -73,9 +73,9 @@ class _TrackedWorkerProvider(LLMProvider):
+ 
+ 
+ def test_v034_version_matches_pyproject() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.4.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/test_v035_cross_chat_workspaces_and_api_delay.py b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+index 4092c9b..036f23b 100644
+--- a/tests/test_v035_cross_chat_workspaces_and_api_delay.py
++++ b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+@@ -37,7 +37,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v035_version_and_default_api_delay_settings() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     settings = HarnessSettings()
+     assert settings.api_delay_min_seconds == 2.0
+     assert settings.api_delay_max_seconds == 5.0
+diff --git a/tests/test_v036_features.py b/tests/test_v036_features.py
+index 8ba79d5..1b7c725 100644
+--- a/tests/test_v036_features.py
++++ b/tests/test_v036_features.py
+@@ -44,7 +44,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v036_version_and_code_extraction_helpers() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     md = (
+         "Here is Python:\n```python\nprint('hello')\n```\n"
+         "And shell:\n```bash\nls -la\n```\n"
+diff --git a/tests/test_v037_features.py b/tests/test_v037_features.py
+index 5baf387..1acc816 100644
+--- a/tests/test_v037_features.py
++++ b/tests/test_v037_features.py
+@@ -25,9 +25,9 @@ from em_harness.tui.widgets import split_markdown_code_segments
+ 
+ 
+ def test_version_is_0_3_7() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+-    assert 'version = "0.4.4"' in pyproject.read_text(encoding="utf-8")
++    assert 'version = "0.4.5"' in pyproject.read_text(encoding="utf-8")
+ 
+ 
+ def test_list_directory_suggestions_handles_edge_inputs_without_crashing(tmp_path: Path) -> None:
+diff --git a/tests/test_v041_codegraph_rsi_harness.py b/tests/test_v041_codegraph_rsi_harness.py
+index c4a1cbc..7f12ac9 100644
+--- a/tests/test_v041_codegraph_rsi_harness.py
++++ b/tests/test_v041_codegraph_rsi_harness.py
+@@ -77,10 +77,10 @@ def _make_manager(tmp_path: Path) -> ModeManager:
+ 
+ 
+ def test_v041_version_and_tree_sitter_grammars() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+     assert "networkx" in pyproject_text
+     assert "tree-sitter" in pyproject_text
+     langs = get_available_tree_sitter_languages()
+diff --git a/tests/test_v042_thermal_guard.py b/tests/test_v042_thermal_guard.py
+index 866e22b..e250670 100644
+--- a/tests/test_v042_thermal_guard.py
++++ b/tests/test_v042_thermal_guard.py
+@@ -25,9 +25,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v042_version_and_default_thermal_settings(tmp_path: Path) -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+-    assert 'version = "0.4.4"' in pyproject.read_text(encoding="utf-8")
++    assert 'version = "0.4.5"' in pyproject.read_text(encoding="utf-8")
+ 
+     settings = HarnessSettings()
+     assert settings.thermal_guard_enabled is False
+diff --git a/tests/test_v043_hermes_rsi_freehand.py b/tests/test_v043_hermes_rsi_freehand.py
+index 9896906..ce951c6 100644
+--- a/tests/test_v043_hermes_rsi_freehand.py
++++ b/tests/test_v043_hermes_rsi_freehand.py
+@@ -81,11 +81,11 @@ def _make_manager(tmp_path: Path) -> ModeManager:
+ 
+ 
+ def test_v043_version_and_freehand_immutable() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     assert "freehand" in IMMUTABLE_MODES
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+ 
+ 
+ def test_hermes_curated_memory_frozen_snapshot_redaction_and_threat_scan(tmp_path: Path) -> None:
+diff --git a/tests/test_v044_freehand_rsi_visibility.py b/tests/test_v044_freehand_rsi_visibility.py
+index 00da89d..60ed74e 100644
+--- a/tests/test_v044_freehand_rsi_visibility.py
++++ b/tests/test_v044_freehand_rsi_visibility.py
+@@ -11,10 +11,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v044_version_metadata() -> None:
+-    assert __version__ == "0.4.4"
++    assert __version__ == "0.4.5"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.4"' in pyproject_text
++    assert 'version = "0.4.5"' in pyproject_text
+ 
+ 
+ def test_freehand_mode_listed_in_mode_manager(tmp_path: Path) -> None:
+diff --git a/tests/test_v045_tui_ux_fixes.py b/tests/test_v045_tui_ux_fixes.py
+new file mode 100644
+index 0000000..3f81ffc
+--- /dev/null
++++ b/tests/test_v045_tui_ux_fixes.py
+@@ -0,0 +1,227 @@
++"""Verification tests for EM Harness v0.4.5 TUI UX fixes.
++
++Covers:
++1. SettingsModal multi-input row layout (no overlapping or clipped inputs).
++2. Human-readable parsed ToolInspectionModal with optional Raw JSON toggle.
++3. Responsive ChatScroll auto-following that survives widget removal/reflow.
++"""
++
++from __future__ import annotations
++
++import json
++from pathlib import Path
++from typing import Any
++
++import pytest
++from textual.app import App, ComposeResult
++from textual.widgets import Button, Checkbox, Input, Static
++
++from em_harness import __version__
++from em_harness.config import HarnessSettings
++from em_harness.security.secrets import SecretVault
++from em_harness.tui.approval_format import (
++    format_tool_inspection_arguments_markdown,
++    format_tool_inspection_outcome_markdown,
++)
++from em_harness.tui.modals import SettingsModal, ToolInspectionModal
++from em_harness.tui.widgets import AssistantResponseBox, ChatScroll
++
++
++def test_release_version_is_0_4_5() -> None:
++    assert __version__ == "0.4.5"
++    pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
++        encoding="utf-8"
++    )
++    assert 'version = "0.4.5"' in pyproject_text
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("term_size", [(100, 32), (80, 24)])
++async def test_settings_modal_multi_input_rows_do_not_overlap_and_accept_typing(
++    tmp_path: Path, term_size: tuple[int, int]
++) -> None:
++    class _HostApp(App[None]):
++        pass
++
++    app = _HostApp()
++    async with app.run_test(size=term_size) as pilot:
++        modal = SettingsModal(HarnessSettings(), tmp_path)
++        app.push_screen(modal)
++        await pilot.pause()
++        await pilot.pause()
++
++        scroll = modal.query_one("#settings-scroll")
++        scroll_right = scroll.content_region.right
++
++        # Verify all multi-input rows have full height and all inputs are non-overlapping & in-bounds
++        target_ids = [
++            "set-tool-timeout",
++            "set-tool-mem",
++            "set-api-delay-min",
++            "set-api-delay-max",
++            "set-thermal-pause-temp",
++            "set-thermal-resume-temp",
++            "set-thermal-poll-interval",
++        ]
++        inputs = [modal.query_one(f"#{wid}", Input) for wid in target_ids]
++        for inp in inputs:
++            assert inp.region.height >= 3, f"{inp.id} height collapsed: {inp.region}"
++            assert inp.region.width >= 10, f"{inp.id} width too narrow: {inp.region}"
++            assert inp.region.right <= scroll_right + 1, (
++                f"{inp.id} clipped past right edge ({inp.region.right} > {scroll_right})"
++            )
++
++        # Zero pairwise overlaps among ALL inputs inside SettingsModal
++        all_inputs = list(modal.query("#settings-scroll Input"))
++        for idx, left in enumerate(all_inputs):
++            for right in all_inputs[idx + 1 :]:
++                assert not left.region.overlaps(right.region), (
++                    f"Overlapping inputs: {left.id} {left.region} vs {right.id} {right.region}"
++                )
++
++        # Verify thermal guard checkbox fits inside scroll width
++        thermal_cb = modal.query_one("#set-thermal-guard-enabled", Checkbox)
++        assert thermal_cb.region.right <= scroll_right + 1
++
++        # Verify user can focus and type into previously unreachable inputs
++        for wid, new_val in (
++            ("set-tool-mem", "2048"),
++            ("set-api-delay-max", "4.5"),
++            ("set-thermal-resume-temp", "68"),
++            ("set-thermal-poll-interval", "3.0"),
++        ):
++            field = modal.query_one(f"#{wid}", Input)
++            field.value = ""
++            field.focus()
++            await pilot.pause()
++            await pilot.press(*list(new_val))
++            await pilot.pause()
++            assert field.value == new_val
++
++
++def test_tool_inspection_formatters_render_human_readable_markdown(tmp_path: Path) -> None:
++    vault = SecretVault(fallback_path=tmp_path / "secrets.json", use_keyring=False)
++    vault.set_secret("API_TOKEN", "super-secret-xyz")
++
++    args_md = format_tool_inspection_arguments_markdown(
++        "shell",
++        {"command": "echo super-secret-xyz && ls -la", "cwd": "/tmp/demo"},
++        vault=vault,
++    )
++    assert "### Run Shell Command" in args_md
++    assert "```bash" in args_md
++    assert "super-secret-xyz" not in args_md
++    assert not args_md.lstrip().startswith("{")
++
++    nested_json = json.dumps({"branch": "main", "dirty": False, "files": ["a.py", "b.py"]})
++    out_md = format_tool_inspection_outcome_markdown(
++        "shell",
++        {
++            "ok": True,
++            "exit_code": 0,
++            "stdout": "hello world\nline 2",
++            "stderr": "",
++            "result": nested_json,
++        },
++        vault=vault,
++    )
++    assert "✓ Succeeded" in out_md
++    assert "Exit code" in out_md
++    assert "### Standard Output" in out_md
++    assert "hello world" in out_md
++    assert "Branch" in out_md
++    assert not out_md.lstrip().startswith("{")
++
++
++@pytest.mark.asyncio
++async def test_tool_inspection_modal_defaults_to_readable_and_toggles_raw_json() -> None:
++    class _HostApp(App[None]):
++        pass
++
++    app = _HostApp()
++    async with app.run_test(size=(100, 32)) as pilot:
++        modal = ToolInspectionModal(
++            tool_name="read_file",
++            arguments={"path": "src/demo.py", "head": 20},
++            outcome={"ok": True, "path": "src/demo.py", "content": "def greet():\n    return 'hi'\n"},
++            status="completed",
++        )
++        app.push_screen(modal)
++        await pilot.pause()
++        await pilot.pause()
++
++        assert modal.showing_raw_json is False
++        args_view = modal.query_one("#ti-args-view")
++        out_view = modal.query_one("#ti-output-view")
++        assert "src/demo.py" in args_view.text
++        assert not args_view.text.lstrip().startswith("{")
++        assert "✓ Succeeded" in out_view.text
++        assert "```python" in out_view.text
++
++        # Toggle to raw JSON
++        toggle_btn = modal.query_one("#btn-ti-toggle-raw", Button)
++        toggle_btn.press()
++        await pilot.pause()
++        assert modal.showing_raw_json is True
++        assert args_view.text.lstrip().startswith("{")
++        assert out_view.text.lstrip().startswith("{")
++        assert "Readable" in str(toggle_btn.label)
++
++        # Toggle back to readable view
++        toggle_btn.press()
++        await pilot.pause()
++        assert modal.showing_raw_json is False
++        assert not args_view.text.lstrip().startswith("{")
++        assert "Raw JSON" in str(toggle_btn.label)
++
++
++@pytest.mark.asyncio
++async def test_chat_scroll_stays_pinned_through_streaming_and_widget_removal() -> None:
++    class _ScrollApp(App[None]):
++        def compose(self) -> ComposeResult:
++            yield ChatScroll(id="chat-scroll")
++
++    app = _ScrollApp()
++    async with app.run_test(size=(80, 20)) as pilot:
++        chat = app.query_one("#chat-scroll", ChatScroll)
++        # Fill beyond viewport height
++        for idx in range(25):
++            chat.mount(Static(f"Message line {idx}\nExtra line {idx}", id=f"msg-{idx}"))
++        chat.schedule_follow_scroll()
++        await pilot.pause()
++        await pilot.pause()
++
++        assert chat.auto_follow is True
++        assert chat.max_scroll_y > 0
++        assert chat.scroll_y >= chat.max_scroll_y - 1.5
++
++        # Removing a widget shrinks max_scroll_y; auto_follow must stay True!
++        ephemeral = Static("Temporary tool activity\nLine 2\nLine 3", id="ephemeral-tool")
++        chat.mount(ephemeral)
++        await pilot.pause()
++        await ephemeral.remove()
++        await pilot.pause()
++        assert chat.auto_follow is True
++
++        # Streaming into an AssistantResponseBox keeps viewport at the bottom
++        box = AssistantResponseBox("", streaming=True)
++        chat.mount(box)
++        await pilot.pause()
++        for idx in range(15):
++            box.append_chunk(f"- Streamed bullet {idx}\n")
++            chat.schedule_follow_scroll()
++        await pilot.pause()
++        await pilot.pause()
++        assert chat.auto_follow is True
++        assert chat.scroll_y >= chat.max_scroll_y - 1.5
++
++        # User scrolling up disengages auto_follow and new content does not yank back
++        chat.user_scroll_page_up()
++        await pilot.pause()
++        assert chat.auto_follow is False
++        saved_y = chat.scroll_y
++        chat.mount(Static("New message while user reads history\nLine 2"))
++        chat.schedule_follow_scroll()
++        await pilot.pause()
++        assert chat.auto_follow is False
++        assert chat.scroll_y <= saved_y + 0.5
