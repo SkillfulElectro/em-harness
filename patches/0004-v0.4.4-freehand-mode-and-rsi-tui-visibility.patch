@@ -423,17 +423,16 @@ diff --git a/tests/test_v044_freehand_rsi_visibility.py b/tests/test_v044_freeha
 new file mode 100644
 --- /dev/null
 +++ b/tests/test_v044_freehand_rsi_visibility.py
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,42 @@
 +"""Verification tests for EM Harness v0.4.4: FreeHand mode picker & RSI TUI visibility."""
 +
 +from __future__ import annotations
 +
 +from pathlib import Path
-+from unittest.mock import MagicMock
 +
 +from em_harness import __version__
 +from em_harness.modes.manager import ModeManager
-+from em_harness.security.policy import SecurityPolicy
++from em_harness.security.secrets import SecretVault
 +from em_harness.versioning.git_store import DulwichConfigStore
 +
 +
@@ -448,13 +447,12 @@ new file mode 100644
 +    harness_home = tmp_path / ".em-harness"
 +    workspace = tmp_path / "workspace"
 +    workspace.mkdir(parents=True, exist_ok=True)
-+    policy = SecurityPolicy(harness_home=harness_home, workspace_root=workspace)
++    vault = SecretVault(fallback_path=tmp_path / "vault" / "secrets.json", use_keyring=False)
 +    git_store = DulwichConfigStore(harness_home)
 +    manager = ModeManager(
 +        harness_home=harness_home,
-+        workspace_root=workspace,
-+        policy=policy,
-+        vault=MagicMock(),
++        workspace=workspace,
++        vault=vault,
 +        git_store=git_store,
 +    )
 +    mode_names = [m.name for m in manager.list_modes()]
