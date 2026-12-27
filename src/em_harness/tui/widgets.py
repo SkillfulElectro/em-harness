@@ -258,13 +258,33 @@ def build_code_renderable(code: str, language: str = "", *, theme: str = "monoka
 
 
 class ChatScroll(VerticalScroll):
-    """Scrollable chat viewport that never fights user scrolling while streaming."""
+    """Scrollable chat viewport that follows streaming smoothly without fighting user scrolling."""
+
+    _BOTTOM_TOLERANCE: float = 1.5
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.auto_follow: bool = True
         self._programmatic_scroll: bool = False
         self._scroll_scheduled: bool = False
+        self._last_max_scroll_y: float = 0.0
+
+    def _is_at_bottom(self, y: float | None = None) -> bool:
+        max_y = float(self.max_scroll_y)
+        if max_y <= 0.0:
+            return True
+        pos = float(self.scroll_y if y is None else y)
+        return pos >= max_y - self._BOTTOM_TOLERANCE
+
+    def _scroll_to_bottom_now(self) -> None:
+        if not self.auto_follow or not self.is_mounted:
+            return
+        self._programmatic_scroll = True
+        try:
+            self.scroll_end(animate=False, immediate=True)
+            self._last_max_scroll_y = float(self.max_scroll_y)
+        finally:
+            self._programmatic_scroll = False
 
     def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         self.auto_follow = False
@@ -272,22 +292,45 @@ class ChatScroll(VerticalScroll):
 
     def _on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
         super()._on_mouse_scroll_down(event)
-        if self.max_scroll_y <= 0.0 or self.scroll_y >= self.max_scroll_y - 0.5:
+        target_y = max(float(self.scroll_y), float(getattr(self, "scroll_target_y", self.scroll_y)))
+        if self._is_at_bottom(target_y):
             self.auto_follow = True
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
+        cur_max = float(self.max_scroll_y)
         if self._programmatic_scroll:
+            self._last_max_scroll_y = cur_max
             return
+        max_shrank = cur_max < self._last_max_scroll_y - 0.1
         if new_value < old_value:
-            self.auto_follow = False
-        elif self.max_scroll_y > 0.0 and new_value >= self.max_scroll_y - 0.5:
+            # Do not falsely disengage auto-follow when widget removal/pruning/reflow
+            # shrinks max_scroll_y and Textual clamps scroll_y to the new bottom.
+            if not (max_shrank and self._is_at_bottom(new_value)):
+                self.auto_follow = False
+        elif self._is_at_bottom(new_value):
             self.auto_follow = True
+        self._last_max_scroll_y = cur_max
+
+    def watch_virtual_size(self, old_size: Any, new_size: Any) -> None:
+        if not self.is_mounted:
+            return
+        if self.auto_follow and new_size.height != old_size.height:
+            self._scroll_to_bottom_now()
+            if not self._is_at_bottom():
+                self.schedule_follow_scroll()
+        else:
+            self._last_max_scroll_y = float(self.max_scroll_y)
+
+    def on_resize(self, _event: events.Resize) -> None:
+        if self.auto_follow and self.is_mounted:
+            self.schedule_follow_scroll()
 
     def enable_auto_follow(self, *, scroll_now: bool = True) -> None:
         """Re-engage bottom auto-follow (for example when submitting a new user prompt)."""
         self.auto_follow = True
         if scroll_now:
+            self._scroll_to_bottom_now()
             self.schedule_follow_scroll()
 
     def schedule_follow_scroll(self) -> None:
@@ -301,11 +344,7 @@ class ChatScroll(VerticalScroll):
         self._scroll_scheduled = False
         if not self.auto_follow or not self.is_mounted:
             return
-        self._programmatic_scroll = True
-        try:
-            self.scroll_end(animate=False)
-        finally:
-            self._programmatic_scroll = False
+        self._scroll_to_bottom_now()
 
     def user_scroll_page_up(self) -> None:
         """Scroll up one page and disengage auto-follow so generation never yanks back."""
@@ -315,7 +354,8 @@ class ChatScroll(VerticalScroll):
     def user_scroll_page_down(self) -> None:
         """Scroll down one page; re-engage auto-follow once the user reaches the bottom."""
         self.scroll_page_down(animate=False)
-        if self.max_scroll_y <= 0.0 or self.scroll_y >= self.max_scroll_y - 0.5:
+        target_y = max(float(self.scroll_y), float(getattr(self, "scroll_target_y", self.scroll_y)))
+        if self._is_at_bottom(target_y):
             self.auto_follow = True
 
 
@@ -1099,6 +1139,10 @@ class MarkdownMessageBox(Vertical):
     def _flush_pending(self) -> None:
         if self._pending_render:
             self._render_now()
+            for ancestor in self.ancestors:
+                if isinstance(ancestor, ChatScroll):
+                    ancestor.schedule_follow_scroll()
+                    break
 
     def append_chunk(self, delta: str) -> None:
         """Append a streamed Markdown fragment with throttled live rendering."""

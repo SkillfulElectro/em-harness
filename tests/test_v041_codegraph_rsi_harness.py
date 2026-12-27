@@ -77,10 +77,10 @@ def _make_manager(tmp_path: Path) -> ModeManager:
 
 
 def test_v041_version_and_tree_sitter_grammars() -> None:
-    assert __version__ == "0.4.4"
+    assert __version__ == "0.4.5"
     repo_root = Path(__file__).resolve().parent.parent
     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.4.4"' in pyproject_text
+    assert 'version = "0.4.5"' in pyproject_text
     assert "networkx" in pyproject_text
     assert "tree-sitter" in pyproject_text
     langs = get_available_tree_sitter_languages()

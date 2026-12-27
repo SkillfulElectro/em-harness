@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
 
 
 def test_version_is_0_1_2(tmp_path: Path) -> None:
-    assert __version__ == "0.4.4"
+    assert __version__ == "0.4.5"
     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.4.4"' in pyproject_text
+    assert 'version = "0.4.5"' in pyproject_text
 
     # CLI approval subcommand round-trip
     harness_home = tmp_path / ".em-harness"

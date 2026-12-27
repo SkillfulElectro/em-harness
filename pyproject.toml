@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "em-harness"
-version = "0.4.4"
+version = "0.4.5"
 description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
 readme = "README.md"
 requires-python = ">=3.11"

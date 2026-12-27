@@ -81,11 +81,11 @@ def _make_manager(tmp_path: Path) -> ModeManager:
 
 
 def test_v043_version_and_freehand_immutable() -> None:
-    assert __version__ == "0.4.4"
+    assert __version__ == "0.4.5"
     assert "freehand" in IMMUTABLE_MODES
     repo_root = Path(__file__).resolve().parent.parent
     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.4.4"' in pyproject_text
+    assert 'version = "0.4.5"' in pyproject_text
 
 
 def test_hermes_curated_memory_frozen_snapshot_redaction_and_threat_scan(tmp_path: Path) -> None:

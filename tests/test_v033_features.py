@@ -91,7 +91,7 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
 
 
 def test_v033_version_and_standalone_packaging() -> None:
-    assert __version__ == "0.4.4"
+    assert __version__ == "0.4.5"
     assert "manager" in IMMUTABLE_MODES
 
 

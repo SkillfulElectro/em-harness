@@ -135,18 +135,44 @@ def _format_scalar(value: Any, vault: SecretVault | None) -> str:
     return _inline_code(_clean(value, vault))
 
 
+def _try_parse_json_string(value: str) -> Any | None:
+    """Parse a JSON object/array string for nested human-readable rendering."""
+    stripped = value.strip()
+    if len(stripped) < 2 or len(stripped) > 200_000:
+        return None
+    if not (
+        (stripped.startswith("{") and stripped.endswith("}"))
+        or (stripped.startswith("[") and stripped.endswith("]"))
+    ):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        return None
+    if isinstance(parsed, (dict, list)):
+        return parsed
+    return None
+
+
 def _format_generic_value(
     key: str,
     value: Any,
     vault: SecretVault | None,
     *,
     indent: int = 0,
+    parse_json_strings: bool = False,
 ) -> list[str]:
     prefix = "  " * indent
     label = _format_human_label(key)
     if value is None or isinstance(value, (bool, int, float)):
         return [f"{prefix}- **{label}**: {_format_scalar(value, vault)}"]
     if isinstance(value, str):
+        if parse_json_strings:
+            parsed = _try_parse_json_string(value)
+            if parsed is not None:
+                return _format_generic_value(
+                    key, parsed, vault, indent=indent, parse_json_strings=True
+                )
         cleaned = _clean(value, vault)
         if "\n" not in cleaned and len(cleaned) <= 100:
             return [f"{prefix}- **{label}**: {_inline_code(cleaned)}"]
@@ -161,11 +187,21 @@ def _format_generic_value(
             return [f"{prefix}- **{label}**: _(empty list)_"]
         lines = [f"{prefix}- **{label}** ({len(value)} item(s)):"]
         for idx, item in enumerate(value, start=1):
+            if parse_json_strings and isinstance(item, str):
+                parsed_item = _try_parse_json_string(item)
+                if parsed_item is not None:
+                    item = parsed_item
             if isinstance(item, dict):
                 lines.append(f"{prefix}  - **Item {idx}**:")
                 for sub_k, sub_v in item.items():
                     lines.extend(
-                        _format_generic_value(str(sub_k), sub_v, vault, indent=indent + 2)
+                        _format_generic_value(
+                            str(sub_k),
+                            sub_v,
+                            vault,
+                            indent=indent + 2,
+                            parse_json_strings=parse_json_strings,
+                        )
                     )
             elif isinstance(item, str) and "\n" in item:
                 preview, omitted = _truncate_preview(_clean(item, vault))
@@ -181,7 +217,15 @@ def _format_generic_value(
             return [f"{prefix}- **{label}**: _(empty)_"]
         lines = [f"{prefix}- **{label}**:"]
         for sub_k, sub_v in value.items():
-            lines.extend(_format_generic_value(str(sub_k), sub_v, vault, indent=indent + 1))
+            lines.extend(
+                _format_generic_value(
+                    str(sub_k),
+                    sub_v,
+                    vault,
+                    indent=indent + 1,
+                    parse_json_strings=parse_json_strings,
+                )
+            )
         return lines
     return [f"{prefix}- **{label}**: {_inline_code(_clean(value, vault))}"]
 
@@ -398,3 +442,246 @@ def format_tool_approval_markdown(
     for k, v in args.items():
         lines.extend(_format_generic_value(str(k), v, vault))
     return "\n".join(lines)
+
+
+def format_raw_json_value(
+    payload: Any,
+    *,
+    vault: SecretVault | None = None,
+) -> str:
+    """Format any payload as sanitized, secret-redacted pretty JSON (or text)."""
+    if isinstance(payload, str):
+        return _clean(payload, vault)
+    try:
+        pretty = json.dumps(payload, indent=2, ensure_ascii=False, default=str)
+    except Exception:
+        pretty = str(payload)
+    return _clean(pretty, vault)
+
+
+def format_tool_inspection_arguments_markdown(
+    tool_name: str,
+    arguments: Any,
+    *,
+    vault: SecretVault | None = None,
+) -> str:
+    """Render tool call arguments into structured, human-readable Markdown."""
+    if arguments is None:
+        return "_(No arguments)_"
+    if isinstance(arguments, str):
+        parsed = _try_parse_json_string(arguments)
+        if parsed is not None:
+            arguments = parsed
+        else:
+            cleaned = _clean(arguments, vault)
+            if not cleaned.strip():
+                return "_(No arguments)_"
+            preview, omitted = _truncate_preview(cleaned)
+            out = _fence_code(preview, "")
+            if omitted:
+                out += f"\n_… truncated {omitted:,} additional characters_"
+            return out
+    if isinstance(arguments, dict):
+        if not arguments:
+            return "_(No arguments)_"
+        raw_calls = arguments.get("tool_calls")
+        if isinstance(raw_calls, list) and len(arguments) == 1:
+            if not raw_calls:
+                return "_(No tool calls recorded)_"
+            sections: list[str] = []
+            for idx, entry in enumerate(raw_calls, start=1):
+                if isinstance(entry, dict):
+                    sub_name = str(entry.get("name") or tool_name)
+                    sub_args = entry.get("arguments")
+                    if not isinstance(sub_args, dict):
+                        sub_args = {}
+                    sections.append(f"## Call {idx}: {_inline_code(_clean(sub_name, vault))}")
+                    sections.append(
+                        format_tool_approval_markdown(sub_name, sub_args, vault=vault)
+                    )
+                else:
+                    sections.append(f"- **Call {idx}**: {_format_scalar(entry, vault)}")
+            return "\n\n".join(sections)
+        return format_tool_approval_markdown(tool_name, arguments, vault=vault)
+    return "\n".join(
+        _format_generic_value("arguments", arguments, vault, parse_json_strings=True)
+    )
+
+
+def format_tool_inspection_outcome_markdown(
+    tool_name: str,
+    outcome: Any,
+    *,
+    arguments: dict[str, Any] | None = None,
+    vault: SecretVault | None = None,
+) -> str:
+    """Render a tool execution result into clean, human-readable Markdown."""
+    if outcome is None:
+        return "_(Tool is still running or awaiting completion)_"
+
+    if isinstance(outcome, str):
+        parsed = _try_parse_json_string(outcome)
+        if parsed is not None:
+            outcome = parsed
+        else:
+            cleaned = _clean(outcome, vault)
+            if not cleaned.strip():
+                return "_(Empty output)_"
+            if "\n" not in cleaned and len(cleaned) <= 140:
+                return cleaned
+            preview, omitted = _truncate_preview(cleaned)
+            lines = [_fence_code(preview, "")]
+            if omitted:
+                lines.append(f"_… truncated {omitted:,} additional characters_")
+            return "\n".join(lines)
+
+    if isinstance(outcome, list):
+        if not outcome:
+            return "_(Empty result list)_"
+        return "\n".join(
+            _format_generic_value("results", outcome, vault, parse_json_strings=True)
+        )
+
+    if not isinstance(outcome, dict):
+        return _format_scalar(outcome, vault)
+
+    if not outcome:
+        return "_(Empty result)_"
+
+    lines: list[str] = []
+    consumed: set[str] = set()
+
+    # Infer code language when inspecting file-oriented outputs
+    hint_path = ""
+    for pkey in ("path", "file_path", "destination", "source"):
+        val = outcome.get(pkey)
+        if isinstance(val, str) and val.strip():
+            hint_path = val.strip()
+            break
+    if not hint_path and isinstance(arguments, dict):
+        for pkey in ("path", "file_path", "destination", "source"):
+            val = arguments.get(pkey)
+            if isinstance(val, str) and val.strip():
+                hint_path = val.strip()
+                break
+    inferred_lang = _language_for_path(hint_path) if hint_path else ""
+
+    # 1. Compact status & metadata summary header
+    meta_lines: list[str] = []
+    for bool_key in ("ok", "success"):
+        if bool_key in outcome and isinstance(outcome[bool_key], bool):
+            consumed.add(bool_key)
+            badge = "**✓ Succeeded**" if outcome[bool_key] else "**✗ Failed**"
+            meta_lines.append(f"- **Outcome**: {badge}")
+            break
+    for status_key in ("status", "exit_code", "returncode", "path", "file_path", "cwd", "url"):
+        if status_key in outcome and outcome[status_key] is not None:
+            val = outcome[status_key]
+            if isinstance(val, (str, int, float, bool)):
+                consumed.add(status_key)
+                meta_lines.append(
+                    f"- **{_format_human_label(status_key)}**: {_format_scalar(val, vault)}"
+                )
+    for metric_key in (
+        "duration_ms",
+        "elapsed_seconds",
+        "count",
+        "total",
+        "lines",
+        "bytes",
+        "truncated",
+    ):
+        if metric_key in outcome and outcome[metric_key] is not None:
+            val = outcome[metric_key]
+            if isinstance(val, (str, int, float, bool)):
+                consumed.add(metric_key)
+                meta_lines.append(
+                    f"- **{_format_human_label(metric_key)}**: {_format_scalar(val, vault)}"
+                )
+
+    if meta_lines:
+        lines.append("### Summary")
+        lines.extend(meta_lines)
+
+    # 2. Prominent error / traceback section
+    for err_key in ("error", "traceback"):
+        if err_key in outcome and outcome[err_key]:
+            consumed.add(err_key)
+            err_val = outcome[err_key]
+            lines.append("")
+            lines.append(f"### {_format_human_label(err_key)}")
+            if isinstance(err_val, str):
+                cleaned_err = _clean(err_val, vault)
+                if "\n" in cleaned_err or len(cleaned_err) > 120:
+                    preview, omitted = _truncate_preview(cleaned_err)
+                    lines.append(_fence_code(preview, ""))
+                    if omitted:
+                        lines.append(f"_… truncated {omitted:,} additional characters_")
+                else:
+                    lines.append(f"> {cleaned_err}")
+            else:
+                lines.extend(
+                    _format_generic_value(err_key, err_val, vault, parse_json_strings=True)
+                )
+
+    # 3. Diff / stdout / stderr / primary body fields
+    primary_specs: list[tuple[str, str, str]] = [
+        ("diff", "Diff", "diff"),
+        ("unified_diff", "Diff", "diff"),
+        ("stdout", "Standard Output", ""),
+        ("stderr", "Standard Error", ""),
+        ("content", "Content", inferred_lang),
+        ("markdown", "Markdown", "markdown"),
+        ("output", "Output", inferred_lang if tool_name.startswith("read_") else ""),
+        ("result", "Result", ""),
+        ("text", "Text", ""),
+        ("body", "Body", ""),
+        ("summary", "Summary Details", ""),
+    ]
+    for field_key, heading, lang in primary_specs:
+        if field_key not in outcome or field_key in consumed:
+            continue
+        val = outcome[field_key]
+        consumed.add(field_key)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        lines.append("")
+        lines.append(f"### {heading}")
+        if isinstance(val, str):
+            parsed = _try_parse_json_string(val)
+            if parsed is not None:
+                lines.extend(
+                    _format_generic_value(
+                        field_key, parsed, vault, parse_json_strings=True
+                    )
+                )
+            else:
+                cleaned = _clean(val, vault)
+                if "\n" not in cleaned and len(cleaned) <= 120 and not lang:
+                    lines.append(cleaned)
+                else:
+                    preview, omitted = _truncate_preview(cleaned)
+                    lines.append(_fence_code(preview, lang))
+                    if omitted:
+                        lines.append(f"_… truncated {omitted:,} additional characters_")
+        elif isinstance(val, (dict, list)):
+            lines.extend(
+                _format_generic_value(field_key, val, vault, parse_json_strings=True)
+            )
+        else:
+            lines.append(_format_scalar(val, vault))
+
+    # 4. Any remaining structured fields
+    remaining = [(k, v) for k, v in outcome.items() if k not in consumed]
+    if remaining:
+        if lines:
+            lines.append("")
+            lines.append("### Details")
+        else:
+            lines.append("### Result")
+        for k, v in remaining:
+            lines.extend(
+                _format_generic_value(str(k), v, vault, parse_json_strings=True)
+            )
+
+    return "\n".join(lines) if lines else "_(Empty result)_"

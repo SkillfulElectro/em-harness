@@ -37,8 +37,11 @@ from em_harness.llm.models_api import (
 )
 from em_harness.tui.approval_format import (
     format_raw_json_preview,
+    format_raw_json_value,
     format_tool_approval_markdown,
     format_tool_approval_summary,
+    format_tool_inspection_arguments_markdown,
+    format_tool_inspection_outcome_markdown,
 )
 from em_harness.tui.widgets import (
     ClipboardInput,
@@ -560,11 +563,32 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
     }
     .workspace-input-row {
         height: auto;
+        min-height: 3;
+        width: 100%;
         align-vertical: middle;
     }
     .workspace-input-row Input {
         width: 1fr;
         margin-right: 1;
+    }
+    .multi-input-row {
+        height: auto;
+        min-height: 3;
+        width: 100%;
+        align-vertical: middle;
+    }
+    .multi-input-row Input {
+        width: 1fr;
+        min-width: 10;
+        margin-right: 1;
+    }
+    .multi-input-row Input:last-of-type {
+        margin-right: 0;
+    }
+    #settings-scroll Checkbox {
+        width: 100%;
+        height: auto;
+        margin-top: 1;
     }
     #settings-error {
         color: #fca5a5;
@@ -786,23 +810,51 @@ class SettingsModal(ModalScreen[dict[str, Any] | None]):
                     self._initial_quick_workspace = ws_current
                 yield Select(ws_options, **ws_select_kwargs)
                 yield Static("Sandbox Timeout (seconds) / Max Memory (MiB)", classes="field-label")
-                with Horizontal():
-                    yield Input(value=str(self._settings.tool_timeout_seconds), id="set-tool-timeout")
-                    yield Input(value=str(self._settings.tool_max_memory_mb), id="set-tool-mem")
+                with Horizontal(classes="multi-input-row"):
+                    yield Input(
+                        value=str(self._settings.tool_timeout_seconds),
+                        placeholder="Timeout (s)",
+                        id="set-tool-timeout",
+                    )
+                    yield Input(
+                        value=str(self._settings.tool_max_memory_mb),
+                        placeholder="Max Memory (MiB)",
+                        id="set-tool-mem",
+                    )
                 yield Static("API Message Break Min / Max (seconds between sending each message)", classes="field-label")
-                with Horizontal():
-                    yield Input(value=str(self._settings.api_delay_min_seconds), id="set-api-delay-min")
-                    yield Input(value=str(self._settings.api_delay_max_seconds), id="set-api-delay-max")
+                with Horizontal(classes="multi-input-row"):
+                    yield Input(
+                        value=str(self._settings.api_delay_min_seconds),
+                        placeholder="Min (s)",
+                        id="set-api-delay-min",
+                    )
+                    yield Input(
+                        value=str(self._settings.api_delay_max_seconds),
+                        placeholder="Max (s)",
+                        id="set-api-delay-max",
+                    )
                 yield Checkbox(
                     "Enable Thermal Guard (pause on CPU/GPU threshold until cooled; deactivates random API break)",
                     value=self._settings.thermal_guard_enabled,
                     id="set-thermal-guard-enabled",
                 )
                 yield Static("Thermal Guard Pause Temp / Resume Temp (°C) / Poll Interval (s)", classes="field-label")
-                with Horizontal():
-                    yield Input(value=str(self._settings.thermal_pause_temp_c), id="set-thermal-pause-temp")
-                    yield Input(value=str(self._settings.thermal_resume_temp_c), id="set-thermal-resume-temp")
-                    yield Input(value=str(self._settings.thermal_poll_interval_seconds), id="set-thermal-poll-interval")
+                with Horizontal(classes="multi-input-row"):
+                    yield Input(
+                        value=str(self._settings.thermal_pause_temp_c),
+                        placeholder="Pause °C",
+                        id="set-thermal-pause-temp",
+                    )
+                    yield Input(
+                        value=str(self._settings.thermal_resume_temp_c),
+                        placeholder="Resume °C",
+                        id="set-thermal-resume-temp",
+                    )
+                    yield Input(
+                        value=str(self._settings.thermal_poll_interval_seconds),
+                        placeholder="Poll (s)",
+                        id="set-thermal-poll-interval",
+                    )
                 yield Static("Max TUI Scrollback Lines (lower = less RAM)", classes="field-label")
                 yield Input(value=str(self._settings.max_scrollback_lines), id="set-scrollback")
                 yield Static("TUI Text Direction (Persian / Arabic / Mixed RTL-LTR)", classes="field-label")
@@ -4745,8 +4797,24 @@ class VirtualWorkspaceModifyModal(ModalScreen[dict[str, Any] | None]):
                 self.query_one("#vws-status", Static).update(f"Error: {sanitize_terminal_text(str(exc))}")
 
 
+class _InspectRenderView(Static):
+    """Readable Markdown/text panel exposing `.text` for clipboard & tests."""
+
+    def __init__(self, renderable: Any, *, plain_text: str, **kwargs: Any) -> None:
+        super().__init__(renderable, **kwargs)
+        self._plain_text = plain_text
+
+    @property
+    def text(self) -> str:
+        return self._plain_text
+
+    def set_rendered(self, renderable: Any, *, plain_text: str) -> None:
+        self._plain_text = plain_text
+        self.update(renderable)
+
+
 class ToolInspectionModal(ModalScreen[None]):
-    """Interactive inspector modal for launched tool calls (arguments, status, and full result)."""
+    """Interactive inspector modal for launched tool calls with parsed human-readable view."""
 
     BINDINGS = [Binding("escape", "cancel", "Close", show=False)]
     DEFAULT_CSS = """
@@ -4755,8 +4823,8 @@ class ToolInspectionModal(ModalScreen[None]):
         background: rgba(8, 13, 25, 0.88);
     }
     #ti-dialog {
-        width: 96;
-        max-width: 95%;
+        width: 98;
+        max-width: 96%;
         height: 88%;
         min-height: 16;
         background: #0f172a;
@@ -4767,30 +4835,40 @@ class ToolInspectionModal(ModalScreen[None]):
         color: #f8fafc;
         text-style: bold;
     }
+    #ti-summary {
+        color: #e2e8f0;
+        margin-top: 0;
+    }
     #ti-subtitle {
         color: #7dd3fc;
         margin-bottom: 1;
     }
     .ti-label {
-        color: #cbd5e1;
+        color: #93c5fd;
         text-style: bold;
         margin-bottom: 0;
     }
-    #ti-args-view {
-        height: 8;
+    #ti-args-scroll {
+        height: 10;
         min-height: 4;
+        max-height: 38%;
         border: round #2b3b55;
-        background: #080d18;
-        color: #e2e8f0;
+        background: #0b1120;
+        padding: 0 1;
         margin-bottom: 1;
     }
-    #ti-output-view {
+    #ti-output-scroll {
         height: 1fr;
-        min-height: 8;
+        min-height: 6;
         border: round #2b3b55;
-        background: #080d18;
-        color: #e2e8f0;
+        background: #0b1120;
+        padding: 0 1;
         margin-bottom: 1;
+    }
+    #ti-args-view, #ti-output-view {
+        height: auto;
+        width: 100%;
+        color: #e2e8f0;
     }
     #ti-actions {
         height: auto;
@@ -4810,35 +4888,70 @@ class ToolInspectionModal(ModalScreen[None]):
         arguments: dict[str, Any] | None = None,
         outcome: dict[str, Any] | None = None,
         status: str = "completed",
+        vault: SecretVault | None = None,
     ) -> None:
         super().__init__()
         self._tool_name = sanitize_terminal_text(tool_name)
-        self._arguments_text = self._format_payload(arguments if arguments is not None else {})
-        self._outcome_text = (
-            self._format_payload(outcome)
+        args_dict = arguments if isinstance(arguments, dict) else {}
+        self._summary_line = format_tool_approval_summary(
+            tool_name, args_dict, vault=vault
+        )
+        self._args_markdown = format_tool_inspection_arguments_markdown(
+            tool_name, arguments, vault=vault
+        )
+        self._outcome_markdown = format_tool_inspection_outcome_markdown(
+            tool_name, outcome, arguments=args_dict, vault=vault
+        )
+        self._args_raw = format_raw_json_value(
+            arguments if arguments is not None else {}, vault=vault
+        )
+        self._outcome_raw = (
+            format_raw_json_value(outcome, vault=vault)
             if outcome is not None
             else "(Tool is still running or awaiting completion)"
         )
+        self._arguments_text = self._args_markdown
+        self._outcome_text = self._outcome_markdown
+        self._showing_raw_json = False
         self._status = sanitize_terminal_text(status)
+
+    @property
+    def showing_raw_json(self) -> bool:
+        return self._showing_raw_json
+
+    @property
+    def args_markdown(self) -> str:
+        return self._args_markdown
+
+    @property
+    def outcome_markdown(self) -> str:
+        return self._outcome_markdown
 
     @staticmethod
     def _format_payload(payload: Any) -> str:
-        if isinstance(payload, str):
-            return sanitize_terminal_text(payload)
-        try:
-            return sanitize_terminal_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
-        except Exception:
-            return sanitize_terminal_text(str(payload))
+        return format_raw_json_value(payload)
 
     def compose(self) -> ComposeResult:
         with Vertical(id="ti-dialog"):
             yield Static(f"Tool Inspector: {self._tool_name}", id="ti-title", markup=False)
+            yield Static(self._summary_line, id="ti-summary", markup=False)
             yield Static(f"Status: {self._status}", id="ti-subtitle", markup=False)
-            yield Static("Arguments:", classes="ti-label", markup=False)
-            yield ClipboardTextArea(self._arguments_text, read_only=True, id="ti-args-view")
-            yield Static("Result / Output:", classes="ti-label", markup=False)
-            yield ClipboardTextArea(self._outcome_text, read_only=True, id="ti-output-view")
+            yield Static("Arguments", classes="ti-label", markup=False)
+            with VerticalScroll(id="ti-args-scroll"):
+                yield _InspectRenderView(
+                    build_markdown_renderable(self._args_markdown),
+                    plain_text=self._args_markdown,
+                    id="ti-args-view",
+                )
+            yield Static("Result / Output", classes="ti-label", markup=False)
+            with VerticalScroll(id="ti-output-scroll"):
+                yield _InspectRenderView(
+                    build_markdown_renderable(self._outcome_markdown),
+                    plain_text=self._outcome_markdown,
+                    id="ti-output-view",
+                )
             with Horizontal(id="ti-actions"):
+                yield Button("Show Raw JSON", id="btn-ti-toggle-raw", variant="default")
                 yield Button("Copy Arguments", id="btn-ti-copy-args")
                 yield Button("Copy Output", id="btn-ti-copy-out", variant="primary")
                 yield Button("Close", id="btn-ti-close")
@@ -4846,10 +4959,37 @@ class ToolInspectionModal(ModalScreen[None]):
     def action_cancel(self) -> None:
         self.dismiss(None)
 
+    def _sync_render_mode(self) -> None:
+        args_view = self.query_one("#ti-args-view", _InspectRenderView)
+        out_view = self.query_one("#ti-output-view", _InspectRenderView)
+        toggle_btn = self.query_one("#btn-ti-toggle-raw", Button)
+        if self._showing_raw_json:
+            self._arguments_text = self._args_raw
+            self._outcome_text = self._outcome_raw
+            args_view.set_rendered(Text(self._args_raw), plain_text=self._args_raw)
+            out_view.set_rendered(Text(self._outcome_raw), plain_text=self._outcome_raw)
+            toggle_btn.label = "Show Readable View"
+        else:
+            self._arguments_text = self._args_markdown
+            self._outcome_text = self._outcome_markdown
+            args_view.set_rendered(
+                build_markdown_renderable(self._args_markdown),
+                plain_text=self._args_markdown,
+            )
+            out_view.set_rendered(
+                build_markdown_renderable(self._outcome_markdown),
+                plain_text=self._outcome_markdown,
+            )
+            toggle_btn.label = "Show Raw JSON"
+        toggle_btn.remove_class("-active")
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
         if bid == "btn-ti-close":
             self.dismiss(None)
+        elif bid == "btn-ti-toggle-raw":
+            self._showing_raw_json = not self._showing_raw_json
+            self._sync_render_mode()
         elif bid == "btn-ti-copy-args":
             if copy_text_to_clipboard(self, self._arguments_text):
                 event.button.label = "Copied ✓"

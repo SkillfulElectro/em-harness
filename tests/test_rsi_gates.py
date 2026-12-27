@@ -36,10 +36,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 
 def test_five_module_mode_metadata_and_version_zero_new_deps() -> None:
-    assert __version__ == "0.4.4"
+    assert __version__ == "0.4.5"
     repo_root = Path(__file__).resolve().parent.parent
     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.4.4"' in pyproject_text
+    assert 'version = "0.4.5"' in pyproject_text
     # Ensure zero Docker/container/extra third-party deps were added
     assert "docker" not in pyproject_text.lower()
     assert "podman" not in pyproject_text.lower()

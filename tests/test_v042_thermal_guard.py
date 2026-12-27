@@ -25,9 +25,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 
 def test_v042_version_and_default_thermal_settings(tmp_path: Path) -> None:
-    assert __version__ == "0.4.4"
+    assert __version__ == "0.4.5"
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
-    assert 'version = "0.4.4"' in pyproject.read_text(encoding="utf-8")
+    assert 'version = "0.4.5"' in pyproject.read_text(encoding="utf-8")
 
     settings = HarnessSettings()
     assert settings.thermal_guard_enabled is False

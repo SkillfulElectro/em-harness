@@ -2491,6 +2491,7 @@ class EMHarnessApp(App[None]):
                 arguments=arguments,
                 outcome=outcome,
                 status=status,
+                vault=self.vault,
             )
         )
 

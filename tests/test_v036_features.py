@@ -44,7 +44,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 
 def test_v036_version_and_code_extraction_helpers() -> None:
-    assert __version__ == "0.4.4"
+    assert __version__ == "0.4.5"
     md = (
         "Here is Python:\n```python\nprint('hello')\n```\n"
         "And shell:\n```bash\nls -la\n```\n"

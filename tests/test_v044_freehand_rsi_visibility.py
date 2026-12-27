@@ -11,10 +11,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
 
 
 def test_v044_version_metadata() -> None:
-    assert __version__ == "0.4.4"
+    assert __version__ == "0.4.5"
     repo_root = Path(__file__).resolve().parent.parent
     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.4.4"' in pyproject_text
+    assert 'version = "0.4.5"' in pyproject_text
 
 
 def test_freehand_mode_listed_in_mode_manager(tmp_path: Path) -> None:
