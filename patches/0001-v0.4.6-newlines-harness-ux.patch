@@ -1,0 +1,2458 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 07b813f..2566b9e 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
+ 
+ [project]
+ name = "em-harness"
+-version = "0.4.5"
++version = "0.4.6"
+ description = "Cross-platform, self-evolving, multi-mode Python AI Agent TUI harness with strict security isolation"
+ readme = "README.md"
+ requires-python = ">=3.11"
+diff --git a/src/em_harness/__init__.py b/src/em_harness/__init__.py
+index 25d5b08..6e2fc44 100644
+--- a/src/em_harness/__init__.py
++++ b/src/em_harness/__init__.py
+@@ -2,5 +2,5 @@
+ 
+ from __future__ import annotations
+ 
+-__version__ = "0.4.5"
++__version__ = "0.4.6"
+ __all__ = ["__version__"]
+diff --git a/src/em_harness/llm/context.py b/src/em_harness/llm/context.py
+index ea63657..be04b13 100644
+--- a/src/em_harness/llm/context.py
++++ b/src/em_harness/llm/context.py
+@@ -23,7 +23,11 @@ from em_harness.security.secrets import SecretVault
+ # Longest-prefix-matched registry of well-known OpenAI, Anthropic, and Gemini models.
+ KNOWN_MODEL_CONTEXT_WINDOWS: dict[str, int] = {
+     # OpenAI models
++    "gpt-5.2": 400_000,
++    "gpt-5.1": 400_000,
+     "gpt-5": 400_000,
++    "gpt-5-mini": 400_000,
++    "gpt-5-nano": 400_000,
+     "gpt-4.1": 1_047_576,
+     "gpt-4.1-mini": 1_047_576,
+     "gpt-4.1-nano": 1_047_576,
+@@ -35,18 +39,28 @@ KNOWN_MODEL_CONTEXT_WINDOWS: dict[str, int] = {
+     "o3": 200_000,
+     "o1": 200_000,
+     # Anthropic models
++    "claude-opus-4-6": 1_000_000,
++    "claude-sonnet-4-6": 1_000_000,
+     "claude-opus-4": 200_000,
+     "claude-sonnet-4": 200_000,
++    "claude-haiku-4-5": 200_000,
+     "claude-3-7-sonnet": 200_000,
+     "claude-3-5-sonnet": 200_000,
+     "claude-3-5-haiku": 200_000,
+     "claude-3-opus": 200_000,
+     # Gemini models
++    "gemini-3-pro": 1_048_576,
++    "gemini-3-flash": 1_048_576,
+     "gemini-2.5-pro": 1_048_576,
+     "gemini-2.5-flash": 1_048_576,
++    "gemini-2.5-flash-lite": 1_048_576,
+     "gemini-2.0-flash": 1_048_576,
+     "gemini-1.5-pro": 2_097_152,
+     "gemini-1.5-flash": 1_048_576,
++    # Open-weight & reasoning models
++    "deepseek-reasoner": 128_000,
++    "deepseek-chat": 128_000,
++    "qwen3-coder": 262_144,
+ }
+ 
+ COMPACTION_SYSTEM_PROMPT = (
+@@ -120,6 +134,7 @@ def resolve_context_window(
+     for prefix in sorted(KNOWN_MODEL_CONTEXT_WINDOWS.keys(), key=len, reverse=True):
+         if (
+             norm.startswith(f"{prefix}-")
++            or norm.startswith(f"{prefix}.")
+             or norm.startswith(f"{prefix}:")
+             or norm.startswith(f"{prefix}@")
+         ):
+@@ -625,3 +640,133 @@ class ContextCompactor:
+             compression_ratio=compression_ratio,
+             error="",
+         )
++
++
++@dataclass(slots=True)
++class ObservationMaskStats:
++    """Telemetry from non-destructive stale tool observation masking."""
++
++    masked_count: int = 0
++    chars_saved: int = 0
++    tokens_saved: int = 0
++
++
++def format_tool_observation(
++    serialized_outcome: str,
++    *,
++    max_chars: int,
++) -> str:
++    """Apply head+tail smart truncation so trailing errors and stack traces are preserved.
++
++    Based on 2025-2026 coding-agent harness research (LangChain Deep Agents / SWE-agent):
++    head-only truncation drops trailing pytest failures, compiler diagnostics, and exit codes.
++    """
++    limit = max(256, int(max_chars))
++    if len(serialized_outcome) <= limit:
++        return serialized_outcome
++
++    head_budget = int(limit * 0.60)
++    tail_budget = max(64, int(limit * 0.35))
++    omitted_slice = serialized_outcome[head_budget : len(serialized_outcome) - tail_budget]
++    omitted_chars = len(omitted_slice)
++    omitted_lines = omitted_slice.count("\n")
++    marker = (
++        f"\n... [omitted {omitted_chars:,} chars / {omitted_lines:,} lines "
++        f"by observation_policy; head+tail preserved] ...\n"
++    )
++    if head_budget + tail_budget + len(marker) > limit:
++        shrink = (head_budget + tail_budget + len(marker)) - limit
++        head_budget = max(64, head_budget - shrink)
++    return serialized_outcome[:head_budget] + marker + serialized_outcome[-tail_budget:]
++
++
++def _is_error_tool_observation(content: str) -> bool:
++    """Return True when a serialized tool message represents an error or failure signal."""
++    if not content:
++        return False
++    stripped = content.strip()
++    if stripped.startswith("{") and stripped.endswith("}"):
++        try:
++            parsed = json.loads(stripped)
++            if isinstance(parsed, dict):
++                if parsed.get("error"):
++                    return True
++                status = str(parsed.get("status", "")).lower()
++                if status in {"error", "failed", "denied_by_user", "blocked_by_hook", "cancelled"}:
++                    return True
++                rc = parsed.get("returncode")
++                if isinstance(rc, int) and rc != 0:
++                    return True
++        except Exception:
++            pass
++    lowered = stripped[:512].lower()
++    return '"error":' in lowered or "traceback (most recent call last)" in lowered
++
++
++def mask_stale_tool_observations(
++    messages: Sequence[Message],
++    *,
++    keep_recent_tool_messages: int = 6,
++    min_mask_chars: int = 1500,
++) -> tuple[list[Message], ObservationMaskStats]:
++    """Non-destructively mask bulky stale tool outputs in the outbound LLM context.
++
++    Grounded in *The Complexity Trap: Simple Observation Masking Is as Efficient as LLM
++    Summarization* (Lindenbauer et al., NeurIPS 2025 DL4C) and Anthropic tool-result clearing:
++      - Keeps the most recent ``keep_recent_tool_messages`` tool outputs verbatim.
++      - Keeps short outputs (< ``min_mask_chars``) and ALL error/failure outputs intact so
++        failure signals are never obscured.
++      - Replaces older bulky successful tool outputs with a compact stub in a shallow copy,
++        leaving the stored conversation history 100% lossless.
++    """
++    keep_n = max(1, int(keep_recent_tool_messages))
++    min_chars = max(256, int(min_mask_chars))
++
++    tool_indices = [idx for idx, m in enumerate(messages) if m.role == "tool"]
++    if len(tool_indices) <= keep_n:
++        return list(messages), ObservationMaskStats()
++
++    maskable_indices = set(tool_indices[:-keep_n])
++    masked_out: list[Message] = []
++    masked_count = 0
++    chars_saved = 0
++
++    for idx, msg in enumerate(messages):
++        if (
++            idx in maskable_indices
++            and len(msg.content) >= min_chars
++            and not _is_error_tool_observation(msg.content)
++        ):
++            orig_len = len(msg.content)
++            orig_tok = estimate_tokens(msg.content)
++            tname = sanitize_terminal_text(msg.tool_name or "tool")
++            stub = (
++                f"[Observation masked: {tname} output ({orig_len:,} chars / ~{orig_tok:,} tok) "
++                f"omitted to prevent context rot — re-invoke tool if needed]"
++            )
++            if len(stub) < orig_len:
++                masked_out.append(
++                    Message(
++                        role=msg.role,
++                        content=stub,
++                        thinking=msg.thinking,
++                        tool_calls=list(msg.tool_calls),
++                        tool_call_id=msg.tool_call_id,
++                        tool_name=msg.tool_name,
++                        id=msg.id,
++                        edited=msg.edited,
++                        stats=dict(msg.stats),
++                        attachments=list(msg.attachments),
++                    )
++                )
++                masked_count += 1
++                chars_saved += orig_len - len(stub)
++                continue
++        masked_out.append(msg)
++
++    stats = ObservationMaskStats(
++        masked_count=masked_count,
++        chars_saved=chars_saved,
++        tokens_saved=(chars_saved + 3) // 4 if chars_saved > 0 else 0,
++    )
++    return masked_out, stats
+diff --git a/src/em_harness/modes/builtin.py b/src/em_harness/modes/builtin.py
+index a0ab1d1..0167712 100644
+--- a/src/em_harness/modes/builtin.py
++++ b/src/em_harness/modes/builtin.py
+@@ -55,7 +55,9 @@ Built-in Shell Tool:
+   - `shell(command, cwd?)` — run tests, linters, compilers, git status/diff, and scripts
+     inside `${workspace}` to reproduce issues and verify bug fixes (runs without timeout; cancellable via Stop).
+ 
+-Built-in Web Fetch & MarkItDown Tools (zero MCP servers):
++Built-in Web Search, Fetch & MarkItDown Tools (zero MCP servers):
++  - `web_search(query, engine?, max_results?, timeout_seconds?)` — keyless public web search powered by
++    `fetch` (Brave Search primary with automatic fallback to DuckDuckGo HTML/Lite and Mojeek).
+   - `fetch(url, max_length?, start_index?, timeout_seconds?)` — fetch HTTP(S) URLs and convert HTML or
+     documents into clean Markdown via MarkItDown.
+   - `markitdown(path?, uri?, max_length?, start_index?, timeout_seconds?)` — convert local workspace
+@@ -97,7 +99,7 @@ Required schemas when creating a new mode or tool:
+      {"name": "coder", "description": "...", "allowed_capabilities": ["fs:read_workspace", "fs:list_workspace"],
+       "enabled_builtin_tools": ["markitdown", "inspect_document", "create_docx"]}
+      Valid host capabilities: "fs:read_workspace", "fs:write_workspace", "fs:list_workspace", "doc:inspect", "doc:author".
+-     Optional `enabled_builtin_tools` may include built-in tools (`markitdown`, `fetch`, `shell`, filesystem tools,
++     Optional `enabled_builtin_tools` may include built-in tools (`markitdown`, `fetch`, `web_search`, `shell`, filesystem tools,
+      and any built-in Document/Presentation/Spreadsheet/PDF/OCR tool such as `inspect_document`, `extract_document_text`,
+      `create_docx`, `read_docx`, `edit_docx`, `create_presentation`, `create_workbook`, `read_pdf`, `ocr_image`, `ocr_pdf`,
+      `extract_scanned_document_text`).
+diff --git a/src/em_harness/modes/manager.py b/src/em_harness/modes/manager.py
+index 0f82345..b9e5eee 100644
+--- a/src/em_harness/modes/manager.py
++++ b/src/em_harness/modes/manager.py
+@@ -16,6 +16,11 @@ from typing import Any
+ from em_harness.attachments import hydrate_messages_attachments
+ from em_harness.llm.base import LLMProvider, Message, StreamChunk, ToolCall, ToolDefinition
+ from em_harness.llm.caching import canonicalize_tool_definitions
++from em_harness.llm.context import (
++    ObservationMaskStats,
++    format_tool_observation,
++    mask_stale_tool_observations,
++)
+ from em_harness.llm.conversation import (
+     DeleteMessageResult,
+     EditMessageResult,
+@@ -59,6 +64,7 @@ from em_harness.security.sanitizer import sanitize_terminal_text
+ from em_harness.security.secrets import SecretVault
+ from em_harness.security.staging import StagingBuffer
+ from em_harness.tools.fetch import FETCH_TOOL_DEFINITION, run_fetch_tool
++from em_harness.tools.web_search import WEB_SEARCH_TOOL_DEFINITION, run_web_search_tool
+ from em_harness.tools.documents import DocumentToolkit
+ from em_harness.tools.codegraph import CODEGRAPH_TOOLS, CodeGraphToolkit
+ from em_harness.tools.filesystem import FilesystemToolkit
+@@ -110,6 +116,9 @@ class AgentTurnResult:
+     usage: dict[str, int] = field(default_factory=dict)
+     meter_snapshot: dict[str, Any] = field(default_factory=dict)
+     learning_nudge: str = ""
++    masked_observations: int = 0
++    masked_tokens_saved: int = 0
++    loop_guard_triggered: bool = False
+ 
+ 
+ class ModeManager:
+@@ -162,6 +171,7 @@ class ModeManager:
+         self._session_search: SessionSearchIndex | None = None
+         self._turn_meter: TurnMeter | None = None
+         self._learning_nudger: LearningLoopNudger = LearningLoopNudger()
++        self._last_mask_stats: ObservationMaskStats = ObservationMaskStats()
+         self.active_mode: ModeBundle = self.load_mode("base")
+ 
+     def _get_mode_lifecycle_lock(self) -> asyncio.Lock:
+@@ -359,6 +369,7 @@ class ModeManager:
+         defs: dict[str, ToolDefinition] = {
+             MARKITDOWN_TOOL_DEFINITION.name: MARKITDOWN_TOOL_DEFINITION,
+             FETCH_TOOL_DEFINITION.name: FETCH_TOOL_DEFINITION,
++            WEB_SEARCH_TOOL_DEFINITION.name: WEB_SEARCH_TOOL_DEFINITION,
+             SHELL_TOOL_DEFINITION.name: SHELL_TOOL_DEFINITION,
+             SPAWN_SUBAGENT_TOOL_DEFINITION.name: SPAWN_SUBAGENT_TOOL_DEFINITION,
+         }
+@@ -913,7 +924,7 @@ class ModeManager:
+         name = mode_name.strip().lower()
+         if name == "agent":
+             return (
+-                tool_name in {"markitdown", "fetch", "shell"}
++                tool_name in {"markitdown", "fetch", "web_search", "shell"}
+                 or tool_name in self._get_fs_toolkit().tool_names
+                 or tool_name in CODEGRAPH_TOOLS
+                 or tool_name in TODO_TOOLS
+@@ -1163,7 +1174,7 @@ class ModeManager:
+         seen_tools: set[str] = set()
+ 
+         if name == "agent":
+-            for tname in ("markitdown", "fetch", "shell"):
++            for tname in ("markitdown", "fetch", "web_search", "shell"):
+                 tool_items.append((tname, "built-in", tname not in disabled_tools))
+                 seen_tools.add(tname)
+             for td in self._get_fs_toolkit().get_tool_definitions():
+@@ -1203,7 +1214,7 @@ class ModeManager:
+                     tool_items.append((tname, "built-in fs", tname not in disabled_tools))
+                     seen_tools.add(tname)
+             # Optional built-in tools (fetch, shell, extra fs) toggleable on documents mode
+-            for tname in ("fetch", "shell"):
++            for tname in ("fetch", "web_search", "shell"):
+                 if tname not in seen_tools:
+                     is_on = (tname in enabled_builtins) and (tname not in disabled_tools)
+                     tool_items.append((tname, "built-in", is_on))
+@@ -1231,7 +1242,7 @@ class ModeManager:
+                 tool_items.append((tname, "custom tool", tname not in disabled_tools))
+                 seen_tools.add(tname)
+             # Optional built-in tools (markitdown, fetch, shell, filesystem, documents) toggleable without MCP!
+-            for tname in ("markitdown", "fetch", "shell"):
++            for tname in ("markitdown", "fetch", "web_search", "shell"):
+                 if tname not in seen_tools:
+                     is_on = (tname in enabled_builtins) and (tname not in disabled_tools)
+                     tool_items.append((tname, "built-in", is_on))
+@@ -1927,6 +1938,7 @@ class ModeManager:
+                 _append_if_enabled(td)
+             _append_if_enabled(SHELL_TOOL_DEFINITION)
+             _append_if_enabled(FETCH_TOOL_DEFINITION)
++            _append_if_enabled(WEB_SEARCH_TOOL_DEFINITION)
+             _append_if_enabled(MARKITDOWN_TOOL_DEFINITION)
+             _append_if_enabled(MEMORY_MANAGE_TOOL_DEFINITION)
+             _append_if_enabled(SKILL_MANAGE_TOOL_DEFINITION)
+@@ -2156,7 +2168,7 @@ class ModeManager:
+ 
+         # Built-in filesystem / async tools (agent mode or explicitly enabled in custom/base mode)
+         if self._is_builtin_tool_allowed_in_active_mode(name):
+-            if name in {"shell", "fetch", "markitdown"}:
++            if name in {"shell", "fetch", "web_search", "markitdown"}:
+                 raise RuntimeError(f"Tool {name!r} requires async execution via execute_tool_call_async().")
+             cg = self._get_codegraph_toolkit()
+             if name in cg.tool_names:
+@@ -2393,6 +2405,12 @@ class ModeManager:
+                     vault=self.vault,
+                     transport=fetch_transport,
+                 )
++            if call.name == "web_search":
++                return await run_web_search_tool(
++                    arguments=args,
++                    vault=self.vault,
++                    transport=fetch_transport,
++                )
+             if call.name == "markitdown":
+                 return await run_markitdown_tool(
+                     workspace=self.workspace,
+@@ -2469,6 +2487,8 @@ class ModeManager:
+         effective_max_rounds = min(max(1, max_rounds), max(1, loop_policy.max_rounds))
+         consecutive_tool_errors = 0
+         gate_retries_used = 0
++        tool_call_sig_counts: dict[str, int] = {}
++        self._last_mask_stats = ObservationMaskStats()
+         hook_mgr = self.get_hook_manager()
+         plugin_hooks = self.get_plugin_registry().enabled_hooks()
+         if plugin_hooks:
+@@ -2484,6 +2504,20 @@ class ModeManager:
+             if on_round_start:
+                 on_round_start(round_idx)
+ 
++            if obs_policy.enable_observation_masking:
++                outbound_messages, mask_stats = mask_stale_tool_observations(
++                    self.conversation,
++                    keep_recent_tool_messages=obs_policy.keep_recent_tool_outputs,
++                    min_mask_chars=obs_policy.mask_tool_output_min_chars,
++                )
++                self._last_mask_stats = mask_stats
++                if mask_stats.masked_count > 0:
++                    result.masked_observations = mask_stats.masked_count
++                    result.masked_tokens_saved = mask_stats.tokens_saved
++            else:
++                outbound_messages = self.conversation
++                self._last_mask_stats = ObservationMaskStats()
++
+             round_started_at = time.monotonic()
+             if stream:
+                 def _safe_chunk(chunk: StreamChunk) -> None:
+@@ -2514,14 +2548,14 @@ class ModeManager:
+ 
+                 response = await provider.stream_complete(
+                     system_prompt=self.compose_system_prompt(),
+-                    messages=self.conversation,
++                    messages=outbound_messages,
+                     tools=self.get_available_tools(),
+                     on_chunk=_safe_chunk,
+                 )
+             else:
+                 response = await provider.complete(
+                     system_prompt=self.compose_system_prompt(),
+-                    messages=self.conversation,
++                    messages=outbound_messages,
+                     tools=self.get_available_tools(),
+                 )
+             round_elapsed = max(0.001, time.monotonic() - round_started_at)
+@@ -2711,12 +2745,10 @@ class ModeManager:
+                     result.tool_events.append({"tool": call.name, "outcome": outcome})
+                     if on_tool_event:
+                         on_tool_event(call.name, outcome)
+-                    serialized_outcome = json.dumps(outcome, ensure_ascii=False)
+-                    if len(serialized_outcome) > obs_policy.max_tool_output_chars:
+-                        serialized_outcome = (
+-                            serialized_outcome[: obs_policy.max_tool_output_chars]
+-                            + "... [truncated by observation_policy]"
+-                        )
++                    serialized_outcome = format_tool_observation(
++                        json.dumps(outcome, ensure_ascii=False),
++                        max_chars=obs_policy.max_tool_output_chars,
++                    )
+                     if isinstance(outcome, dict) and outcome.get("error"):
+                         consecutive_tool_errors += 1
+                     else:
+@@ -2944,12 +2976,10 @@ class ModeManager:
+                 if on_tool_event:
+                     on_tool_event(call.name, outcome)
+ 
+-                serialized_outcome = json.dumps(outcome, ensure_ascii=False)
+-                if len(serialized_outcome) > obs_policy.max_tool_output_chars:
+-                    serialized_outcome = (
+-                        serialized_outcome[: obs_policy.max_tool_output_chars]
+-                        + "... [truncated by observation_policy]"
+-                    )
++                serialized_outcome = format_tool_observation(
++                    json.dumps(outcome, ensure_ascii=False),
++                    max_chars=obs_policy.max_tool_output_chars,
++                )
+                 if isinstance(outcome, dict) and outcome.get("error"):
+                     consecutive_tool_errors += 1
+                 else:
+@@ -2966,6 +2996,49 @@ class ModeManager:
+                 if on_message_appended:
+                     on_message_appended(tool_msg)
+ 
++            if loop_policy.enable_loop_guard and response.tool_calls:
++                repeated_tools: list[str] = []
++                hard_loop_stop = False
++                for _tc in response.tool_calls:
++                    try:
++                        _sig_args = json.dumps(
++                            _tc.arguments or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False
++                        )
++                    except Exception:
++                        _sig_args = str(_tc.arguments or {})
++                    _sig = f"{_tc.name}:{_sig_args}"
++                    _cnt = tool_call_sig_counts.get(_sig, 0) + 1
++                    tool_call_sig_counts[_sig] = _cnt
++                    if _cnt > loop_policy.max_identical_tool_calls:
++                        hard_loop_stop = True
++                        repeated_tools.append(_tc.name)
++                    elif _cnt == loop_policy.max_identical_tool_calls:
++                        repeated_tools.append(_tc.name)
++                if hard_loop_stop:
++                    result.loop_guard_triggered = True
++                    if not result.final_text:
++                        unique_names = ", ".join(dict.fromkeys(repeated_tools))
++                        result.final_text = (
++                            f"[Harness Loop Guard] Stopped repeated identical tool call(s) ({unique_names}) "
++                            f"after exceeding {loop_policy.max_identical_tool_calls} executions."
++                        )
++                    break
++                if repeated_tools:
++                    result.loop_guard_triggered = True
++                    unique_names = ", ".join(dict.fromkeys(repeated_tools))
++                    guard_msg = Message(
++                        role="user",
++                        content=(
++                            f"[Harness Loop Guard] You have called `{unique_names}` with identical arguments "
++                            f"{loop_policy.max_identical_tool_calls} times in this turn. Do not repeat the same "
++                            f"call again — either use the results already in context or try a different strategy."
++                        ),
++                        id=new_message_id(),
++                    )
++                    self.conversation.append(guard_msg)
++                    if on_message_appended:
++                        on_message_appended(guard_msg)
++
+             if (
+                 loop_policy.stop_on_repeated_error
+                 and consecutive_tool_errors >= loop_policy.max_consecutive_tool_errors
+diff --git a/src/em_harness/modes/models.py b/src/em_harness/modes/models.py
+index c6ef6d4..03be05b 100644
+--- a/src/em_harness/modes/models.py
++++ b/src/em_harness/modes/models.py
+@@ -10,19 +10,24 @@ from pydantic import BaseModel, Field
+ 
+ 
+ class LoopPolicyConfig(BaseModel):
+-    """ModularRSI Module 1 (Agent Loop): controls round budget and error-loop stops."""
++    """ModularRSI Module 1 (Agent Loop): controls round budget, doom-loop guards, and error stops."""
+ 
+     max_rounds: int = Field(default=24, ge=1, le=64)
+     max_consecutive_tool_errors: int = Field(default=4, ge=1, le=20)
+     stop_on_repeated_error: bool = True
++    enable_loop_guard: bool = True
++    max_identical_tool_calls: int = Field(default=3, ge=2, le=10)
+ 
+ 
+ class ObservationPolicyConfig(BaseModel):
+-    """ModularRSI Module 3 (Observation): controls tool output truncation and sanitization."""
++    """ModularRSI Module 3 (Observation): controls head+tail truncation, masking, and sanitization."""
+ 
+     max_tool_output_chars: int = Field(default=32_768, ge=512, le=131_072)
+     redact_secrets: bool = True
+     strip_ansi: bool = True
++    enable_observation_masking: bool = True
++    keep_recent_tool_outputs: int = Field(default=6, ge=1, le=32)
++    mask_tool_output_min_chars: int = Field(default=1500, ge=256, le=32_768)
+ 
+ 
+ class ContextPolicyConfig(BaseModel):
+diff --git a/src/em_harness/security/approval.py b/src/em_harness/security/approval.py
+index 8386fdb..5af1fcf 100644
+--- a/src/em_harness/security/approval.py
++++ b/src/em_harness/security/approval.py
+@@ -601,6 +601,13 @@ def classify_tool_call(
+             reason="Read-only HTTP(S) fetch converted via MarkItDown",
+         )
+ 
++    if tool_name == "web_search":
++        return ToolSafetyInfo(
++            risk="network",
++            is_safe=True,
++            reason="Read-only public web search via built-in fetch tool",
++        )
++
+     if tool_name == "markitdown":
+         target = str(args.get("uri") or args.get("path") or "").strip()
+         is_net = target.lower().startswith(("http://", "https://"))
+diff --git a/src/em_harness/tools/__init__.py b/src/em_harness/tools/__init__.py
+index 64a9e88..daddd4c 100644
+--- a/src/em_harness/tools/__init__.py
++++ b/src/em_harness/tools/__init__.py
+@@ -9,6 +9,7 @@ from em_harness.tools.documents import (
+     DocumentToolkit,
+ )
+ from em_harness.tools.fetch import FETCH_TOOL_DEFINITION, run_fetch_tool
++from em_harness.tools.web_search import WEB_SEARCH_TOOL_DEFINITION, run_web_search_tool
+ from em_harness.tools.filesystem import FilesystemToolkit
+ from em_harness.tools.markitdown_tool import MARKITDOWN_TOOL_DEFINITION, run_markitdown_tool
+ from em_harness.tools.shell import SHELL_TOOL_DEFINITION, run_shell_tool
+@@ -31,8 +32,10 @@ __all__ = [
+     "SPAWN_SUBAGENT_TOOL_DEFINITION",
+     "TODO_TOOLS",
+     "TodoToolkit",
++    "WEB_SEARCH_TOOL_DEFINITION",
+     "run_spawn_subagent_tool",
+     "run_fetch_tool",
+     "run_markitdown_tool",
+     "run_shell_tool",
++    "run_web_search_tool",
+ ]
+diff --git a/src/em_harness/tools/web_search.py b/src/em_harness/tools/web_search.py
+new file mode 100644
+index 0000000..7fc57b5
+--- /dev/null
++++ b/src/em_harness/tools/web_search.py
+@@ -0,0 +1,484 @@
++"""Built-in keyless web search tool powered by the harness ``fetch`` tool.
++
++Uses server-rendered HTML search endpoints fetched through :func:`run_fetch_tool`
++(so all SSRF guards, MarkItDown HTML->Markdown conversion, secret redaction, and
++terminal sanitization apply uniformly) with automatic fallback across engines when
++an upstream rate-limits (HTTP 429) or returns an anti-bot challenge (e.g. HTTP 202).
++"""
++
++from __future__ import annotations
++
++import re
++from dataclasses import dataclass
++from typing import Any
++from urllib.parse import parse_qs, quote_plus, unquote, urlparse
++
++import httpx
++
++from em_harness.llm.base import ToolDefinition
++from em_harness.security.sanitizer import sanitize_terminal_text
++from em_harness.security.secrets import SecretVault
++from em_harness.tools.fetch import run_fetch_tool
++
++
++@dataclass(frozen=True)
++class SearchEngineSpec:
++    """Configuration for a keyless HTML search engine endpoint."""
++
++    name: str
++    label: str
++    url_template: str
++    internal_hosts: tuple[str, ...]
++
++
++SEARCH_ENGINES: dict[str, SearchEngineSpec] = {
++    "brave": SearchEngineSpec(
++        name="brave",
++        label="Brave Search",
++        url_template="https://search.brave.com/search?q={query}&source=web",
++        internal_hosts=(
++            "brave.com",
++            "search.brave.com",
++            "imgs.search.brave.com",
++            "cdn.search.brave.com",
++            "tiles.search.brave.com",
++        ),
++    ),
++    "duckduckgo": SearchEngineSpec(
++        name="duckduckgo",
++        label="DuckDuckGo HTML",
++        url_template="https://html.duckduckgo.com/html/?q={query}",
++        internal_hosts=(
++            "duckduckgo.com",
++            "html.duckduckgo.com",
++            "lite.duckduckgo.com",
++            "duck.com",
++        ),
++    ),
++    "duckduckgo_lite": SearchEngineSpec(
++        name="duckduckgo_lite",
++        label="DuckDuckGo Lite",
++        url_template="https://lite.duckduckgo.com/lite/?q={query}",
++        internal_hosts=(
++            "duckduckgo.com",
++            "html.duckduckgo.com",
++            "lite.duckduckgo.com",
++            "duck.com",
++        ),
++    ),
++    "mojeek": SearchEngineSpec(
++        name="mojeek",
++        label="Mojeek",
++        url_template="https://www.mojeek.com/search?q={query}",
++        internal_hosts=(
++            "mojeek.com",
++            "www.mojeek.com",
++        ),
++    ),
++}
++
++DEFAULT_ENGINE_ORDER: tuple[str, ...] = ("brave", "duckduckgo", "duckduckgo_lite", "mojeek")
++
++DEFAULT_MAX_RESULTS = 8
++MAX_ALLOWED_RESULTS = 20
++DEFAULT_SEARCH_TIMEOUT = 15.0
++SEARCH_FETCH_MAX_LENGTH = 40_000
++
++_MD_LINK_RE = re.compile(r"(?<!!)\[([^\[\]\n]{2,300})\]\(([^()\s]+)\)")
++_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
++_MD_INLINE_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
++
++_CHALLENGE_MARKERS: tuple[str, ...] = (
++    "unfortunately, bots use duckduckgo",
++    "bots use duckduckgo too",
++    "select all squares containing",
++    "anomaly.js",
++    "verify you are human",
++    "are you a robot",
++    "please complete the captcha",
++    "enable javascript to continue",
++    "too many requests",
++    "rate limit exceeded",
++    "automated queries",
++    "unusual traffic from your computer",
++)
++
++_NAV_TITLES: frozenset[str] = frozenset(
++    {
++        "all",
++        "images",
++        "videos",
++        "news",
++        "maps",
++        "shopping",
++        "more",
++        "next",
++        "previous",
++        "prev",
++        "back",
++        "cached",
++        "similar",
++        "feedback",
++        "privacy",
++        "terms",
++        "settings",
++        "sign in",
++        "log in",
++        "skip to content",
++        "learn more",
++        "about",
++        "help",
++        "brave search",
++        "duckduckgo",
++        "mojeek",
++    }
++)
++
++
++WEB_SEARCH_TOOL_DEFINITION = ToolDefinition(
++    name="web_search",
++    description=(
++        "Search the public web without API keys using EM Harness's built-in `fetch` tool. "
++        "Queries server-rendered HTML search endpoints (Brave Search primary, with automatic fallback "
++        "to DuckDuckGo HTML, DuckDuckGo Lite, and Mojeek on HTTP 202/429/challenge responses) "
++        "and returns structured titles, URLs, and snippets."
++    ),
++    input_schema={
++        "type": "object",
++        "properties": {
++            "query": {
++                "type": "string",
++                "description": "Search query string.",
++            },
++            "engine": {
++                "type": "string",
++                "enum": ["auto", "brave", "duckduckgo", "duckduckgo_lite", "mojeek"],
++                "description": (
++                    "Search engine to query. 'auto' (default) tries Brave Search first and falls back "
++                    "to DuckDuckGo HTML, DuckDuckGo Lite, and Mojeek if rate-limited or challenged."
++                ),
++            },
++            "max_results": {
++                "type": "integer",
++                "description": f"Maximum number of results to return (default {DEFAULT_MAX_RESULTS}, max {MAX_ALLOWED_RESULTS}).",
++            },
++            "timeout_seconds": {
++                "type": "number",
++                "description": f"Per-engine HTTP fetch timeout in seconds (default {DEFAULT_SEARCH_TIMEOUT}).",
++            },
++        },
++        "required": ["query"],
++    },
++)
++
++
++def build_search_url(query: str, engine: str = "brave") -> str:
++    """Build the GET search URL for ``query`` on the named search engine."""
++    cleaned = query.strip()
++    if not cleaned:
++        raise ValueError("Search query must not be empty.")
++    spec = SEARCH_ENGINES.get(engine)
++    if spec is None:
++        supported = ", ".join(sorted(SEARCH_ENGINES))
++        raise ValueError(f"Unsupported search engine '{engine}'. Supported: {supported}.")
++    return spec.url_template.format(query=quote_plus(cleaned))
++
++
++def unwrap_result_url(raw_url: str) -> str:
++    """Normalize a Markdown link target and unwrap DuckDuckGo redirect URLs."""
++    url = raw_url.strip().strip("<>")
++    if not url:
++        return ""
++    if url.startswith("//"):
++        url = "https:" + url
++
++    parsed = urlparse(url)
++    if parsed.scheme not in ("http", "https"):
++        return ""
++
++    host = (parsed.hostname or "").lower()
++    if host.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
++        qs = parse_qs(parsed.query)
++        uddg = qs.get("uddg")
++        if uddg and uddg[0]:
++            unwrapped = unquote(uddg[0]).strip()
++            inner = urlparse(unwrapped)
++            if inner.scheme in ("http", "https") and inner.netloc:
++                return unwrapped
++        return ""
++
++    if not parsed.netloc:
++        return ""
++    return url
++
++
++def _is_internal_host(url: str, internal_hosts: tuple[str, ...]) -> bool:
++    host = (urlparse(url).hostname or "").lower()
++    if not host:
++        return True
++    for internal in internal_hosts:
++        if host == internal or host.endswith("." + internal):
++            return True
++    return False
++
++
++def _is_challenge_or_blocked(status_code: int, content: str) -> str | None:
++    """Return a human-readable block reason if the response is a rate-limit or bot challenge."""
++    if status_code == 202:
++        return "HTTP 202 anti-bot challenge"
++    if status_code == 429:
++        return "HTTP 429 rate limited"
++    if status_code >= 400:
++        return f"HTTP {status_code}"
++
++    lowered = content.lower()
++    for marker in _CHALLENGE_MARKERS:
++        if marker in lowered:
++            return f"anti-bot challenge ({marker})"
++    if len(content.strip()) < 1500 and "access denied" in lowered:
++        return "access denied"
++    return None
++
++
++def _clean_snippet_text(text: str, *, max_chars: int = 280) -> str:
++    cleaned = _MD_IMAGE_RE.sub("", text)
++    cleaned = _MD_INLINE_LINK_RE.sub(r"\1", cleaned)
++    cleaned = re.sub(r"[*_`#>|]+", " ", cleaned)
++    cleaned = re.sub(r"\s+", " ", cleaned).strip()
++    if len(cleaned) > max_chars:
++        cleaned = cleaned[: max_chars - 1].rstrip() + "…"
++    return cleaned
++
++
++def _clean_title(title: str) -> str:
++    cleaned = _MD_IMAGE_RE.sub("", title)
++    cleaned = re.sub(r"[*_`]+", "", cleaned)
++    cleaned = re.sub(r"\s+", " ", cleaned).strip()
++    return cleaned
++
++
++def parse_search_results_from_markdown(
++    markdown_text: str,
++    *,
++    engine: str,
++    max_results: int = DEFAULT_MAX_RESULTS,
++) -> list[dict[str, str]]:
++    """Extract structured ``{title, url, snippet}`` results from MarkItDown output."""
++    spec = SEARCH_ENGINES.get(engine)
++    internal_hosts = spec.internal_hosts if spec is not None else ()
++    lines = markdown_text.splitlines()
++    results: list[dict[str, str]] = []
++    seen_urls: set[str] = set()
++
++    for idx, line in enumerate(lines):
++        if len(results) >= max_results:
++            break
++        matches = list(_MD_LINK_RE.finditer(line))
++        if not matches:
++            continue
++
++        for match in matches:
++            if len(results) >= max_results:
++                break
++            raw_title, raw_url = match.group(1), match.group(2)
++            url = unwrap_result_url(raw_url)
++            if not url or _is_internal_host(url, internal_hosts):
++                continue
++
++            title = _clean_title(raw_title)
++            if len(title) < 3 or title.lower() in _NAV_TITLES:
++                continue
++            # Skip raw URL-only breadcrumb links when we already have or will get a title
++            if title.startswith(("http://", "https://")) and len(title) > 80:
++                title = title[:80].rstrip() + "…"
++
++            norm_key = url.rstrip("/").lower()
++            if norm_key in seen_urls:
++                continue
++            seen_urls.add(norm_key)
++
++            # Gather snippet from trailing text on the same line or the next 1-2 prose lines
++            snippet_parts: list[str] = []
++            trailing = line[match.end() :].strip(" -:|–—\t")
++            if trailing and not _MD_LINK_RE.search(trailing):
++                snippet_parts.append(trailing)
++
++            if not snippet_parts:
++                for offset in (1, 2, 3):
++                    if idx + offset >= len(lines):
++                        break
++                    nxt = lines[idx + offset].strip()
++                    if not nxt:
++                        if snippet_parts:
++                            break
++                        continue
++                    if nxt.startswith("#") or _MD_LINK_RE.search(nxt):
++                        break
++                    # Skip bare domain breadcrumbs (e.g., "docs.python.org › 3 › library")
++                    if "›" in nxt and len(nxt) < 90 and " " not in nxt.replace(" › ", ""):
++                        continue
++                    snippet_parts.append(nxt)
++                    if sum(len(p) for p in snippet_parts) >= 220:
++                        break
++
++            snippet = _clean_snippet_text(" ".join(snippet_parts))
++            results.append({"title": title, "url": url, "snippet": snippet})
++
++    return results
++
++
++def _format_results_markdown(
++    *,
++    query: str,
++    engine_label: str,
++    search_url: str,
++    results: list[dict[str, str]],
++) -> str:
++    lines = [
++        f"Web search results for: {query}",
++        f"Engine: {engine_label} ({search_url})",
++        "",
++    ]
++    for i, item in enumerate(results, start=1):
++        lines.append(f"{i}. [{item['title']}]({item['url']})")
++        if item.get("snippet"):
++            lines.append(f"   {item['snippet']}")
++    return "\n".join(lines)
++
++
++async def run_web_search_tool(
++    *,
++    arguments: dict[str, Any],
++    vault: SecretVault,
++    transport: httpx.AsyncBaseTransport | None = None,
++) -> dict[str, Any]:
++    """Execute a keyless web search via :func:`run_fetch_tool` with automatic fallback."""
++    query = str(arguments.get("query") or "").strip()
++    if not query:
++        return {"error": "Missing required 'query' argument."}
++
++    engine_arg = str(arguments.get("engine") or "auto").strip().lower()
++    if engine_arg == "auto":
++        engine_order: tuple[str, ...] = DEFAULT_ENGINE_ORDER
++    elif engine_arg in SEARCH_ENGINES:
++        engine_order = (engine_arg,)
++    else:
++        supported = ", ".join(["auto", *sorted(SEARCH_ENGINES)])
++        return {"error": f"Unsupported engine '{engine_arg}'. Supported values: {supported}."}
++
++    try:
++        max_results = max(1, min(int(arguments.get("max_results", DEFAULT_MAX_RESULTS)), MAX_ALLOWED_RESULTS))
++    except (TypeError, ValueError):
++        max_results = DEFAULT_MAX_RESULTS
++
++    try:
++        timeout_seconds = max(1.0, min(float(arguments.get("timeout_seconds", DEFAULT_SEARCH_TIMEOUT)), 60.0))
++    except (TypeError, ValueError):
++        timeout_seconds = DEFAULT_SEARCH_TIMEOUT
++
++    attempted: list[dict[str, Any]] = []
++
++    for engine_name in engine_order:
++        spec = SEARCH_ENGINES[engine_name]
++        search_url = build_search_url(query, engine=engine_name)
++        try:
++            fetched = await run_fetch_tool(
++                arguments={
++                    "url": search_url,
++                    "max_length": SEARCH_FETCH_MAX_LENGTH,
++                    "start_index": 0,
++                    "timeout_seconds": timeout_seconds,
++                },
++                vault=vault,
++                transport=transport,
++            )
++        except Exception as exc:
++            attempted.append(
++                {
++                    "engine": engine_name,
++                    "url": search_url,
++                    "status": "error",
++                    "reason": vault.redact(str(exc)),
++                }
++            )
++            continue
++
++        if "error" in fetched:
++            attempted.append(
++                {
++                    "engine": engine_name,
++                    "url": search_url,
++                    "status": "error",
++                    "reason": str(fetched["error"]),
++                }
++            )
++            continue
++
++        status_code = int(fetched.get("status_code", 200))
++        content = str(fetched.get("content") or "")
++        block_reason = _is_challenge_or_blocked(status_code, content)
++        if block_reason is not None:
++            attempted.append(
++                {
++                    "engine": engine_name,
++                    "url": search_url,
++                    "status_code": status_code,
++                    "status": "blocked",
++                    "reason": block_reason,
++                }
++            )
++            continue
++
++        results = parse_search_results_from_markdown(
++            content,
++            engine=engine_name,
++            max_results=max_results,
++        )
++        if not results:
++            attempted.append(
++                {
++                    "engine": engine_name,
++                    "url": search_url,
++                    "status_code": status_code,
++                    "status": "empty",
++                    "reason": "no parseable search results in fetched page",
++                }
++            )
++            continue
++
++        attempted.append(
++            {
++                "engine": engine_name,
++                "url": search_url,
++                "status_code": status_code,
++                "status": "ok",
++                "result_count": len(results),
++            }
++        )
++        formatted = _format_results_markdown(
++            query=query,
++            engine_label=spec.label,
++            search_url=search_url,
++            results=results,
++        )
++        formatted = sanitize_terminal_text(vault.redact(formatted))
++        return {
++            "query": query,
++            "engine_used": engine_name,
++            "engine_label": spec.label,
++            "search_url": search_url,
++            "status_code": status_code,
++            "attempted_engines": attempted,
++            "result_count": len(results),
++            "results": results,
++            "content": formatted,
++        }
++
++    tried = ", ".join(item["engine"] for item in attempted)
++    return {
++        "error": f"Web search returned no usable results across attempted engines ({tried}).",
++        "query": query,
++        "attempted_engines": attempted,
++        "result_count": 0,
++        "results": [],
++    }
+diff --git a/src/em_harness/tui/app.py b/src/em_harness/tui/app.py
+index d13d343..36cf596 100644
+--- a/src/em_harness/tui/app.py
++++ b/src/em_harness/tui/app.py
+@@ -221,6 +221,26 @@ class EMHarnessApp(App[None]):
+         background: #2563eb;
+         color: #ffffff;
+     }
++    #btn-jump-bottom {
++        height: 1;
++        min-height: 1;
++        max-height: 1;
++        width: auto;
++        min-width: 10;
++        padding: 0 1;
++        margin-left: 1;
++        border: none;
++        background: #1e293b;
++        color: #38bdf8;
++        display: none;
++    }
++    #btn-jump-bottom.visible {
++        display: block;
++    }
++    #btn-jump-bottom:hover {
++        background: #0284c7;
++        color: #ffffff;
++    }
+     #composer-attachments {
+         height: auto;
+         width: 100%;
+@@ -532,6 +552,11 @@ class EMHarnessApp(App[None]):
+             with Vertical(id="composer-dock"):
+                 with Horizontal(id="composer-meta-bar"):
+                     yield Static(self._format_composer_meta(), id="composer-meta-text", markup=False)
++                    yield CompactActionButton(
++                        "↓ Latest",
++                        id="btn-jump-bottom",
++                        tooltip="Jump to latest output and re-enable live auto-scroll",
++                    )
+                     yield CompactActionButton(
+                         "Attach File",
+                         id="btn-attach",
+@@ -638,9 +663,20 @@ class EMHarnessApp(App[None]):
+             if self._pending_attachments
+             else ""
+         )
++        draft_part = ""
++        if self.is_running:
++            try:
++                draft_text = self.query_one("#prompt-input", PromptTextArea).value
++                if draft_text.strip():
++                    n_lines = draft_text.count("\n") + 1
++                    est_tok = max(1, (len(draft_text) + 3) // 4)
++                    line_word = "line" if n_lines == 1 else "lines"
++                    draft_part = f" · Draft: {n_lines} {line_word} (~{est_tok:,} tok)"
++            except NoMatches:
++                pass
+         return (
+-            f"Mode: {mode} · {ws_label} · Model: {model_id}{att_part}  "
+-            f"| Enter: send · Shift+Enter: newline · Ctrl+O: attach"
++            f"Mode: {mode} · {ws_label} · Model: {model_id}{att_part}{draft_part}  "
++            f"| Enter: send · Shift+Enter: newline · Alt+↑: history · Ctrl+O: attach"
+         )
+ 
+     def _refresh_composer_meta(self) -> None:
+@@ -1196,10 +1232,16 @@ class EMHarnessApp(App[None]):
+             else ""
+         )
+         cache_part = f"  ·  {cache_str}" if cache_str else ""
++        mask_stats = getattr(self.mode_manager, "_last_mask_stats", None)
++        mask_part = (
++            f"  ·  Masked: {mask_stats.masked_count} (-{mask_stats.tokens_saved:,} tok)"
++            if mask_stats is not None and getattr(mask_stats, "masked_count", 0) > 0
++            else ""
++        )
+         return (
+             f"{provider_name}: {model_id} [{self.settings.llm.provider}] · Mode: {mode_name} "
+             f"· Stream: {stream_label} · Approval: {approval_short}\n"
+-            f"Context Window Used: {usage_str}  [{meter}]{cache_part}{chat_part}"
++            f"Context Window Used: {usage_str}  [{meter}]{cache_part}{mask_part}{chat_part}"
+         )
+ 
+     def _refresh_context_bar(
+@@ -1375,6 +1417,22 @@ class EMHarnessApp(App[None]):
+     def on_text_area_changed(self, event: TextArea.Changed) -> None:
+         if event.text_area.id == "prompt-input":
+             self._sync_action_buttons()
++            self._refresh_composer_meta()
++
++    def _sync_jump_bottom_button(self, *, auto_follow: bool | None = None) -> None:
++        if not self.is_running:
++            return
++        try:
++            btn = self.query_one("#btn-jump-bottom", CompactActionButton)
++            chat = self._chat_scroll()
++        except NoMatches:
++            return
++        following = chat.auto_follow if auto_follow is None else bool(auto_follow)
++        show = (not following) and float(chat.max_scroll_y) > 0.0
++        btn.set_class(show, "visible")
++
++    def on_chat_scroll_auto_follow_changed(self, event: ChatScroll.AutoFollowChanged) -> None:
++        self._sync_jump_bottom_button(auto_follow=event.auto_follow)
+ 
+     async def on_button_pressed(self, event: Button.Pressed) -> None:
+         bid = event.button.id
+@@ -1414,6 +1472,10 @@ class EMHarnessApp(App[None]):
+             self.action_attach_file()
+         elif bid == "btn-send-queued":
+             await self._submit_composer_input()
++        elif bid == "btn-jump-bottom":
++            self._chat_scroll().enable_auto_follow(scroll_now=True)
++            self._sync_jump_bottom_button(auto_follow=True)
++            self._restore_composer_focus()
+         elif bid == "btn-unload":
+             self.action_unload_memory()
+ 
+@@ -3279,18 +3341,22 @@ class EMHarnessApp(App[None]):
+         raw_value = inp.value
+         accepted = await self._submit_prompt_text(raw_value)
+         if accepted:
++            inp.record_history(raw_value)
+             inp.value = ""
+         self._sync_action_buttons()
++        self._refresh_composer_meta()
+ 
+     async def on_prompt_text_area_submitted(self, event: PromptTextArea.Submitted) -> None:
+         raw_value = event.value
+         accepted = await self._submit_prompt_text(raw_value)
+         if accepted:
++            event.prompt.record_history(raw_value)
+             event.prompt.value = ""
+         self._sync_action_buttons()
++        self._refresh_composer_meta()
+ 
+     async def _submit_prompt_text(self, raw_text: str) -> bool:
+-        text = raw_text.strip()
++        text = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+         if not text and not self._pending_attachments:
+             return True
+ 
+@@ -3711,6 +3777,18 @@ class EMHarnessApp(App[None]):
+                         status=f"HTTP {status_code}",
+                         level="tool",
+                     )
++                elif tool_name == "web_search":
++                    engine_used = _safe_text(outcome.get("engine_used", "auto"))
++                    res_count = outcome.get("result_count", 0)
++                    query_preview = _safe_text(outcome.get("query", ""), 80)
++                    self._append_tool_notice(
++                        f"[tool:web_search] {engine_used} ({res_count} results) | {query_preview}",
++                        tool_name=safe_tool,
++                        arguments=call_args,
++                        outcome=outcome,
++                        status=f"{res_count} results",
++                        level="tool",
++                    )
+                 elif tool_name == "markitdown":
+                     conv = _safe_text(outcome.get("converter", "markitdown"))
+                     src_preview = _safe_text(outcome.get("source", ""), 80)
+diff --git a/src/em_harness/tui/approval_format.py b/src/em_harness/tui/approval_format.py
+index 91fb0a6..bf6ad60 100644
+--- a/src/em_harness/tui/approval_format.py
++++ b/src/em_harness/tui/approval_format.py
+@@ -273,6 +273,8 @@ def format_tool_approval_summary(
+         return f"Create directory {_clean(args.get('path', ''), vault)}"
+     if tool_name == "fetch":
+         return f"Fetch URL {_clean(args.get('url', ''), vault)}"
++    if tool_name == "web_search":
++        return f"Search web: {_clean(args.get('query', ''), vault)}"
+     if tool_name == "markitdown":
+         src = _clean(args.get("uri") or args.get("path") or "", vault)
+         return f"Convert to Markdown: {src}"
+@@ -386,6 +388,15 @@ def format_tool_approval_markdown(
+                 lines.append(f"- **{_format_human_label(opt_key)}**: {_format_scalar(args[opt_key], vault)}")
+         return "\n".join(lines)
+ 
++    if tool_name == "web_search":
++        query = _clean(args.get("query", ""), vault)
++        lines.append("### Web Search")
++        lines.append(f"- **Query**: {_inline_code(query or '(unspecified)')}")
++        for opt_key in ("engine", "max_results", "timeout_seconds"):
++            if opt_key in args and args[opt_key] is not None:
++                lines.append(f"- **{_format_human_label(opt_key)}**: {_format_scalar(args[opt_key], vault)}")
++        return "\n".join(lines)
++
+     if tool_name == "markitdown":
+         src = _clean(args.get("uri") or args.get("path") or "", vault)
+         lines.append("### Convert Document with MarkItDown")
+diff --git a/src/em_harness/tui/modals.py b/src/em_harness/tui/modals.py
+index 1f9a333..1fd68a5 100644
+--- a/src/em_harness/tui/modals.py
++++ b/src/em_harness/tui/modals.py
+@@ -1925,6 +1925,11 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 Static("fetch       (fetch HTTP/HTTPS web pages as Markdown)", classes="toggle-label"),
+                 classes="toggle-row",
+             ),
++            Horizontal(
++                Switch(value=False, id="create-tool-web-search"),
++                Static("web_search  (keyless public web search via fetch)", classes="toggle-label"),
++                classes="toggle-row",
++            ),
+             Horizontal(
+                 Switch(value=False, id="create-tool-shell"),
+                 Static("shell       (run shell commands inside workspace)", classes="toggle-label"),
+@@ -2494,6 +2499,11 @@ class ModePickerModal(ModalScreen[dict[str, Any] | str | None]):
+                 enabled_builtins.append("markitdown")
+             if bool(self.query_one("#create-tool-fetch", Switch).value):
+                 enabled_builtins.append("fetch")
++            try:
++                if bool(self.query_one("#create-tool-web-search", Switch).value):
++                    enabled_builtins.append("web_search")
++            except NoMatches:
++                pass
+             if bool(self.query_one("#create-tool-shell", Switch).value):
+                 enabled_builtins.append("shell")
+             if bool(self.query_one("#create-tool-filesystem", Switch).value):
+diff --git a/src/em_harness/tui/widgets.py b/src/em_harness/tui/widgets.py
+index 3742f7d..c667770 100644
+--- a/src/em_harness/tui/widgets.py
++++ b/src/em_harness/tui/widgets.py
+@@ -51,6 +51,82 @@ def copy_text_to_clipboard(widget: Any, text: str) -> bool:
+     return wrote_os
+ 
+ 
++_MD_HEADING_RE = re.compile(r"^[ 	]{0,3}#{1,6}(?:[ 	]|$)")
++_MD_HR_OR_SETEXT_RE = re.compile(r"^[ 	]{0,3}(?:[-*_][ 	]*){3,}$|^[ 	]{0,3}[=-]+[ 	]*$")
++_MD_TABLE_ROW_RE = re.compile(r"^[ 	]*\|.*\|[ 	]*$")
++_MD_BLOCK_START_RE = re.compile(
++    r"^[ 	]{0,3}(?:#{1,6}(?:[ 	]|$)|(?:[-*+]|\d+[.)])[ 	]+|(?:`{3,}|~{3,})|\|)"
++)
++
++
++def preserve_markdown_newlines(text: str) -> str:
++    """Convert single newlines in prose paragraphs into CommonMark hard line breaks (`  \n`).
++
++    Rich's Markdown renderer follows CommonMark and collapses single newlines inside a
++    paragraph into spaces. For user-authored prompts, preserving explicit line breaks
++    entered via Shift+Enter / Ctrl+J / paste requires emitting hard line breaks while
++    leaving fenced code blocks, tables, headings, lists, and horizontal rules intact.
++    """
++    if not text or ("\n" not in text and "\r" not in text):
++        return text
++    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
++    lines = normalized.split("\n")
++    out: list[str] = []
++    in_fence = False
++    fence_char = ""
++    fence_len = 0
++    total = len(lines)
++
++    for idx, line in enumerate(lines):
++        if not in_fence:
++            m = _FENCE_OPEN_RE.match(line)
++            if m:
++                marker = m.group(1)
++                info = m.group(2).strip()
++                if not (marker[0] == "`" and "`" in info):
++                    in_fence = True
++                    fence_char = marker[0]
++                    fence_len = len(marker)
++                    out.append(line)
++                    continue
++        else:
++            stripped = line.strip()
++            if (
++                stripped
++                and all(ch == fence_char for ch in stripped)
++                and len(stripped) >= fence_len
++            ):
++                in_fence = False
++                fence_char = ""
++                fence_len = 0
++            out.append(line)
++            continue
++
++        if idx + 1 >= total:
++            out.append(line)
++            continue
++
++        next_line = lines[idx + 1]
++        if (
++            not line.strip()
++            or not next_line.strip()
++            or _MD_HEADING_RE.match(line)
++            or _MD_HR_OR_SETEXT_RE.match(line)
++            or _MD_TABLE_ROW_RE.match(line)
++            or _MD_HR_OR_SETEXT_RE.match(next_line)
++            or _MD_BLOCK_START_RE.match(next_line)
++        ):
++            out.append(line)
++            continue
++
++        if line.endswith("  ") or line.endswith("\\"):
++            out.append(line)
++        else:
++            out.append(line.rstrip(" ") + "  ")
++
++    return "\n".join(out)
++
++
+ def build_markdown_renderable(
+     text: str,
+     *,
+@@ -58,6 +134,7 @@ def build_markdown_renderable(
+     code_theme: str = "monokai",
+     text_direction: TextDirection = "auto",
+     rtl_shaping: bool = True,
++    preserve_newlines: bool = False,
+ ) -> RichMarkdown:
+     """Sanitize untrusted text and build a safe Rich Markdown renderable with RTL/BiDi support.
+ 
+@@ -71,6 +148,8 @@ def build_markdown_renderable(
+         rendered_source = prepare_markdown_for_tui(
+             safe, direction=text_direction, shape_rtl=rtl_shaping
+         )
++        if preserve_newlines:
++            rendered_source = preserve_markdown_newlines(rendered_source)
+     else:
+         rendered_source = placeholder
+     return RichMarkdown(rendered_source, code_theme=code_theme, hyperlinks=False)
+@@ -260,15 +339,39 @@ def build_code_renderable(code: str, language: str = "", *, theme: str = "monoka
+ class ChatScroll(VerticalScroll):
+     """Scrollable chat viewport that follows streaming smoothly without fighting user scrolling."""
+ 
++    class AutoFollowChanged(TextualMessage):
++        """Posted when ChatScroll transitions between live auto-follow and paused scroll."""
++
++        def __init__(self, scroll: ChatScroll, auto_follow: bool) -> None:
++            super().__init__()
++            self.scroll = scroll
++            self.auto_follow = auto_follow
++
++        @property
++        def control(self) -> ChatScroll:
++            return self.scroll
++
+     _BOTTOM_TOLERANCE: float = 1.5
+ 
+     def __init__(self, **kwargs: Any) -> None:
+         super().__init__(**kwargs)
+-        self.auto_follow: bool = True
++        self._auto_follow: bool = True
+         self._programmatic_scroll: bool = False
+         self._scroll_scheduled: bool = False
+         self._last_max_scroll_y: float = 0.0
+ 
++    @property
++    def auto_follow(self) -> bool:
++        return self._auto_follow
++
++    @auto_follow.setter
++    def auto_follow(self, value: bool) -> None:
++        new_val = bool(value)
++        if new_val != self._auto_follow:
++            self._auto_follow = new_val
++            if self.is_mounted:
++                self.post_message(self.AutoFollowChanged(self, new_val))
++
+     def _is_at_bottom(self, y: float | None = None) -> bool:
+         max_y = float(self.max_scroll_y)
+         if max_y <= 0.0:
+@@ -673,12 +776,14 @@ class MarkdownMessageBox(Vertical):
+         attachments_text: str = "",
+         text_direction: TextDirection = "auto",
+         rtl_shaping: bool = True,
++        preserve_newlines: bool = False,
+         **kwargs: Any,
+     ) -> None:
+         super().__init__(**kwargs)
+         self._raw_text = sanitize_terminal_text(initial_text)
+         self._text_direction: TextDirection = text_direction
+         self._rtl_shaping: bool = bool(rtl_shaping)
++        self._preserve_newlines: bool = bool(preserve_newlines)
+         self._base_title = sanitize_terminal_text(title)
+         self._stats_text = sanitize_terminal_text(stats).strip()
+         self._placeholder = placeholder
+@@ -917,6 +1022,7 @@ class MarkdownMessageBox(Vertical):
+                 placeholder=self._placeholder if not self._raw_text else "",
+                 text_direction=self._text_direction,
+                 rtl_shaping=self._rtl_shaping,
++                preserve_newlines=self._preserve_newlines,
+             ),
+             classes=md_classes,
+         )
+@@ -971,6 +1077,7 @@ class MarkdownMessageBox(Vertical):
+                                 placeholder=self._placeholder if not self._raw_text else "",
+                                 text_direction=self._text_direction,
+                                 rtl_shaping=self._rtl_shaping,
++                                preserve_newlines=self._preserve_newlines,
+                             )
+                         )
+             return
+@@ -1235,6 +1342,7 @@ class UserMessageBox(MarkdownMessageBox):
+         message_index: int | None = None,
+         edited: bool = False,
+         attachments_text: str = "",
++        preserve_newlines: bool = True,
+         **kwargs: Any,
+     ) -> None:
+         ts = timestamp if timestamp is not None else datetime.now().strftime("%H:%M:%S")
+@@ -1250,6 +1358,7 @@ class UserMessageBox(MarkdownMessageBox):
+             editable=True,
+             deletable=True,
+             attachments_text=attachments_text,
++            preserve_newlines=preserve_newlines,
+             **kwargs,
+         )
+ 
+@@ -2427,6 +2536,9 @@ class PromptTextArea(ClipboardTextArea):
+             classes=classes,
+             **kwargs,
+         )
++        self._prompt_history: list[str] = []
++        self._history_index: int | None = None
++        self._history_draft: str = ""
+ 
+     @property
+     def detected_direction(self) -> Literal["rtl", "ltr"]:
+@@ -2441,8 +2553,56 @@ class PromptTextArea(ClipboardTextArea):
+     @value.setter
+     def value(self, new_value: str) -> None:
+         self.load_text(new_value)
++        self._history_index = None
+         self._sync_composer_height()
+ 
++    def record_history(self, prompt_text: str) -> None:
++        """Store a submitted prompt (preserving newlines) for Up / Alt+Up recall."""
++        clean = prompt_text.replace("\r\n", "\n").replace("\r", "\n").strip()
++        if not clean:
++            return
++        if not self._prompt_history or self._prompt_history[-1] != clean:
++            self._prompt_history.append(clean)
++            if len(self._prompt_history) > 50:
++                del self._prompt_history[:-50]
++        self._history_index = None
++        self._history_draft = ""
++
++    def _navigate_history(self, direction: int) -> bool:
++        """Step backward (-1) or forward (+1) through submitted prompt history."""
++        if not self._prompt_history:
++            return False
++        if direction < 0:
++            if self._history_index is None:
++                self._history_draft = self.text
++                self._history_index = len(self._prompt_history) - 1
++            elif self._history_index > 0:
++                self._history_index -= 1
++            else:
++                return True
++            recalled = self._prompt_history[self._history_index]
++            self.load_text(recalled)
++            lines = recalled.split("\n")
++            self.move_cursor((len(lines) - 1, len(lines[-1])))
++            self._sync_composer_height()
++            return True
++        if self._history_index is None:
++            return False
++        if self._history_index < len(self._prompt_history) - 1:
++            self._history_index += 1
++            recalled = self._prompt_history[self._history_index]
++            self.load_text(recalled)
++            lines = recalled.split("\n")
++            self.move_cursor((len(lines) - 1, len(lines[-1])))
++        else:
++            self._history_index = None
++            draft = self._history_draft
++            self.load_text(draft)
++            lines = draft.split("\n") if draft else [""]
++            self.move_cursor((len(lines) - 1, len(lines[-1])))
++        self._sync_composer_height()
++        return True
++
+     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+         if action in self._APP_DELEGATED_ACTIONS:
+             return False
+@@ -2487,6 +2647,20 @@ class PromptTextArea(ClipboardTextArea):
+             self._replace_via_keyboard("\n", *self.selection)
+             self._sync_composer_height()
+             return
++        if key in ("alt+up", "meta+up") or (key == "up" and not self.text and self._prompt_history):
++            if self._navigate_history(-1):
++                event.stop()
++                event.prevent_default()
++                return
++        if key in ("alt+down", "meta+down") or (
++            key == "down"
++            and self._history_index is not None
++            and self.cursor_location[0] >= self.text.count("\n")
++        ):
++            if self._navigate_history(1):
++                event.stop()
++                event.prevent_default()
++                return
+         await super()._on_key(event)
+         self._sync_composer_height()
+ 
+diff --git a/tests/test_rsi_gates.py b/tests/test_rsi_gates.py
+index 8fbfba3..bc70a78 100644
+--- a/tests/test_rsi_gates.py
++++ b/tests/test_rsi_gates.py
+@@ -36,10 +36,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_five_module_mode_metadata_and_version_zero_new_deps() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+     # Ensure zero Docker/container/extra third-party deps were added
+     assert "docker" not in pyproject_text.lower()
+     assert "podman" not in pyproject_text.lower()
+diff --git a/tests/test_streaming_and_tui.py b/tests/test_streaming_and_tui.py
+index c7c3a50..b38cc36 100644
+--- a/tests/test_streaming_and_tui.py
++++ b/tests/test_streaming_and_tui.py
+@@ -33,11 +33,11 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+ 
+ 
+ def test_stream_setting_default_and_cli_flags() -> None:
+@@ -295,7 +295,7 @@ async def test_tui_stream_toggle_and_markdown_boxes(tmp_path: Path) -> None:
+     async with app.run_test(size=(120, 40)) as pilot:
+         await pilot.pause()
+         assert app.settings.llm.stream_enabled is True
+-        assert "v0.4.5" in app._format_status_bar()
++        assert "v0.4.6" in app._format_status_bar()
+         assert "STREAM: on" in app._format_status_bar()
+ 
+         await pilot.press("f7")
+diff --git a/tests/test_upgrade_conversation_editing.py b/tests/test_upgrade_conversation_editing.py
+index 24d4d96..b9ae9ef 100644
+--- a/tests/test_upgrade_conversation_editing.py
++++ b/tests/test_upgrade_conversation_editing.py
+@@ -278,8 +278,8 @@ def test_release_version_bumped_to_v021() -> None:
+     from em_harness import __version__
+ 
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.4.5"
+-    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.4.6"
++    assert 'version = "0.4.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.1 Highlights" in readme
+     assert "v0.3.1" in readme
+diff --git a/tests/test_v0110_audit_fixes.py b/tests/test_v0110_audit_fixes.py
+index 3129553..ac083d4 100644
+--- a/tests/test_v0110_audit_fixes.py
++++ b/tests/test_v0110_audit_fixes.py
+@@ -71,9 +71,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v0110_version_metadata() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.4.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "### v0.1.10 Highlights" in (repo_root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v0111_ux_models_titles_errors.py b/tests/test_v0111_ux_models_titles_errors.py
+index b0ee75b..63d4341 100644
+--- a/tests/test_v0111_ux_models_titles_errors.py
++++ b/tests/test_v0111_ux_models_titles_errors.py
+@@ -51,9 +51,9 @@ from em_harness.tui.widgets import (
+ 
+ 
+ def test_v0111_version_metadata() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.4.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.1.11 Highlights" in readme
+     assert "v0.1.11" in readme
+diff --git a/tests/test_v012_agent_and_tui.py b/tests/test_v012_agent_and_tui.py
+index 03af69f..73e9c92 100644
+--- a/tests/test_v012_agent_and_tui.py
++++ b/tests/test_v012_agent_and_tui.py
+@@ -61,9 +61,9 @@ EXPECTED_MCP_FS_TOOLS = {
+ 
+ 
+ def test_version_is_0_1_2(tmp_path: Path) -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+ 
+     # CLI approval subcommand round-trip
+     harness_home = tmp_path / ".em-harness"
+diff --git a/tests/test_v013_ux_and_providers.py b/tests/test_v013_ux_and_providers.py
+index c369108..25f33cf 100644
+--- a/tests/test_v013_ux_and_providers.py
++++ b/tests/test_v013_ux_and_providers.py
+@@ -44,11 +44,11 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+ 
+ 
+ def test_tool_call_stream_chunks_emitted_across_all_three_providers() -> None:
+diff --git a/tests/test_v014_stats_compact_send_approval.py b/tests/test_v014_stats_compact_send_approval.py
+index 40977a3..2d73c26 100644
+--- a/tests/test_v014_stats_compact_send_approval.py
++++ b/tests/test_v014_stats_compact_send_approval.py
+@@ -194,11 +194,11 @@ class _GatedStreamingProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_4() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+ 
+ 
+ def test_openai_streaming_request_includes_usage_option() -> None:
+diff --git a/tests/test_v015_max_tokens_compact_multiline.py b/tests/test_v015_max_tokens_compact_multiline.py
+index 2a40425..145837d 100644
+--- a/tests/test_v015_max_tokens_compact_multiline.py
++++ b/tests/test_v015_max_tokens_compact_multiline.py
+@@ -78,11 +78,11 @@ class _EchoProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_5() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+ 
+ 
+ def test_default_max_tokens_matches_context_length_across_models_and_providers() -> None:
+@@ -369,7 +369,7 @@ def test_fresh_process_cli_version_and_import_order_has_no_circular_import() ->
+         check=False,
+     )
+     assert ver_proc.returncode == 0
+-    assert "0.4.5" in ver_proc.stdout
++    assert "0.4.6" in ver_proc.stdout
+ 
+ 
+ def test_loopback_url_detection_and_proxy_bypass() -> None:
+diff --git a/tests/test_v016_context_modes_markitdown_tui.py b/tests/test_v016_context_modes_markitdown_tui.py
+index 8dfbe2a..ab8d391 100644
+--- a/tests/test_v016_context_modes_markitdown_tui.py
++++ b/tests/test_v016_context_modes_markitdown_tui.py
+@@ -98,11 +98,11 @@ class _MultiTurnUsageProvider(LLMProvider):
+ 
+ 
+ def test_release_version_is_0_1_6() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+ 
+ 
+ def test_whole_chat_context_calculation_and_removal_from_message_stats() -> None:
+diff --git a/tests/test_v017_mcp_tools_clipboard_skills_context.py b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+index 0517fd7..b0102a9 100644
+--- a/tests/test_v017_mcp_tools_clipboard_skills_context.py
++++ b/tests/test_v017_mcp_tools_clipboard_skills_context.py
+@@ -215,11 +215,11 @@ class _ToolInspectorLLM(LLMProvider):
+ def test_release_version_is_0_1_7() -> None:
+     from em_harness.mcp.client import parse_mcp_cli_args
+ 
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+     readme_text = (Path(__file__).resolve().parent.parent / "README.md").read_text(
+         encoding="utf-8"
+     )
+diff --git a/tests/test_v019_mcp_tools_skills_header_compact.py b/tests/test_v019_mcp_tools_skills_header_compact.py
+index 09c527b..d355a37 100644
+--- a/tests/test_v019_mcp_tools_skills_header_compact.py
++++ b/tests/test_v019_mcp_tools_skills_header_compact.py
+@@ -151,8 +151,8 @@ async def _wait_until(predicate: Any, pilot: Any, timeout: float = 5.0) -> None:
+ 
+ def test_v019_version_bump() -> None:
+     root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.4.5"
+-    assert 'version = "0.4.5"' in (root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.4.6"
++    assert 'version = "0.4.6"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+     assert "v0.3.1" in (root / "README.md").read_text(encoding="utf-8")
+ 
+ 
+diff --git a/tests/test_v022_fixes_and_features.py b/tests/test_v022_fixes_and_features.py
+index c081474..57a8f59 100644
+--- a/tests/test_v022_fixes_and_features.py
++++ b/tests/test_v022_fixes_and_features.py
+@@ -49,8 +49,8 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ def test_release_version_bumped_to_v022() -> None:
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert __version__ == "0.4.5"
+-    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert __version__ == "0.4.6"
++    assert 'version = "0.4.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+     readme = (repo_root / "README.md").read_text(encoding="utf-8")
+     assert "### v0.2.2 Highlights" in readme
+     assert "v0.2.2" in readme
+diff --git a/tests/test_v033_features.py b/tests/test_v033_features.py
+index bc92742..9843bdc 100644
+--- a/tests/test_v033_features.py
++++ b/tests/test_v033_features.py
+@@ -91,7 +91,7 @@ async def _wait_until(predicate, pilot, *, timeout: float = 5.0) -> None:
+ 
+ 
+ def test_v033_version_and_standalone_packaging() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     assert "manager" in IMMUTABLE_MODES
+ 
+ 
+diff --git a/tests/test_v034_workspace_and_team_visibility.py b/tests/test_v034_workspace_and_team_visibility.py
+index 82f20fa..40ee045 100644
+--- a/tests/test_v034_workspace_and_team_visibility.py
++++ b/tests/test_v034_workspace_and_team_visibility.py
+@@ -73,9 +73,9 @@ class _TrackedWorkerProvider(LLMProvider):
+ 
+ 
+ def test_v034_version_matches_pyproject() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     repo_root = Path(__file__).resolve().parent.parent
+-    assert 'version = "0.4.5"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
++    assert 'version = "0.4.6"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/test_v035_cross_chat_workspaces_and_api_delay.py b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+index 036f23b..525cae6 100644
+--- a/tests/test_v035_cross_chat_workspaces_and_api_delay.py
++++ b/tests/test_v035_cross_chat_workspaces_and_api_delay.py
+@@ -37,7 +37,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v035_version_and_default_api_delay_settings() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     settings = HarnessSettings()
+     assert settings.api_delay_min_seconds == 2.0
+     assert settings.api_delay_max_seconds == 5.0
+diff --git a/tests/test_v036_features.py b/tests/test_v036_features.py
+index 1b7c725..f0c05bb 100644
+--- a/tests/test_v036_features.py
++++ b/tests/test_v036_features.py
+@@ -44,7 +44,7 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v036_version_and_code_extraction_helpers() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     md = (
+         "Here is Python:\n```python\nprint('hello')\n```\n"
+         "And shell:\n```bash\nls -la\n```\n"
+diff --git a/tests/test_v037_features.py b/tests/test_v037_features.py
+index 1acc816..2efdd07 100644
+--- a/tests/test_v037_features.py
++++ b/tests/test_v037_features.py
+@@ -25,9 +25,9 @@ from em_harness.tui.widgets import split_markdown_code_segments
+ 
+ 
+ def test_version_is_0_3_7() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+-    assert 'version = "0.4.5"' in pyproject.read_text(encoding="utf-8")
++    assert 'version = "0.4.6"' in pyproject.read_text(encoding="utf-8")
+ 
+ 
+ def test_list_directory_suggestions_handles_edge_inputs_without_crashing(tmp_path: Path) -> None:
+diff --git a/tests/test_v041_codegraph_rsi_harness.py b/tests/test_v041_codegraph_rsi_harness.py
+index 7f12ac9..ca3c118 100644
+--- a/tests/test_v041_codegraph_rsi_harness.py
++++ b/tests/test_v041_codegraph_rsi_harness.py
+@@ -77,10 +77,10 @@ def _make_manager(tmp_path: Path) -> ModeManager:
+ 
+ 
+ def test_v041_version_and_tree_sitter_grammars() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+     assert "networkx" in pyproject_text
+     assert "tree-sitter" in pyproject_text
+     langs = get_available_tree_sitter_languages()
+diff --git a/tests/test_v042_thermal_guard.py b/tests/test_v042_thermal_guard.py
+index e250670..370ca88 100644
+--- a/tests/test_v042_thermal_guard.py
++++ b/tests/test_v042_thermal_guard.py
+@@ -25,9 +25,9 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v042_version_and_default_thermal_settings(tmp_path: Path) -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+-    assert 'version = "0.4.5"' in pyproject.read_text(encoding="utf-8")
++    assert 'version = "0.4.6"' in pyproject.read_text(encoding="utf-8")
+ 
+     settings = HarnessSettings()
+     assert settings.thermal_guard_enabled is False
+diff --git a/tests/test_v043_hermes_rsi_freehand.py b/tests/test_v043_hermes_rsi_freehand.py
+index ce951c6..925e5dd 100644
+--- a/tests/test_v043_hermes_rsi_freehand.py
++++ b/tests/test_v043_hermes_rsi_freehand.py
+@@ -81,11 +81,11 @@ def _make_manager(tmp_path: Path) -> ModeManager:
+ 
+ 
+ def test_v043_version_and_freehand_immutable() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     assert "freehand" in IMMUTABLE_MODES
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+ 
+ 
+ def test_hermes_curated_memory_frozen_snapshot_redaction_and_threat_scan(tmp_path: Path) -> None:
+diff --git a/tests/test_v044_freehand_rsi_visibility.py b/tests/test_v044_freehand_rsi_visibility.py
+index 60ed74e..134b77d 100644
+--- a/tests/test_v044_freehand_rsi_visibility.py
++++ b/tests/test_v044_freehand_rsi_visibility.py
+@@ -11,10 +11,10 @@ from em_harness.versioning.git_store import DulwichConfigStore
+ 
+ 
+ def test_v044_version_metadata() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     repo_root = Path(__file__).resolve().parent.parent
+     pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+ 
+ 
+ def test_freehand_mode_listed_in_mode_manager(tmp_path: Path) -> None:
+diff --git a/tests/test_v045_tui_ux_fixes.py b/tests/test_v045_tui_ux_fixes.py
+index 3f81ffc..74830cf 100644
+--- a/tests/test_v045_tui_ux_fixes.py
++++ b/tests/test_v045_tui_ux_fixes.py
+@@ -28,11 +28,11 @@ from em_harness.tui.widgets import AssistantResponseBox, ChatScroll
+ 
+ 
+ def test_release_version_is_0_4_5() -> None:
+-    assert __version__ == "0.4.5"
++    assert __version__ == "0.4.6"
+     pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+         encoding="utf-8"
+     )
+-    assert 'version = "0.4.5"' in pyproject_text
++    assert 'version = "0.4.6"' in pyproject_text
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/test_v046_newlines_harness_ux.py b/tests/test_v046_newlines_harness_ux.py
+new file mode 100644
+index 0000000..d3579c0
+--- /dev/null
++++ b/tests/test_v046_newlines_harness_ux.py
+@@ -0,0 +1,299 @@
++"""Verification tests for EM Harness v0.4.6.
++
++Covers:
++  1. Release version bump to 0.4.6.
++  2. Prompt newline preservation after pressing Send (CommonMark hard line breaks in
++     UserMessageBox without corrupting raw text, code fences, tables, or headings).
++  3. Research-backed harness upgrades:
++     - Non-destructive stale tool observation masking (preserving recent + error signals).
++     - Head+tail smart observation truncation (preserving trailing stack traces/errors).
++     - Doom-loop / identical tool call guard in ModeManager.run_agent_turn.
++     - Updated 2025-2026 model context window registry & dotted prefix matching.
++  4. TUI UX upgrades:
++     - Live composer draft line & token counter in #composer-meta-bar.
++     - Prompt history recall (Up on empty composer / Alt+Up / Alt+Down) preserving newlines.
++     - Jump-to-bottom pill (#btn-jump-bottom) synced with ChatScroll.AutoFollowChanged.
++"""
++
++from __future__ import annotations
++
++from io import StringIO
++from pathlib import Path
++from typing import Any
++
++import pytest
++from rich.console import Console
++
++from em_harness import __version__
++from em_harness.llm.base import LLMResponse, Message, ToolCall
++from em_harness.llm.context import (
++    format_tool_observation,
++    mask_stale_tool_observations,
++    resolve_context_window,
++)
++from em_harness.modes.manager import ModeManager
++from em_harness.modes.models import LoopPolicyConfig, ObservationPolicyConfig
++from em_harness.security.secrets import SecretVault
++from em_harness.tui.app import EMHarnessApp
++from em_harness.tui.widgets import (
++    ChatScroll,
++    CompactActionButton,
++    PromptTextArea,
++    UserMessageBox,
++    build_markdown_renderable,
++    preserve_markdown_newlines,
++)
++from em_harness.versioning.git_store import DulwichConfigStore
++
++
++def _render_to_text(renderable: Any, width: int = 80) -> str:
++    buf = StringIO()
++    Console(file=buf, width=width, force_terminal=False).print(renderable)
++    return buf.getvalue()
++
++
++def test_release_version_is_0_4_6() -> None:
++    assert __version__ == "0.4.6"
++    pyproject_text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(
++        encoding="utf-8"
++    )
++    assert 'version = "0.4.6"' in pyproject_text
++
++
++def test_preserve_markdown_newlines_renders_user_line_breaks() -> None:
++    sample = "first line\nsecond line\nthird line"
++    converted = preserve_markdown_newlines(sample)
++    assert converted == "first line  \nsecond line  \nthird line"
++
++    rendered = _render_to_text(build_markdown_renderable(sample, preserve_newlines=True))
++    non_empty = [line.strip() for line in rendered.splitlines() if line.strip()]
++    assert non_empty == ["first line", "second line", "third line"]
++
++    # Fenced code blocks and pipe tables remain uncorrupted
++    structured = (
++        "Intro line 1\nIntro line 2\n\n"
++        "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n"
++        "```python\nx = 1\ny = 2\n```"
++    )
++    converted_struct = preserve_markdown_newlines(structured)
++    assert "Intro line 1  \nIntro line 2" in converted_struct
++    assert "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |" in converted_struct
++    assert "```python\nx = 1\ny = 2\n```" in converted_struct
++
++
++def test_smart_head_tail_observation_truncation_preserves_tail_traceback() -> None:
++    head = "START_MARKER: running test suite\n" + ("log line\n" * 400)
++    tail = "\nAssertionError: expected 42 got 0\nEND_TRACEBACK_MARKER"
++    payload = head + tail
++    truncated = format_tool_observation(payload, max_chars=800)
++    assert len(truncated) <= 800
++    assert "START_MARKER" in truncated
++    assert "END_TRACEBACK_MARKER" in truncated
++    assert "head+tail preserved" in truncated
++
++
++def test_mask_stale_tool_observations_preserves_recent_and_errors() -> None:
++    msgs: list[Message] = [Message(role="user", content="Investigate repo")]
++    for i in range(5):
++        content = (
++            f'{{"error": "boom {i}", "detail": "' + ("e" * 2000) + '"}'
++            if i == 1
++            else f'{{"content": "file_{i}_' + ("x" * 2200) + '"}'
++        )
++        msgs.append(
++            Message(
++                role="tool",
++                tool_name="read_text_file",
++                tool_call_id=f"tc_{i}",
++                content=content,
++            )
++        )
++
++    masked, stats = mask_stale_tool_observations(
++        msgs,
++        keep_recent_tool_messages=2,
++        min_mask_chars=1500,
++    )
++    # Index 1 (tool 0) and index 3 (tool 2) are old + bulky + non-error -> masked
++    # Index 2 (tool 1) is an error -> MUST NOT be masked
++    # Index 4, 5 (tools 3, 4) are recent -> MUST NOT be masked
++    assert stats.masked_count == 2
++    assert stats.tokens_saved > 500
++    assert "[Observation masked: read_text_file output" in masked[1].content
++    assert '"error": "boom 1"' in masked[2].content
++    assert "[Observation masked: read_text_file output" in masked[3].content
++    assert "file_3_" in masked[4].content
++    assert "file_4_" in masked[5].content
++    # Original conversation messages are completely untouched (non-destructive)
++    assert "file_0_" in msgs[1].content
++    assert "file_2_" in msgs[3].content
++
++
++def test_resolve_context_window_supports_2026_models_and_dotted_prefixes() -> None:
++    assert resolve_context_window("gpt-5.2") == 400_000
++    assert resolve_context_window("gpt-5.9-preview") == 400_000
++    assert resolve_context_window("claude-opus-4-6") == 1_000_000
++    assert resolve_context_window("claude-sonnet-4-6") == 1_000_000
++    assert resolve_context_window("gemini-3-pro") == 1_048_576
++    assert resolve_context_window("deepseek-reasoner") == 128_000
++    assert resolve_context_window("qwen3-coder") == 262_144
++
++
++class _LoopingStubProvider:
++    """Stub LLM provider that repeats identical tool calls to exercise masking + loop guard."""
++
++    def __init__(self, responses: list[LLMResponse]) -> None:
++        self._responses = list(responses)
++        self.seen_message_batches: list[list[Message]] = []
++
++    async def complete(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: Any = None,
++    ) -> LLMResponse:
++        self.seen_message_batches.append(list(messages))
++        if self._responses:
++            return self._responses.pop(0)
++        return LLMResponse(content="done")
++
++    async def stream_complete(
++        self,
++        *,
++        system_prompt: str,
++        messages: list[Message],
++        tools: Any = None,
++        on_chunk: Any = None,
++    ) -> LLMResponse:
++        return await self.complete(system_prompt=system_prompt, messages=messages, tools=tools)
++
++
++@pytest.mark.asyncio
++async def test_run_agent_turn_observation_masking_and_loop_guard(tmp_path: Path) -> None:
++    home = tmp_path / "home"
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    (ws / "big.txt").write_text("alpha\n" * 600, encoding="utf-8")
++
++    vault = SecretVault(fallback_path=home / "vault" / "secrets.json", use_keyring=False)
++    git_store = DulwichConfigStore(home / "config_repo")
++    mgr = ModeManager(harness_home=home, workspace=ws, vault=vault, git_store=git_store)
++    await mgr.switch_mode("agent", user_approved=True)
++    mgr.active_mode.metadata.observation_policy = ObservationPolicyConfig(
++        enable_observation_masking=True,
++        keep_recent_tool_outputs=1,
++        mask_tool_output_min_chars=500,
++    )
++    mgr.active_mode.metadata.loop_policy = LoopPolicyConfig(
++        max_rounds=8,
++        enable_loop_guard=True,
++        max_identical_tool_calls=2,
++    )
++
++    mgr.conversation.append(Message(role="user", content="Read big.txt"))
++    # Round 0: call read_text_file("big.txt") #1
++    # Round 1: call read_text_file("big.txt") #2 -> triggers loop guard hint
++    # Round 2: call read_text_file("big.txt") #3 -> triggers hard loop stop + masks old output #1
++    provider = _LoopingStubProvider(
++        [
++            LLMResponse(
++                content="",
++                tool_calls=[ToolCall(id="c1", name="read_text_file", arguments={"path": "big.txt"})],
++            ),
++            LLMResponse(
++                content="",
++                tool_calls=[ToolCall(id="c2", name="read_text_file", arguments={"path": "big.txt"})],
++            ),
++            LLMResponse(
++                content="",
++                tool_calls=[ToolCall(id="c3", name="read_text_file", arguments={"path": "big.txt"})],
++            ),
++        ]
++    )
++
++    res = await mgr.run_agent_turn(provider=provider, stream=False, approval_policy="auto_safe")
++    assert res.loop_guard_triggered is True
++    assert "Harness Loop Guard" in res.final_text
++    # On round 2, tool output #1 was older than keep_recent_tool_outputs=1 so outbound batch masked it
++    assert res.masked_observations >= 1
++    assert res.masked_tokens_saved > 0
++    assert any(
++        m.role == "tool" and "[Observation masked:" in m.content
++        for m in provider.seen_message_batches[-1]
++    )
++    # Stored conversation remains lossless
++    raw_tool_msgs = [m for m in mgr.conversation if m.role == "tool"]
++    assert all("[Observation masked:" not in m.content for m in raw_tool_msgs)
++
++
++@pytest.mark.asyncio
++async def test_user_message_box_preserves_newlines_and_ux_upgrades(tmp_path: Path) -> None:
++    home = tmp_path / "home"
++    ws = tmp_path / "ws"
++    ws.mkdir()
++
++    app = EMHarnessApp(workspace=ws, harness_home=home)
++
++    async with app.run_test(size=(120, 36)) as pilot:
++        await pilot.pause()
++        prompt = app.query_one("#prompt-input", PromptTextArea)
++
++        # 1. Live draft counter updates as user types a multi-line prompt
++        multiline_prompt = "First line of prompt\nSecond line of prompt\nThird line of prompt"
++        prompt.value = multiline_prompt
++        await pilot.pause()
++        meta_text = str(app.query_one("#composer-meta-text").render())
++        assert "3 lines" in meta_text
++        assert "tok" in meta_text
++
++        # 2. UserMessageBox preserves newlines visually AND in raw/copyable text
++        box = app._append_user_box(multiline_prompt)
++        await pilot.pause()
++        assert isinstance(box, UserMessageBox)
++        assert box.markdown_text == multiline_prompt
++        assert box.copyable_text == multiline_prompt
++        assert box._body_widget is not None
++        rendered_user = _render_to_text(box._body_widget.content, width=80)
++        rendered_lines = [ln.strip() for ln in rendered_user.splitlines() if ln.strip()]
++        assert rendered_lines == [
++            "First line of prompt",
++            "Second line of prompt",
++            "Third line of prompt",
++        ]
++
++        # 3. Prompt history recall preserves newlines and restores draft
++        prompt.record_history("Earlier single line")
++        prompt.record_history(multiline_prompt)
++        prompt.value = ""
++        await pilot.pause()
++        await pilot.press("up")
++        await pilot.pause()
++        assert prompt.value == multiline_prompt
++        await pilot.press("alt+up")
++        await pilot.pause()
++        assert prompt.value == "Earlier single line"
++        await pilot.press("alt+down")
++        await pilot.pause()
++        assert prompt.value == multiline_prompt
++        await pilot.press("alt+down")
++        await pilot.pause()
++        assert prompt.value == ""
++
++        # 4. Jump-to-bottom pill appears when auto_follow disengages and hides on click
++        chat = app.query_one("#chat-scroll", ChatScroll)
++        for i in range(18):
++            app._append_user_box(f"History message {i}\nDetail line {i}")
++        await pilot.pause()
++        assert chat.max_scroll_y > 0
++
++        chat.user_scroll_page_up()
++        await pilot.pause()
++        jump_btn = app.query_one("#btn-jump-bottom", CompactActionButton)
++        assert chat.auto_follow is False
++        assert jump_btn.has_class("visible")
++
++        await pilot.click("#btn-jump-bottom")
++        await pilot.pause()
++        assert chat.auto_follow is True
++        assert not jump_btn.has_class("visible")
+diff --git a/tests/test_v046_web_search.py b/tests/test_v046_web_search.py
+new file mode 100644
+index 0000000..0361475
+--- /dev/null
++++ b/tests/test_v046_web_search.py
+@@ -0,0 +1,212 @@
++"""Tests for the v0.4.6 built-in `web_search` tool powered by `run_fetch_tool`."""
++
++from __future__ import annotations
++
++import asyncio
++from pathlib import Path
++from urllib.parse import quote
++
++import httpx
++import pytest
++
++from em_harness.versioning.git_store import DulwichConfigStore
++from em_harness.modes.manager import ModeManager
++from em_harness.llm.base import ToolCall
++from em_harness.security.approval import classify_tool_call, requires_user_approval
++from em_harness.security.secrets import SecretVault
++from em_harness.tools.web_search import (
++    DEFAULT_ENGINE_ORDER,
++    build_search_url,
++    run_web_search_tool,
++    unwrap_result_url,
++)
++from em_harness.tui.approval_format import (
++    format_tool_approval_markdown,
++    format_tool_approval_summary,
++)
++
++
++def test_build_search_url_and_unwrap_redirect() -> None:
++    assert build_search_url("python asyncio", "brave") == "https://search.brave.com/search?q=python+asyncio&source=web"
++    assert build_search_url("python asyncio", "duckduckgo") == "https://html.duckduckgo.com/html/?q=python+asyncio"
++    assert build_search_url("python asyncio", "duckduckgo_lite") == "https://lite.duckduckgo.com/lite/?q=python+asyncio"
++    assert build_search_url("python asyncio", "mojeek") == "https://www.mojeek.com/search?q=python+asyncio"
++
++    with pytest.raises(ValueError):
++        build_search_url("   ", "brave")
++    with pytest.raises(ValueError):
++        build_search_url("test", "unknown_engine")
++
++    target = "https://docs.python.org/3/library/asyncio.html"
++    wrapped = f"//duckduckgo.com/l/?uddg={quote(target, safe='')}&rut=abc123"
++    assert unwrap_result_url(wrapped) == target
++    assert unwrap_result_url("javascript:void(0)") == ""
++
++
++def test_web_search_brave_primary_via_fetch_tool() -> None:
++    brave_html = """<!doctype html>
++    <html><head><title>python asyncio - Brave Search</title></head>
++    <body>
++      <nav><a href="https://search.brave.com/images?q=python+asyncio">Images</a></nav>
++      <main>
++        <div class="snippet">
++          <a href="https://docs.python.org/3/library/asyncio.html">asyncio — Asynchronous I/O — Python documentation</a>
++          <p>asyncio is a library to write concurrent code using the async/await syntax.</p>
++        </div>
++        <div class="snippet">
++          <a href="https://realpython.com/async-io-python/">Async IO in Python: A Complete Walkthrough</a>
++          <p>Learn how to use async and await effectively in modern Python applications.</p>
++        </div>
++      </main>
++    </body></html>"""
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        assert request.url.host == "search.brave.com"
++        return httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, text=brave_html)
++
++    transport = httpx.MockTransport(handler)
++    result = asyncio.run(
++        run_web_search_tool(
++            arguments={"query": "python asyncio", "max_results": 5},
++            vault=SecretVault(),
++            transport=transport,
++        )
++    )
++    assert "error" not in result
++    assert result["engine_used"] == "brave"
++    assert result["result_count"] == 2
++    assert result["results"][0]["url"] == "https://docs.python.org/3/library/asyncio.html"
++    assert "asyncio" in result["results"][0]["title"].lower()
++    assert "concurrent code" in result["results"][0]["snippet"]
++    assert all("brave.com" not in r["url"] for r in result["results"])
++    assert "Brave Search" in result["content"]
++
++
++def test_web_search_falls_back_on_429_and_ddg_202_challenge() -> None:
++    target_url = "https://peps.python.org/pep-0492/"
++    ddg_lite_html = f"""<!doctype html>
++    <html><head><title>PEP 492 at DuckDuckGo</title></head>
++    <body>
++      <table>
++        <tr><td><a href="//duckduckgo.com/l/?uddg={quote(target_url, safe='')}">PEP 492 – Coroutines with async and await syntax</a></td></tr>
++        <tr><td>Specifies native coroutine syntax for Python 3.5 and later.</td></tr>
++      </table>
++    </body></html>"""
++
++    calls: list[str] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        calls.append(request.url.host)
++        if request.url.host == "search.brave.com":
++            return httpx.Response(429, headers={"content-type": "text/plain"}, text="Too Many Requests")
++        if request.url.host == "html.duckduckgo.com":
++            return httpx.Response(
++                202,
++                headers={"content-type": "text/html"},
++                text="<html><body>Unfortunately, bots use DuckDuckGo too. Select all squares containing a duck.</body></html>",
++            )
++        if request.url.host == "lite.duckduckgo.com":
++            return httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, text=ddg_lite_html)
++        return httpx.Response(500, text="unexpected")
++
++    transport = httpx.MockTransport(handler)
++    result = asyncio.run(
++        run_web_search_tool(
++            arguments={"query": "PEP 492", "engine": "auto"},
++            vault=SecretVault(),
++            transport=transport,
++        )
++    )
++    assert calls == ["search.brave.com", "html.duckduckgo.com", "lite.duckduckgo.com"]
++    assert "error" not in result
++    assert result["engine_used"] == "duckduckgo_lite"
++    assert result["result_count"] == 1
++    assert result["results"][0]["url"] == target_url
++    assert result["attempted_engines"][0]["status"] in ("blocked", "error")
++    assert "429" in result["attempted_engines"][0]["reason"]
++    assert result["attempted_engines"][1]["status"] == "blocked"
++    assert "202" in result["attempted_engines"][1]["reason"]
++    assert result["attempted_engines"][2]["status"] == "ok"
++
++
++def test_web_search_falls_back_to_mojeek_and_handles_all_blocked() -> None:
++    mojeek_html = """<!doctype html>
++    <html><body>
++      <a href="https://www.mojeek.com/about/">About</a>
++      <ul>
++        <li>
++          <a href="https://textual.textualize.io/">Textual — TUI framework for Python</a>
++          <p>Build sophisticated terminal user interfaces in Python.</p>
++        </li>
++      </ul>
++    </body></html>"""
++
++    def handler_mojeek(request: httpx.Request) -> httpx.Response:
++        if request.url.host == "www.mojeek.com":
++            return httpx.Response(200, headers={"content-type": "text/html"}, text=mojeek_html)
++        return httpx.Response(429, headers={"content-type": "text/plain"}, text="rate limited")
++
++    ok = asyncio.run(
++        run_web_search_tool(
++            arguments={"query": "textual python"},
++            vault=SecretVault(),
++            transport=httpx.MockTransport(handler_mojeek),
++        )
++    )
++    assert ok["engine_used"] == "mojeek"
++    assert ok["results"][0]["url"] == "https://textual.textualize.io/"
++
++    def handler_all_blocked(request: httpx.Request) -> httpx.Response:
++        return httpx.Response(429, headers={"content-type": "text/plain"}, text="Too many requests")
++
++    failed = asyncio.run(
++        run_web_search_tool(
++            arguments={"query": "textual python"},
++            vault=SecretVault(),
++            transport=httpx.MockTransport(handler_all_blocked),
++        )
++    )
++    assert "error" in failed
++    assert failed["result_count"] == 0
++    assert len(failed["attempted_engines"]) == len(DEFAULT_ENGINE_ORDER)
++
++
++def test_web_search_mode_manager_approval_and_formatting(tmp_path: Path) -> None:
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    home = tmp_path / "home"
++    home.mkdir()
++    vault = SecretVault(fallback_path=home / "vault" / "secrets.json", use_keyring=False)
++    git_store = DulwichConfigStore(home / "config_repo")
++    mgr = ModeManager(harness_home=home, workspace=ws, vault=vault, git_store=git_store)
++    asyncio.run(mgr.switch_mode("agent", user_approved=True))
++
++    tool_names = {td.name for td in mgr.get_available_tools()}
++    assert "web_search" in tool_names
++
++    html = '<html><body><a href="https://example.org/guide">Example Guide</a><p>Helpful overview.</p></body></html>'
++    transport = httpx.MockTransport(
++        lambda req: httpx.Response(200, headers={"content-type": "text/html"}, text=html)
++    )
++    out = asyncio.run(
++        mgr.execute_tool_call_async(
++            ToolCall(id="ws1", name="web_search", arguments={"query": "example guide"}),
++            fetch_transport=transport,
++        )
++    )
++    assert out["engine_used"] == "brave"
++    assert out["results"][0]["url"] == "https://example.org/guide"
++
++    safety = classify_tool_call("web_search", {"query": "example guide"})
++    assert safety.risk == "network"
++    assert safety.is_safe is True
++    needs_auto, _ = requires_user_approval("auto_safe", "web_search", {"query": "example guide"})
++    assert needs_auto is False
++    needs_review, _ = requires_user_approval("always_review", "web_search", {"query": "example guide"})
++    assert needs_review is True
++
++    summary = format_tool_approval_summary("web_search", {"query": "example guide"})
++    assert "example guide" in summary
++    md = format_tool_approval_markdown("web_search", {"query": "example guide", "engine": "brave", "max_results": 5})
++    assert "### Web Search" in md
++    assert "`example guide`" in md
